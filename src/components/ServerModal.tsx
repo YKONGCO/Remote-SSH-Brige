@@ -357,7 +357,7 @@ export function ServerModal({
               {!!initial.id &&
                 initial.jump_server_id !== server.jump_server_id && (
                   <span className="jump-path-note">
-                    保存后将自动重新获取指纹（需跳板机已验证）
+                    连接路径变更后需要重新验证主机指纹
                   </span>
                 )}
             </div>

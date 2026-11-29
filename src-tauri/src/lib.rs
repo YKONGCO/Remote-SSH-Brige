@@ -535,6 +535,10 @@ mod desktop {
             .map_err(|error| format!("{error:#}"))
     }
     #[tauri::command]
+    fn route_impact(state: Shared<'_>, id: String) -> serde_json::Value {
+        state.route_impact(&id)
+    }
+    #[tauri::command]
     async fn save_server(
         state: Shared<'_>,
         server: model::Server,
@@ -783,6 +787,7 @@ mod desktop {
                 resolve_approval,
                 save_runtime_settings,
                 audit_details,
+                route_impact,
                 save_server,
                 sync_login_path,
                 remove_server,

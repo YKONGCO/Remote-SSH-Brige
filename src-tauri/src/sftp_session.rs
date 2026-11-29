@@ -6,7 +6,7 @@ use ssh2::Session;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ const FILE_OPERATION_LIMIT: usize = 2;
 pub struct SftpSessionManager {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
     file_operations: Mutex<HashMap<String, Arc<FileOperationPool>>>,
-    generation: AtomicU64,
+    epoch: AtomicU64,
 }
 
 struct IdleSession {
@@ -74,6 +74,7 @@ struct PoolState {
 struct Pool {
     state: Mutex<PoolState>,
     changed: Condvar,
+    invalidated: AtomicBool,
 }
 
 struct LeaseCore {
@@ -116,7 +117,11 @@ impl SftpLease {
         let mut state = pool.state.lock().unwrap();
         state.active = state.active.saturating_sub(1);
         Self::prune_locked(&mut state, &self.core.signature, self.core.io_timeout_secs);
-        if healthy && session.authenticated() && state.idle.len() < MAX_IDLE {
+        if healthy
+            && !pool.invalidated.load(Ordering::SeqCst)
+            && session.authenticated()
+            && state.idle.len() < MAX_IDLE
+        {
             state.idle.push(IdleSession {
                 session,
                 since: Instant::now(),
@@ -149,19 +154,37 @@ impl Drop for SftpLease {
 impl SftpSessionManager {
     fn pool(&self, server_id: &str) -> Arc<Pool> {
         let mut pools = self.pools.lock().unwrap();
+        if pools
+            .get(server_id)
+            .is_some_and(|pool| pool.invalidated.load(Ordering::SeqCst))
+        {
+            pools.remove(server_id);
+        }
         pools
             .entry(server_id.to_string())
             .or_insert_with(|| {
                 Arc::new(Pool {
                     state: Mutex::new(PoolState::default()),
                     changed: Condvar::new(),
+                    invalidated: AtomicBool::new(false),
                 })
             })
             .clone()
     }
 
-    pub fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    pub fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    fn is_current(&self, route: &ConnectionRoute) -> bool {
+        route.is_current(self.epoch.load(Ordering::SeqCst))
+    }
+
+    fn stale_error() -> anyhow::Error {
+        crate::operation_error::error(
+            "SOURCE_CHANGED",
+            "Server configuration changed before the connection was ready",
+        )
     }
 
     pub fn acquire(
@@ -169,7 +192,10 @@ impl SftpSessionManager {
         route: &ConnectionRoute,
         settings: &RuntimeSettings,
     ) -> Result<SftpLease> {
-        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
+        if !self.is_current(route) {
+            return Err(Self::stale_error());
+        }
+        let signature = route_signature(route, route.epoch());
         let io_timeout_secs = settings.io_timeout_secs;
         let pool = self.pool(&route.target().id);
         let max_connections = settings
@@ -179,6 +205,9 @@ impl SftpSessionManager {
             .clamp(2, 10);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         loop {
+            if pool.invalidated.load(Ordering::SeqCst) || !self.is_current(route) {
+                return Err(Self::stale_error());
+            }
             enum Step {
                 Reuse(Session),
                 Connect,
@@ -201,6 +230,13 @@ impl SftpSessionManager {
                 Step::Reuse(session) => {
                     let healthy = session.sftp().is_ok();
                     let mut state = pool.state.lock().unwrap();
+                    if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                        state.active = state.active.saturating_sub(1);
+                        state.counters.discarded += 1;
+                        drop(state);
+                        drop(session);
+                        return Err(Self::stale_error());
+                    }
                     if healthy {
                         state.counters.reused += 1;
                         drop(state);
@@ -227,6 +263,12 @@ impl SftpSessionManager {
                     state.connecting = state.connecting.saturating_sub(1);
                     match result {
                         Ok(session) => {
+                            if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                                state.counters.discarded += 1;
+                                drop(state);
+                                drop(session);
+                                return Err(Self::stale_error());
+                            }
                             state.active += 1;
                             state.counters.created += 1;
                             pool.changed.notify_all();
@@ -330,7 +372,14 @@ impl SftpSessionManager {
     }
 
     pub fn remove(&self, server_id: &str) {
-        self.pools.lock().unwrap().remove(server_id);
+        let pool = self.pools.lock().unwrap().remove(server_id);
+        if let Some(pool) = pool {
+            pool.invalidated.store(true, Ordering::SeqCst);
+            let mut state = pool.state.lock().unwrap();
+            state.counters.discarded += state.idle.len() as u64;
+            state.idle.clear();
+            pool.changed.notify_all();
+        }
         self.file_operations.lock().unwrap().remove(server_id);
     }
 

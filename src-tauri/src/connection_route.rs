@@ -9,12 +9,51 @@ use std::collections::HashSet;
 #[derive(Clone, Debug)]
 pub struct ConnectionRoute {
     servers: Vec<Server>,
+    /// Connection revision of each hop, captured together with the servers.
+    revisions: Vec<u64>,
+    /// Configuration epoch captured together with the route.
+    epoch: u64,
 }
 
 impl ConnectionRoute {
     pub fn new(servers: Vec<Server>) -> Self {
         debug_assert!(!servers.is_empty());
-        Self { servers }
+        let count = servers.len();
+        Self {
+            servers,
+            revisions: vec![0; count],
+            epoch: 0,
+        }
+    }
+
+    /// Builds a route whose server configs, revisions and epoch all come from
+    /// the same configuration lock acquisition.
+    pub fn with_config(
+        servers: Vec<Server>,
+        revisions: &std::collections::HashMap<String, u64>,
+        epoch: u64,
+    ) -> Self {
+        let route_revisions = servers
+            .iter()
+            .map(|server| revisions.get(&server.id).copied().unwrap_or(0))
+            .collect();
+        Self {
+            servers,
+            revisions: route_revisions,
+            epoch,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn is_current(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+    }
+
+    pub fn revisions(&self) -> &[u64] {
+        &self.revisions
     }
 
     /// The server the caller actually wants to reach.
@@ -169,10 +208,10 @@ pub fn dependents(servers: &[Server], upstream_id: &str) -> Vec<String> {
 /// Signature of a complete connection path. Any hop's connection identity
 /// changes the whole chain's signature.
 pub fn route_signature(route: &ConnectionRoute, generation: u64) -> String {
-    let mut signature = format!("v2\0{}\0{}\0", generation, route.servers.len());
-    for server in route.servers() {
+    let mut signature = format!("v3\0{}\0{}\0", generation, route.servers.len());
+    for (index, server) in route.servers().iter().enumerate() {
         signature.push_str(&format!(
-            "{}\0{}\0{}\0{}\0{}\0{}\0{}\0",
+            "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0",
             server.id,
             server.host,
             server.port,
@@ -180,6 +219,7 @@ pub fn route_signature(route: &ConnectionRoute, generation: u64) -> String {
             server.auth,
             server.key_path,
             server.fingerprint,
+            route.revisions().get(index).copied().unwrap_or(0),
         ));
     }
     signature
@@ -301,5 +341,37 @@ mod tests {
         changed[0].host = "other.internal".into();
         let changed_route = resolve_route(&changed, "target").unwrap();
         assert_ne!(original, route_signature(&changed_route, 1));
+    }
+
+    #[test]
+    fn per_hop_revisions_invalidate_only_routes_through_that_hop() {
+        let servers = vec![
+            server("a", None),
+            server("b", Some("a")),
+            server("independent", None),
+        ];
+        let revisions = std::collections::HashMap::from([
+            ("a".to_owned(), 1_u64),
+            ("b".to_owned(), 0),
+            ("independent".to_owned(), 0),
+        ]);
+        let through_a = ConnectionRoute::with_config(
+            resolve_route(&servers, "b").unwrap().servers().to_vec(),
+            &revisions,
+            0,
+        );
+        let independent = ConnectionRoute::with_config(
+            resolve_route(&servers, "independent")
+                .unwrap()
+                .servers()
+                .to_vec(),
+            &revisions,
+            0,
+        );
+        let old_through_a = route_signature(&ConnectionRoute::new(through_a.servers().to_vec()), 0);
+        let old_independent =
+            route_signature(&ConnectionRoute::new(independent.servers().to_vec()), 0);
+        assert_ne!(old_through_a, route_signature(&through_a, 0));
+        assert_eq!(old_independent, route_signature(&independent, 0));
     }
 }

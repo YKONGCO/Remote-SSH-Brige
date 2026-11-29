@@ -97,10 +97,9 @@ impl Drop for ConnectSlot {
     }
 }
 
-pub(crate) fn connect_slot(server: &Server) -> Result<ConnectSlot> {
+pub(crate) fn connect_slot(server: &Server, deadline: Instant) -> Result<ConnectSlot> {
     let throttle = CONNECT_THROTTLE.get_or_init(ConnectThrottle::new);
     let key = format!("{}:{}:{}", server.host, server.port, server.username);
-    let deadline = Instant::now() + Duration::from_secs(30);
     let mut state = throttle.state.lock().unwrap();
     loop {
         let count = state.get(&key).copied().unwrap_or(0);
@@ -297,8 +296,10 @@ fn handshake_over_transport(
 ) -> Result<Session> {
     let remaining = deadline
         .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(settings.handshake_timeout_secs))
-        .max(Duration::from_millis(100));
+        .min(Duration::from_secs(settings.handshake_timeout_secs));
+    if remaining.is_zero() {
+        bail!("Connection deadline exceeded before SSH handshake");
+    }
     let timeout_socket = transport.stream().try_clone()?;
     timeout_socket.set_read_timeout(Some(remaining))?;
     timeout_socket.set_write_timeout(Some(remaining))?;
@@ -364,35 +365,35 @@ fn authenticate_session(
     stats: &mut ConnectionStats,
 ) -> Result<()> {
     let auth_start = Instant::now();
-    let auth_result: Result<()> = match server.auth.as_str() {
-        "password" => {
-            let password = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
-                .get_password()
-                .context("SSH password is not configured")?;
-            session.userauth_password(&server.username, &password)?;
-            Ok(())
+    let auth_result: Result<()> = (|| -> Result<()> {
+        match server.auth.as_str() {
+            "password" => {
+                let password = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
+                    .get_password()
+                    .context("SSH password is not configured")?;
+                session.userauth_password(&server.username, &password)?;
+            }
+            "key" => {
+                let passphrase =
+                    match keyring::Entry::new("dev.remotedesk.ssh", &server.id)?.get_password() {
+                        Ok(passphrase) => Some(passphrase),
+                        Err(keyring::Error::NoEntry) => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                session.userauth_pubkey_file(
+                    &server.username,
+                    None,
+                    Path::new(&server.key_path),
+                    passphrase.as_deref(),
+                )?;
+            }
+            "agent" => {
+                session.userauth_agent(&server.username)?;
+            }
+            _ => bail!("Unsupported SSH authentication method"),
         }
-        "key" => {
-            let passphrase =
-                match keyring::Entry::new("dev.remotedesk.ssh", &server.id)?.get_password() {
-                    Ok(passphrase) => Some(passphrase),
-                    Err(keyring::Error::NoEntry) => None,
-                    Err(error) => return Err(error.into()),
-                };
-            session.userauth_pubkey_file(
-                &server.username,
-                None,
-                Path::new(&server.key_path),
-                passphrase.as_deref(),
-            )?;
-            Ok(())
-        }
-        "agent" => {
-            session.userauth_agent(&server.username)?;
-            Ok(())
-        }
-        _ => bail!("Unsupported SSH authentication method"),
-    };
+        Ok(())
+    })();
     stats.authentication_ms += auth_start.elapsed().as_millis() as u64;
     if let Err(error) = auth_result {
         return Err(if is_jump {
@@ -454,21 +455,25 @@ fn connect_route_inner(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
     mode: TargetMode,
+    cancelled: Option<&dyn Fn() -> bool>,
+    deadline: Instant,
 ) -> Result<(Session, ConnectionStats)> {
     let mut stats = ConnectionStats::default();
-    let permits = jump_transport::acquire_jump_permits(route)
+    let permits = jump_transport::acquire_jump_permits_with(route, cancelled, deadline)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
-    let deadline = route_deadline(settings);
     let servers = route.servers();
     let mut transport: Option<Transport> = None;
 
     for (hop, server) in servers.iter().enumerate() {
+        if cancelled.is_some_and(|cancel| cancel()) {
+            bail!("Connection attempt was cancelled");
+        }
         let is_jump = hop + 1 < servers.len();
         if is_jump {
             jump_transport::validate_jump_server(server, hop)?;
         }
         let slot_start = Instant::now();
-        let _slot = connect_slot(server)
+        let _slot = connect_slot(server, deadline)
             .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
         stats.slot_wait_ms += slot_start.elapsed().as_millis() as u64;
 
@@ -520,6 +525,8 @@ fn connect_route_inner(
             channel,
             permits.clone(),
             Duration::from_secs(settings.io_timeout_secs),
+            server.id.clone(),
+            hop,
         )?;
         transport = Some(Transport::Jump(socket));
     }
@@ -531,7 +538,29 @@ pub(crate) fn connect_route(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
 ) -> Result<(Session, ConnectionStats)> {
-    connect_route_inner(route, settings, TargetMode::Authenticated)
+    connect_route_inner(
+        route,
+        settings,
+        TargetMode::Authenticated,
+        None,
+        route_deadline(settings),
+    )
+}
+
+/// Variant used by cancellable terminal creation; the cancellation signal is
+/// also observed while waiting for jump-server permits and handshake slots.
+pub(crate) fn connect_route_cancellable(
+    route: &ConnectionRoute,
+    settings: &RuntimeSettings,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Session, ConnectionStats)> {
+    connect_route_inner(
+        route,
+        settings,
+        TargetMode::Authenticated,
+        Some(cancelled),
+        route_deadline(settings),
+    )
 }
 
 /// Handshakes the target without trusting/authenticating it; every upstream
@@ -541,9 +570,17 @@ pub(crate) fn handshake_route(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
 ) -> Result<Session> {
-    connect_route_inner(route, settings, TargetMode::HandshakeOnly).map(|(session, _)| session)
+    connect_route_inner(
+        route,
+        settings,
+        TargetMode::HandshakeOnly,
+        None,
+        route_deadline(settings),
+    )
+    .map(|(session, _)| session)
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn probe_fingerprint(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
@@ -555,6 +592,10 @@ pub fn handshake(server: &Server) -> Result<Session> {
     handshake_with_settings(server, &RuntimeSettings::default())
 }
 pub fn handshake_with_settings(server: &Server, settings: &RuntimeSettings) -> Result<Session> {
+    anyhow::ensure!(
+        server.jump_server_id.is_none(),
+        "Server has a jump server configured; resolve a ConnectionRoute instead"
+    );
     let route = ConnectionRoute::new(vec![server.clone()]);
     handshake_route(&route, settings)
 }
@@ -578,6 +619,10 @@ pub(crate) fn connect_with_stats(
     server: &Server,
     settings: &RuntimeSettings,
 ) -> Result<(Session, ConnectionStats)> {
+    anyhow::ensure!(
+        server.jump_server_id.is_none(),
+        "Server has a jump server configured; resolve a ConnectionRoute instead"
+    );
     let route = ConnectionRoute::new(vec![server.clone()]);
     connect_route(&route, settings)
 }

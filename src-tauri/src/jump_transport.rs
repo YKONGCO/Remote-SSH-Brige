@@ -14,7 +14,7 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ use std::os::windows::io::{AsRawSocket, RawSocket};
 /// Maximum number of concurrently established upstream sessions per jump
 /// server. This is an internal default; no user-facing setting is added.
 const MAX_JUMP_SESSIONS: usize = 16;
+#[cfg(test)]
 const PERMIT_WAIT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const IDLE_SLEEP: Duration = Duration::from_millis(5);
@@ -62,7 +63,16 @@ impl Drop for JumpPermits {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn acquire_jump_permits(route: &ConnectionRoute) -> Result<Arc<JumpPermits>> {
+    acquire_jump_permits_with(route, None, Instant::now() + PERMIT_WAIT)
+}
+
+pub(crate) fn acquire_jump_permits_with(
+    route: &ConnectionRoute,
+    cancelled: Option<&dyn Fn() -> bool>,
+    deadline: Instant,
+) -> Result<Arc<JumpPermits>> {
     let mut keys: Vec<String> = route
         .hops()
         .iter()
@@ -74,9 +84,18 @@ pub(crate) fn acquire_jump_permits(route: &ConnectionRoute) -> Result<Arc<JumpPe
     if keys.is_empty() {
         return Ok(Arc::new(JumpPermits { keys }));
     }
-    let deadline = Instant::now() + PERMIT_WAIT;
     let mut state = limiter.state.lock().unwrap();
     'outer: loop {
+        if cancelled.is_some_and(|cancel| cancel()) {
+            anyhow::bail!("Jump connection attempt was cancelled");
+        }
+        if Instant::now() >= deadline {
+            return Err(crate::operation_error::error_with_details(
+                "SSH_JUMP_RESOURCE_LIMIT",
+                "Timed out waiting for a jump server connection slot",
+                serde_json::json!({"max_jump_sessions": MAX_JUMP_SESSIONS}),
+            ));
+        }
         // Check every hop before taking any slot: either the whole chain fits
         // or nothing is reserved.
         if keys
@@ -107,12 +126,29 @@ pub(crate) fn acquire_jump_permits(route: &ConnectionRoute) -> Result<Arc<JumpPe
 
 struct RelayState {
     cancel: AtomicBool,
+    broken: AtomicBool,
     /// Duplicate of the relay-side socket, used to unblock the worker on close.
     relay_socket: TcpStream,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Keeps the global jump-server permits alive with the whole chain.
     _permits: Arc<JumpPermits>,
+    server_id: String,
+    hop: usize,
+    last_error: Mutex<Option<String>>,
+    disconnected_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
 }
+
+impl RelayState {
+    fn record_error(&self, reason: String) {
+        *self.last_error.lock().unwrap() = Some(reason);
+        *self.disconnected_at.lock().unwrap() = Some(chrono::Utc::now());
+        self.broken.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.relay_socket.shutdown(Shutdown::Both);
+    }
+}
+
+static RELAY_LOG: Mutex<Vec<Weak<RelayState>>> = Mutex::new(Vec::new());
 
 pub(crate) struct RelayGuard {
     state: Arc<RelayState>,
@@ -174,15 +210,34 @@ pub(crate) fn relay_channel(
     mut channel: Channel,
     permits: Arc<JumpPermits>,
     io_timeout: Duration,
+    server_id: String,
+    hop: usize,
 ) -> Result<JumpSocket> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .context("Cannot create internal jump transport listener")?;
     let address = listener.local_addr()?;
     let mut relay_socket =
         TcpStream::connect(address).context("Cannot connect to internal jump transport")?;
-    let (session_socket, _) = listener
-        .accept()
-        .context("Internal jump transport was not accepted")?;
+    let expected_peer = relay_socket.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let accept_deadline = Instant::now() + Duration::from_secs(5);
+    let (session_socket, _) = loop {
+        match listener.accept() {
+            Ok(pair) if pair.1 == expected_peer => break pair,
+            Ok((unexpected, _)) => {
+                let _ = unexpected.shutdown(Shutdown::Both);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= accept_deadline {
+                    return Err(anyhow::anyhow!(
+                        "Internal jump transport was not paired in time"
+                    ));
+                }
+                std::thread::sleep(IDLE_SLEEP);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     // Only the established sockets remain; the listener is closed immediately.
     drop(listener);
     relay_socket.set_nodelay(true)?;
@@ -193,10 +248,16 @@ pub(crate) fn relay_channel(
 
     let state = Arc::new(RelayState {
         cancel: AtomicBool::new(false),
+        broken: AtomicBool::new(false),
         relay_socket: relay_socket.try_clone()?,
         worker: Mutex::new(None),
         _permits: permits,
+        server_id,
+        hop,
+        last_error: Mutex::new(None),
+        disconnected_at: Mutex::new(None),
     });
+    RELAY_LOG.lock().unwrap().push(Arc::downgrade(&state));
     let worker_state = state.clone();
     let worker = std::thread::Builder::new()
         .name("jump-relay".into())
@@ -230,17 +291,26 @@ fn run_relay(
     let mut sent_eof = false;
     let mut received_eof = false;
     let mut keepalive = Instant::now();
+    let mut idle_ticks: u32 = 0;
     while !state.cancel.load(Ordering::SeqCst) {
         let (sent, received) = match relay.pump(socket, channel) {
             Ok(bytes) => bytes,
             Err(error) if is_retryable(&error) => (0, 0),
-            Err(_) => break,
+            Err(error) => {
+                state.record_error(error.to_string());
+                break;
+            }
         };
         if relay.up_done() && !sent_eof {
             match channel.send_eof() {
                 Ok(()) => sent_eof = true,
-                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => sent_eof = true,
-                Err(_) => break,
+                // Session(-37) is libssh2's EAGAIN: retry on the next tick
+                // instead of pretending the EOF was delivered.
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
+                Err(error) => {
+                    state.record_error(error.to_string());
+                    break;
+                }
             }
         }
         if relay.down_done() && !received_eof {
@@ -257,11 +327,25 @@ fn run_relay(
             keepalive = Instant::now();
         }
         if sent + received == 0 {
-            std::thread::sleep(IDLE_SLEEP);
+            idle_ticks = (idle_ticks + 1).min(8);
+            std::thread::sleep(IDLE_SLEEP.saturating_mul(idle_ticks));
+        } else {
+            idle_ticks = 0;
         }
     }
     let _ = socket.shutdown(Shutdown::Both);
-    let _ = channel.close();
+    for _ in 0..8 {
+        match channel.close() {
+            Ok(()) => break,
+            Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                std::thread::sleep(IDLE_SLEEP);
+            }
+            Err(error) => {
+                state.record_error(error.to_string());
+                break;
+            }
+        }
+    }
     // Dropping `session` here releases the upstream jump session and, through
     // its own transport, any further upstream chain.
     drop(session);
@@ -295,18 +379,42 @@ pub(crate) fn validate_jump_server(server: &crate::model::Server, hop: usize) ->
 
 /// Snapshot of jump-server resource usage for connection diagnostics.
 pub(crate) fn diagnostics() -> serde_json::Value {
-    let Some(limiter) = JUMP_LIMITER.get() else {
-        return serde_json::json!({
-            "active_jump_sessions": 0,
-            "max_per_jump_server": MAX_JUMP_SESSIONS,
-            "by_server": {},
+    let active = JUMP_LIMITER
+        .get()
+        .map(|limiter| {
+            let state = limiter.state.lock().unwrap();
+            serde_json::json!({
+                "active_jump_sessions": state.values().sum::<usize>(),
+                "by_server": &*state,
+            })
+        })
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "active_jump_sessions": 0,
+                "by_server": {},
+            })
         });
-    };
-    let state = limiter.state.lock().unwrap();
+
+    let mut log = RELAY_LOG.lock().unwrap();
+    log.retain(|state| state.upgrade().is_some());
+    let mut failures: Vec<serde_json::Value> = Vec::new();
+    for weak in log.iter() {
+        if let Some(state) = weak.upgrade() {
+            if let Some(error) = state.last_error.lock().unwrap().as_ref() {
+                failures.push(serde_json::json!({
+                    "server_id": state.server_id,
+                    "hop": state.hop,
+                    "reason": error,
+                    "at": state.disconnected_at.lock().unwrap().map(|time| time.to_rfc3339()),
+                }));
+            }
+        }
+    }
     serde_json::json!({
-        "active_jump_sessions": state.values().sum::<usize>(),
+        "active_jump_sessions": active["active_jump_sessions"],
         "max_per_jump_server": MAX_JUMP_SESSIONS,
-        "by_server": &*state,
+        "by_server": active["by_server"],
+        "recent_failures": failures,
     })
 }
 

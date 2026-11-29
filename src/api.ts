@@ -498,6 +498,15 @@ export async function api<T = unknown>(
     else demo.servers[i] = s;
     return s as T;
   }
+  if (command === "route_impact")
+    return {
+      server_id: args.id,
+      dependent_servers: [],
+      terminals: 0,
+      tunnels: 0,
+      jobs: 0,
+      transfers: 0,
+    } as T;
   if (command === "remove_server") {
     demo.servers = demo.servers.filter((s) => s.id !== args.id);
     return undefined as T;

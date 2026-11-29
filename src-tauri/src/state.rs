@@ -37,6 +37,8 @@ impl AppState {
         let database = Database::open(&dir)?;
         let config = Config {
             servers: database.servers()?,
+            revisions: std::collections::HashMap::new(),
+            epoch: 0,
         };
         let audit = database.recent_audits(500)?;
         let settings = database.settings()?;
@@ -105,22 +107,70 @@ impl AppState {
     /// The configuration lock is released before this returns, so callers can
     /// safely perform network operations with the resulting route.
     pub fn route(&self, server_id: &str) -> Result<crate::connection_route::ConnectionRoute> {
-        let servers = self.config.lock().unwrap().servers.clone();
-        crate::connection_route::resolve_route(&servers, server_id)
+        let config = self.config.lock().unwrap();
+        let route = crate::connection_route::resolve_route(&config.servers, server_id)?;
+        Ok(crate::connection_route::ConnectionRoute::with_config(
+            route.servers().to_vec(),
+            &config.revisions,
+            config.epoch,
+        ))
+    }
+
+    /// Counts active tasks that would be affected by a connection change.
+    pub fn route_impact(&self, server_id: &str) -> serde_json::Value {
+        let dependents = {
+            let config = self.config.lock().unwrap();
+            crate::connection_route::dependents(&config.servers, server_id)
+        };
+        let mut ids = vec![server_id.to_owned()];
+        ids.extend(dependents.clone());
+        let terminals = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| ids.contains(&t.info().server_id) && t.info().alive)
+            .count();
+        let tunnels = self
+            .tunnels
+            .list(None)
+            .into_iter()
+            .filter(|t| ids.contains(&t.server_id))
+            .count();
+        let jobs: usize = ids.iter().map(|id| self.jobs.active_count(id)).sum();
+        let transfers: usize = ids.iter().map(|id| self.transfers.active_count(id)).sum();
+        serde_json::json!({
+            "server_id": server_id,
+            "dependent_servers": dependents,
+            "terminals": terminals,
+            "tunnels": tunnels,
+            "jobs": jobs,
+            "transfers": transfers,
+        })
     }
 
     /// Invalidates cached connections for a set of servers after a config change.
-    /// Idle sessions are always evicted; running tunnels and terminals are only
-    /// stopped when the connection identity actually changed.
-    fn invalidate_connections(&self, server_ids: &[String], connection_changed: bool) {
-        self.sessions.bump_generation();
-        self.sftp_sessions.bump_generation();
+    /// Idle sessions are always evicted. Security revocations additionally stop
+    /// running jobs and transfers instead of relying on stale connections.
+    fn invalidate_connections(
+        &self,
+        server_ids: &[String],
+        connection_changed: bool,
+        security_revoked: bool,
+    ) {
         for id in server_ids {
             self.sessions.remove(id);
             self.sftp_sessions.remove(id);
             if connection_changed {
                 self.tunnels.stop_server(id);
                 crate::terminal::close_server(&self.terminals, id);
+            }
+            if security_revoked {
+                // Closing SSH does not necessarily stop a remote process; mark
+                // the job outcome as cancelled/unknown and keep transfer
+                // checkpoints so the user can resume deliberately.
+                self.jobs.close_server(id);
+                self.transfers.pause_server(id);
             }
         }
     }
@@ -327,7 +377,7 @@ impl AppState {
                 server.fingerprint.clear();
             }
             // A different upstream path may reach a different host behind the
-            // same address; the fingerprint is refreshed after saving.
+            // same address; the user must re-verify the target fingerprint.
             if old.jump_server_id != server.jump_server_id {
                 server.fingerprint.clear();
                 server.login_path = None;
@@ -343,11 +393,6 @@ impl AppState {
         if let Some(update) = login_path_update.filter(|_| !identity_changed) {
             server.login_path = update.value;
             server.login_path_synced_at = None;
-        }
-        if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-            keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
-                .set_password(&secret)
-                .context("Cannot save system credentials")?;
         }
         let mut next = config.clone();
         if let Some(s) = next.servers.iter_mut().find(|s| s.id == server.id) {
@@ -386,42 +431,39 @@ impl AppState {
         });
         let route_changed =
             security_changed || affected.iter().any(|id| route_signature_changed(id));
-        self.database.lock().unwrap().save_server(&server)?;
-        *config = next;
-        self.invalidate_connections(&affected, route_changed);
-        drop(config);
+        let credential_changed = secret.as_deref().is_some_and(|secret| !secret.is_empty())
+            || previous
+                .as_ref()
+                .is_some_and(|old| old.auth != server.auth || old.key_path != server.key_path);
+        let connection_changed = route_changed || credential_changed || jump_path_changed;
 
-        // Editing an existing server to use a different jump path must refresh
-        // the target fingerprint automatically. Upstream hops are verified and
-        // authenticated first; if the probe fails the fingerprint stays empty
-        // so the user can still verify it manually.
-        if jump_path_changed && server.enabled {
-            let refreshed = {
-                let route = crate::connection_route::resolve_route(
-                    &self.config.lock().unwrap().servers,
-                    &server.id,
-                )?;
-                let settings = self.settings.lock().unwrap().clone();
-                crate::ssh::probe_fingerprint(&route, &settings).ok()
-            };
-            if let Some(fingerprint) = refreshed {
-                let mut config = self.config.lock().unwrap();
-                if let Some(live) = config.servers.iter_mut().find(|s| s.id == server.id) {
-                    if live.jump_server_id == server.jump_server_id
-                        && live.host == server.host
-                        && live.port == server.port
-                        && live.username == server.username
-                    {
-                        live.fingerprint = fingerprint.clone();
-                        if let Err(error) = self.database.lock().unwrap().save_server(live) {
-                            eprintln!("Cannot persist refreshed fingerprint: {error:#}");
-                        } else {
-                            server.fingerprint = fingerprint;
-                        }
-                    }
-                }
+        // Credentials are written only after the whole configuration passed
+        // validation, so a rejected path change cannot replace a password.
+        if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+            keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
+                .set_password(&secret)
+                .context("Cannot save system credentials")?;
+        }
+
+        // Per-server revisions invalidate only this server and its dependents.
+        let mut revisions = config.revisions.clone();
+        if connection_changed {
+            config.epoch = config.epoch.saturating_add(1);
+            for id in &affected {
+                let revision = revisions.entry(id.clone()).or_insert(0);
+                *revision = revision.saturating_add(1);
             }
         }
+        next.revisions = revisions;
+        next.epoch = config.epoch;
+        self.database.lock().unwrap().save_server(&server)?;
+        *config = next;
+        self.sessions.set_epoch(config.epoch);
+        self.sftp_sessions.set_epoch(config.epoch);
+        self.invalidate_connections(&affected, connection_changed, security_changed);
+        // Changing the upstream path changes which host `host:port` reaches.
+        // The fingerprint must be re-verified explicitly by the user; obtaining
+        // a candidate fingerprint and trusting it stay separate operations.
         Ok(server)
     }
     pub fn sync_login_path(&self, id: &str) -> Result<Server> {
@@ -482,13 +524,17 @@ impl AppState {
         }
         let mut next = config.clone();
         next.servers.retain(|s| s.id != id);
+        next.revisions.remove(id);
+        next.epoch = next.epoch.saturating_add(1);
         self.database.lock().unwrap().remove_server(id)?;
-        self.sessions.bump_generation();
-        self.sftp_sessions.bump_generation();
         self.sessions.remove(id);
         self.sftp_sessions.remove(id);
         self.tunnels.stop_server(id);
+        self.jobs.close_server(id);
+        self.transfers.pause_server(id);
         *config = next;
+        self.sessions.set_epoch(config.epoch);
+        self.sftp_sessions.set_epoch(config.epoch);
         crate::terminal::remove_server(&self.terminals, id);
         match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),

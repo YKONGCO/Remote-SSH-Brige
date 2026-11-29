@@ -1616,3 +1616,54 @@ fn sqlite_v6_upgrades_with_jump_server_column() {
     drop(state);
     cleanup(dir);
 }
+
+#[test]
+fn jump_path_change_requires_explicit_fingerprint_confirmation() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let gateway = state
+        .save_server(
+            Server {
+                name: "Gateway".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let target = state
+        .save_server(
+            Server {
+                name: "Target".into(),
+                host: "10.0.1.9".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let mut trusted = target.clone();
+    trusted.fingerprint = "SHA256:old".into();
+    state.save_server(trusted, None).unwrap();
+    assert_eq!(state.server(&target.id).unwrap().fingerprint, "SHA256:old");
+
+    let (before_revision, before_epoch) = {
+        let config = state.config.lock().unwrap();
+        (config.revisions[&target.id], config.epoch)
+    };
+    let mut edited = state.server(&target.id).unwrap();
+    edited.jump_server_id = Some(gateway.id.clone());
+    let saved = state.save_server(edited, None).unwrap();
+    assert!(
+        saved.fingerprint.is_empty(),
+        "a new path must not auto-trust a fingerprint"
+    );
+    assert!(state.server(&target.id).unwrap().fingerprint.is_empty());
+    let config = state.config.lock().unwrap();
+    assert_eq!(config.revisions[&target.id], before_revision + 1);
+    assert_eq!(config.epoch, before_epoch + 1);
+    drop(config);
+    drop(state);
+    cleanup(dir);
+}

@@ -40,6 +40,9 @@ test("rejects cycles and paths deeper than three jumps", () => {
   ];
   expect(resolveJumpPath(servers, server("d", "c"))).not.toBeNull();
   expect(resolveJumpPath(servers, server("e", "d"))).toBeNull();
+  expect(
+    resolveJumpPath([server("target", "gone")], server("target", "gone")),
+  ).toBeNull();
 });
 
 test("jump candidates are filtered by identity state and cycles", () => {
@@ -54,9 +57,11 @@ test("jump candidates are filtered by identity state and cycles", () => {
   expect(canUseAsJump(servers, servers[0], "self").reason).toBe(
     "不能选择当前服务器",
   );
-  expect(canUseAsJump(servers, servers[1], "self").reason).toBe("服务器已禁用");
+  expect(canUseAsJump(servers, servers[1], "self").reason).toBe(
+    "上游跳板机已禁用",
+  );
   expect(canUseAsJump(servers, servers[2], "self").reason).toBe(
-    "主机指纹尚未验证",
+    "上游跳板机主机指纹尚未验证",
   );
   expect(canUseAsJump(servers, servers[3], "self").reason).toBe(
     "会造成循环引用",

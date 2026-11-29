@@ -103,6 +103,39 @@ impl TransferManager {
             }
         }
     }
+    /// Pauses every active transfer of one server, keeping checkpoint and
+    /// verification state so the user can resume after reconfiguration.
+    pub fn pause_server(&self, server_id: &str) {
+        for h in self.items.lock().unwrap().values() {
+            if h.snapshot().server_id != server_id {
+                continue;
+            }
+            if h.control
+                .compare_exchange(0, 4, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.scheduler.cancel(&h.snapshot().transfer_id);
+                h.update(|s| {
+                    s.status = "paused".into();
+                    s.phase = "paused".into();
+                });
+                let _ = h.persist();
+            }
+        }
+    }
+
+    pub fn active_count(&self, server_id: &str) -> usize {
+        self.items
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| {
+                let view = h.snapshot();
+                view.server_id == server_id && !terminal(&view.status)
+            })
+            .count()
+    }
+
     pub fn restore(&self, state: &Arc<AppState>) -> Result<()> {
         *self.state.lock().unwrap() = Arc::downgrade(state);
         self.scheduler

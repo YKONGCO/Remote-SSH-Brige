@@ -213,7 +213,11 @@ impl Database {
         if version > 0 && version < 7 {
             let backup = dir.join("remote-desk.sqlite3.pre-v7.bak");
             if !backup.exists() {
-                fs::copy(dir.join(DATABASE_FILE), &backup)
+                // VACUUM INTO produces a consistent snapshot including WAL
+                // contents; copying the main database file alone could lose
+                // transactions that have not been checkpointed yet.
+                connection
+                    .execute("VACUUM INTO ?1", [backup.to_string_lossy().into_owned()])
                     .context("Cannot back up the database before upgrading to version 7")?;
             }
         }

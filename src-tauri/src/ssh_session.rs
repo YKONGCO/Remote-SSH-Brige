@@ -7,7 +7,7 @@ use ssh2::Session;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -24,9 +24,10 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct SessionManager {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
-    /// Bumped whenever server configuration or credentials change, so an
-    /// in-flight connection cannot be returned to a newly created pool.
-    generation: AtomicU64,
+    /// Mirror of the configuration epoch. Used only to reject a route snapshot
+    /// that became stale while a connection was being established; the pool
+    /// signature itself uses per-hop revisions carried by the route.
+    epoch: AtomicU64,
 }
 
 struct IdleSession {
@@ -59,6 +60,7 @@ struct PoolState {
 struct Pool {
     state: Mutex<PoolState>,
     changed: Condvar,
+    invalidated: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,6 +158,7 @@ impl SessionLease {
             LeaseRole::Terminal => state.terminals = state.terminals.saturating_sub(1),
         }
         if healthy
+            && !pool.invalidated.load(Ordering::SeqCst)
             && role != LeaseRole::Terminal
             && session.authenticated()
             && state.idle.len() < MAX_IDLE
@@ -182,19 +185,39 @@ impl Drop for SessionLease {
 impl SessionManager {
     fn pool(&self, server_id: &str) -> Arc<Pool> {
         let mut pools = self.pools.lock().unwrap();
+        if pools
+            .get(server_id)
+            .is_some_and(|pool| pool.invalidated.load(Ordering::SeqCst))
+        {
+            pools.remove(server_id);
+        }
         pools
             .entry(server_id.to_string())
             .or_insert_with(|| {
                 Arc::new(Pool {
                     state: Mutex::new(PoolState::default()),
                     changed: Condvar::new(),
+                    invalidated: AtomicBool::new(false),
                 })
             })
             .clone()
     }
 
-    pub fn bump_generation(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    /// Mirrors the configuration epoch so in-flight connects can be rejected
+    /// when the configuration changes while they are being established.
+    pub fn set_epoch(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+
+    fn is_current(&self, route: &ConnectionRoute) -> bool {
+        route.is_current(self.epoch.load(Ordering::SeqCst))
+    }
+
+    fn stale_error() -> anyhow::Error {
+        crate::operation_error::error(
+            "SOURCE_CHANGED",
+            "Server configuration changed before the connection was ready",
+        )
     }
 
     pub fn acquire(
@@ -202,11 +225,17 @@ impl SessionManager {
         route: &ConnectionRoute,
         settings: &RuntimeSettings,
     ) -> Result<SessionLease> {
-        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
+        if !self.is_current(route) {
+            return Err(Self::stale_error());
+        }
+        let signature = route_signature(route, route.epoch());
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let mut channel_failures = 0;
         loop {
+            if pool.invalidated.load(Ordering::SeqCst) || !self.is_current(route) {
+                return Err(Self::stale_error());
+            }
             enum Step {
                 Reuse(Session),
                 Connect,
@@ -243,6 +272,13 @@ impl SessionManager {
                 Step::Reuse(session) => {
                     let healthy = session.channel_session().is_ok();
                     let mut state = pool.state.lock().unwrap();
+                    if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                        state.foreground = state.foreground.saturating_sub(1);
+                        state.counters.discarded += 1;
+                        drop(state);
+                        drop(session);
+                        return Err(Self::stale_error());
+                    }
                     if healthy {
                         state.counters.reused += 1;
                         drop(state);
@@ -275,6 +311,12 @@ impl SessionManager {
                     state.connecting = state.connecting.saturating_sub(1);
                     match result {
                         Ok((session, stats)) => {
+                            if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                                state.counters.discarded += 1;
+                                drop(state);
+                                drop(session);
+                                return Err(Self::stale_error());
+                            }
                             state.foreground += 1;
                             state.counters.created += 1;
                             pool.changed.notify_all();
@@ -329,7 +371,10 @@ impl SessionManager {
         settings: &RuntimeSettings,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionLease> {
-        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
+        if !self.is_current(route) {
+            return Err(Self::stale_error());
+        }
+        let signature = route_signature(route, route.epoch());
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let limit = settings.max_terminals.max(1);
@@ -337,6 +382,9 @@ impl SessionManager {
         loop {
             if cancelled() {
                 return Err(terminal_cancelled());
+            }
+            if pool.invalidated.load(Ordering::SeqCst) || !self.is_current(route) {
+                return Err(Self::stale_error());
             }
             enum Step {
                 Reuse(Session),
@@ -360,6 +408,13 @@ impl SessionManager {
                 Step::Reuse(session) => {
                     let healthy = session.channel_session().is_ok();
                     let mut state = pool.state.lock().unwrap();
+                    if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                        state.foreground = state.foreground.saturating_sub(1);
+                        state.counters.discarded += 1;
+                        drop(state);
+                        drop(session);
+                        return Err(Self::stale_error());
+                    }
                     if healthy {
                         state.counters.reused += 1;
                         drop(state);
@@ -397,6 +452,13 @@ impl SessionManager {
                                 drop(state);
                                 drop(session);
                                 return Err(terminal_cancelled());
+                            }
+                            if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                                state.counters.discarded += 1;
+                                pool.changed.notify_all();
+                                drop(state);
+                                drop(session);
+                                return Err(Self::stale_error());
                             }
                             state.terminals += 1;
                             state.counters.created += 1;
@@ -495,7 +557,14 @@ impl SessionManager {
     }
 
     pub fn remove(&self, server_id: &str) {
-        self.pools.lock().unwrap().remove(server_id);
+        let pool = self.pools.lock().unwrap().remove(server_id);
+        if let Some(pool) = pool {
+            pool.invalidated.store(true, Ordering::SeqCst);
+            let mut state = pool.state.lock().unwrap();
+            state.counters.discarded += state.idle.len() as u64;
+            state.idle.clear();
+            pool.changed.notify_all();
+        }
     }
 
     pub fn diagnostics(&self, server_id: &str) -> Value {
@@ -552,7 +621,7 @@ fn connect_with_retry(
         if cancelled() {
             return Err(terminal_cancelled());
         }
-        match crate::ssh::connect_route(route, settings) {
+        match crate::ssh::connect_route_cancellable(route, settings, cancelled) {
             Ok(session) => return Ok(session),
             Err(error) => {
                 if cancelled() {
@@ -603,6 +672,19 @@ mod tests {
         server.username = "root".into();
         server.port = 2222;
         assert_ne!(original, crate::ssh::connection_signature(&server));
+    }
+
+    #[test]
+    fn stale_route_is_rejected_before_connecting() {
+        let manager = SessionManager::default();
+        manager.set_epoch(7);
+        let route = ConnectionRoute::new(vec![Server {
+            id: "stale".into(),
+            ..Default::default()
+        }]);
+        assert!(manager
+            .acquire(&route, &RuntimeSettings::default())
+            .is_err());
     }
 
     #[test]

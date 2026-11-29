@@ -499,8 +499,15 @@ impl Server {
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Config {
     pub servers: Vec<Server>,
+    /// Per-server connection version. Bumped only when a server's connection
+    /// identity or credentials change, so unrelated servers keep their pools.
+    pub revisions: std::collections::HashMap<String, u64>,
+    /// Monotonic counter for connection-affecting changes; used to detect a
+    /// route snapshot becoming stale while a connection is being established.
+    pub epoch: u64,
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

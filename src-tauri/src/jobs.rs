@@ -305,6 +305,33 @@ impl JobManager {
             job.changed.notify_all();
         }
     }
+
+    /// Requests cancellation of every running job on a server. The final
+    /// remote outcome stays unknown; callers must not claim the remote process
+    /// was terminated just because its SSH session was closed.
+    pub fn close_server(&self, server_id: &str) {
+        for job in self.jobs.lock().unwrap().values() {
+            if job.server_id == server_id {
+                let mut data = job.data.lock().unwrap();
+                if data.status == "running" {
+                    data.close = true;
+                    data.status = "cancelled".into();
+                }
+                job.changed.notify_all();
+            }
+        }
+    }
+
+    pub fn active_count(&self, server_id: &str) -> usize {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|job| {
+                job.server_id == server_id && job.data.lock().unwrap().status == "running"
+            })
+            .count()
+    }
 }
 impl Drop for JobManager {
     fn drop(&mut self) {
