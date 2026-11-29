@@ -60,9 +60,11 @@ import {
   Trash2,
   Download,
   LoaderCircle,
+  Network,
 } from "lucide-react";
 import { api, desktop, operate } from "./api";
 import { newServer, labels } from "./types";
+import { formatJumpPath } from "./jump";
 import type {
   Server,
   Snapshot,
@@ -878,6 +880,17 @@ export default function App() {
                                 ? "代理认证"
                                 : "私钥"}
                           </span>
+                          {s.jump_server_id && (
+                            <>
+                              <span className="metadata-separator" />
+                              <span
+                                className="jump-tag"
+                                title={formatJumpPath(data.servers, s)}
+                              >
+                                <Network size={12} /> 跳板
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                       <div className="server-permission">
@@ -1330,6 +1343,7 @@ export default function App() {
         <ServerModal
           initial={modal}
           groups={groups}
+          servers={data.servers}
           onOpenSettings={() => {
             setModal(null);
             setPage("settings");

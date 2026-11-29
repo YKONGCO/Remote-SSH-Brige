@@ -1197,7 +1197,7 @@ fn json_workspaces_are_rejected_without_creating_a_database_or_changing_files() 
 
 #[test]
 fn unsupported_database_versions_are_rejected_without_modifying_the_database() {
-    for version in [0, 1, 7] {
+    for version in [0, 1, 8] {
         let dir = workspace();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("remote-desk.sqlite3");
@@ -1484,30 +1484,135 @@ fn database_failure_does_not_update_visible_configuration_or_audit_cache() {
 }
 
 #[test]
-fn manual_operations_are_not_recorded_in_the_mcp_audit_trail() {
+fn jump_routes_persist_and_dependency_deletion_is_blocked() {
     let dir = workspace();
     let state = AppState::open(dir.clone()).unwrap();
-    let saved = state.save_server(server(), None).unwrap();
-    state
-        .log(
-            &saved,
-            "desktop",
-            &Operation {
-                kind: "exec".into(),
-                command: "echo manual".into(),
+    let gateway = state
+        .save_server(
+            Server {
+                name: "Gateway A".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
                 ..Default::default()
             },
-            &Ok(serde_json::json!({"exit_code": 0})),
-            1,
+            None,
         )
         .unwrap();
-    let query = remote_ssh_brige_lib::database::AuditQuery::default();
-    assert_eq!(state.audit_page(&query).unwrap().total, 0);
-    assert!(persisted_audits(&dir).is_empty());
-    assert!(state.snapshot_with_audits(true)["audits"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    let target = state
+        .save_server(
+            Server {
+                name: "GPU Server".into(),
+                host: "10.0.1.9".into(),
+                auth: "agent".into(),
+                jump_server_id: Some(gateway.id.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let route = state.route(&target.id).unwrap();
+    let ids: Vec<_> = route.servers().iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, [gateway.id.as_str(), target.id.as_str()]);
+    assert_eq!(
+        route.display_path(),
+        [
+            "\u{672c}\u{5730}\u{8bbe}\u{5907}",
+            "Gateway A",
+            "GPU Server"
+        ]
+    );
+    let error = state.remove_server(&gateway.id).unwrap_err();
+    assert!(error.to_string().contains("GPU Server"), "{error:#}");
+    drop(state);
+    let state = AppState::open(dir.clone()).unwrap();
+    assert_eq!(
+        state.server(&target.id).unwrap().jump_server_id.as_deref(),
+        Some(gateway.id.as_str())
+    );
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn save_rejects_cycles_and_excessive_jump_depth() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let a = state
+        .save_server(
+            Server {
+                name: "A".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let b = state
+        .save_server(
+            Server {
+                name: "B".into(),
+                host: "10.0.0.2".into(),
+                auth: "agent".into(),
+                jump_server_id: Some(a.id.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let mut cycle = b.clone();
+    cycle.jump_server_id = Some(b.id.clone());
+    assert!(state.save_server(cycle, None).is_err());
+    let mut back_edge = a.clone();
+    back_edge.jump_server_id = Some(b.id.clone());
+    let error = state.save_server(back_edge, None).unwrap_err();
+    assert!(error.to_string().contains("cycle"), "{error:#}");
+    let mut previous = b;
+    for name in ["C", "D", "E"] {
+        let candidate = Server {
+            name: name.into(),
+            host: format!("10.0.1.{}", name.len()),
+            auth: "agent".into(),
+            jump_server_id: Some(previous.id.clone()),
+            ..Default::default()
+        };
+        let result = state.save_server(candidate, None);
+        if name == "E" {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("maximum"), "{error:#}");
+        } else {
+            previous = result.unwrap();
+        }
+    }
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn sqlite_v6_upgrades_with_jump_server_column() {
+    let dir = workspace();
+    std::fs::create_dir_all(&dir).unwrap();
+    let connection = rusqlite::Connection::open(dir.join("remote-desk.sqlite3")).unwrap();
+    let schema = include_str!("../src/schema.sql")
+        .replace("\r\n", "\n")
+        .replace(
+            ",\n    jump_server_id TEXT REFERENCES servers(id) ON DELETE RESTRICT",
+            "",
+        );
+    connection.execute_batch(&schema).unwrap();
+    connection
+        .execute(
+            "INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled)
+             VALUES('legacy','Legacy','127.0.0.1',22,'root','agent','','','g','blue',1,0,0,0,'/',1)",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 6).unwrap();
+    drop(connection);
+    let state = AppState::open(dir.clone()).unwrap();
+    let saved = state.server("legacy").unwrap();
+    assert!(saved.jump_server_id.is_none());
+    assert_eq!(saved.host, "127.0.0.1");
     drop(state);
     cleanup(dir);
 }

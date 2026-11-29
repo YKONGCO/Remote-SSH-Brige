@@ -333,9 +333,10 @@ pub(crate) fn transfer(
     h.check_cancelled()?;
     let mut connection = settings.clone();
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
+    let route = state.route(&server.id)?;
     let mut lease = state
         .sftp_sessions
-        .acquire(server, &connection)
+        .acquire(&route, &connection)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
     h.session_reused(lease.reused());
     let outcome = transfer_with_session(

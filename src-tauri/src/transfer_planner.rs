@@ -151,7 +151,11 @@ fn plan(
     } else {
         let mut connection = settings.clone();
         connection.io_timeout_secs = settings.transfers.io_timeout_secs;
-        Some(state.sftp_sessions.acquire(server, &connection)?)
+        Some(
+            state
+                .sftp_sessions
+                .acquire(&state.route(&server.id)?, &connection)?,
+        )
     };
     let result = (|| -> Result<Plan> {
         let sftp = match lease.as_mut() {

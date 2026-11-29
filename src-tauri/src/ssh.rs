@@ -1,5 +1,9 @@
+#[cfg(test)]
+use crate::connection_route::route_signature;
 use crate::{
+    connection_route::{jump_error, ConnectionRoute},
     file_tools,
+    jump_transport::{self, JumpSocket},
     model::{FileRequest, Operation, RuntimeSettings, Server, WriteMode},
 };
 use anyhow::{bail, Context, Result};
@@ -16,11 +20,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket, RawSocket};
+
+#[cfg(test)]
 pub(crate) fn connection_signature(server: &Server) -> String {
-    format!(
-        "{}\0{}\0{}\0{}\0{}\0{}",
-        server.host, server.port, server.username, server.auth, server.key_path, server.fingerprint
-    )
+    route_signature(&ConnectionRoute::new(vec![server.clone()]), 0)
+}
+
+/// Transport used for one hop of a connection route. A direct hop owns a TCP
+/// stream; a jump hop owns the internal socket whose relay carries the SSH
+/// session through the upstream jump server's channel.
+enum Transport {
+    Direct(TcpStream),
+    Jump(JumpSocket),
+}
+
+impl Transport {
+    fn stream(&self) -> &TcpStream {
+        match self {
+            Self::Direct(tcp) => tcp,
+            Self::Jump(socket) => socket.stream(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsRawFd for Transport {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream().as_raw_fd()
+    }
+}
+
+#[cfg(windows)]
+impl AsRawSocket for Transport {
+    fn as_raw_socket(&self) -> RawSocket {
+        self.stream().as_raw_socket()
+    }
 }
 
 struct ConnectThrottle {
@@ -98,8 +136,8 @@ pub fn command_with_login_path(server: &Server, command: &str) -> String {
     }
 }
 
-pub fn sync_login_path(server: &Server, settings: &RuntimeSettings) -> Result<String> {
-    let session = connect_with_settings(server, settings)?;
+pub fn sync_login_path(route: &ConnectionRoute, settings: &RuntimeSettings) -> Result<String> {
+    let (session, _) = connect_route(route, settings)?;
     let mut channel = session.channel_session()?;
 
     channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
@@ -194,33 +232,29 @@ fn millis(timeout: Duration) -> u32 {
     timeout.as_millis().min(u32::MAX as u128) as u32
 }
 
-pub fn handshake(server: &Server) -> Result<Session> {
-    handshake_with_settings(server, &RuntimeSettings::default())
-}
-pub fn handshake_with_settings(server: &Server, settings: &RuntimeSettings) -> Result<Session> {
-    let _slot = connect_slot(server)?;
-    let (session, _) = handshake_timed(server, settings)
-        .map_err(|e| crate::operation_error::with_stage(e, "connection"))?;
-    Ok(session)
-}
-
-fn handshake_timed(
-    server: &Server,
-    settings: &RuntimeSettings,
-) -> Result<(Session, HandshakeStats)> {
-    let mut stats = HandshakeStats::default();
-    let resolve_start = Instant::now();
-    let addresses = (server.host.as_str(), server.port)
-        .to_socket_addrs()
-        .context("Cannot resolve SSH server address")?;
-    stats.dns_resolve_ms = resolve_start.elapsed().as_millis() as u64;
-    let deadline = Instant::now()
+fn route_deadline(settings: &RuntimeSettings) -> Instant {
+    Instant::now()
         + Duration::from_secs(
             settings
                 .connect_timeout_secs
                 .saturating_add(settings.handshake_timeout_secs)
                 .saturating_add(5),
-        );
+        )
+}
+
+/// Opens the first transport hop with local DNS resolution and TCP connect.
+fn connect_direct_transport(
+    server: &Server,
+    settings: &RuntimeSettings,
+    deadline: Instant,
+    stats: &mut HandshakeStats,
+) -> Result<TcpStream> {
+    let resolve_start = Instant::now();
+    let addresses = (server.host.as_str(), server.port)
+        .to_socket_addrs()
+        .context("Cannot resolve SSH server address")?;
+    stats.dns_resolve_ms = resolve_start.elapsed().as_millis() as u64;
+
     let connect_start = Instant::now();
     let mut connection = None;
     let mut failures = Vec::new();
@@ -235,9 +269,11 @@ fn handshake_timed(
                 connection = Some(tcp);
                 break;
             }
-            Err(e) => failures.push(
-                json!({"address":addr.to_string(),"reason":e.to_string(),"os_code":e.raw_os_error()}),
-            ),
+            Err(error) => failures.push(json!({
+                "address": addr.to_string(),
+                "reason": error.to_string(),
+                "os_code": error.raw_os_error(),
+            })),
         }
     }
     stats.tcp_connect_ms = connect_start.elapsed().as_millis() as u64;
@@ -249,24 +285,280 @@ fn handshake_timed(
         )
     })?;
     tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+/// Completes an SSH handshake over an already established transport.
+fn handshake_over_transport(
+    transport: Transport,
+    settings: &RuntimeSettings,
+    deadline: Instant,
+    stats: &mut HandshakeStats,
+) -> Result<Session> {
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(settings.handshake_timeout_secs))
         .max(Duration::from_millis(100));
-    tcp.set_read_timeout(Some(remaining))?;
-    tcp.set_write_timeout(Some(remaining))?;
-    let socket = tcp.try_clone()?;
+    let timeout_socket = transport.stream().try_clone()?;
+    timeout_socket.set_read_timeout(Some(remaining))?;
+    timeout_socket.set_write_timeout(Some(remaining))?;
     let mut session = Session::new()?;
-    session.set_tcp_stream(tcp);
+    session.set_tcp_stream(transport);
     session.set_timeout(millis(remaining));
-    let handshake_start = Instant::now();
+    let start = Instant::now();
     session.handshake()?;
-    stats.handshake_ms = handshake_start.elapsed().as_millis() as u64;
-    socket.set_read_timeout(Some(Duration::from_secs(settings.io_timeout_secs)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(settings.io_timeout_secs)))?;
+    stats.handshake_ms += start.elapsed().as_millis() as u64;
+    let io_timeout = Duration::from_secs(settings.io_timeout_secs);
+    timeout_socket.set_read_timeout(Some(io_timeout))?;
+    timeout_socket.set_write_timeout(Some(io_timeout))?;
     session.set_timeout((settings.io_timeout_secs * 1000) as u32);
-    Ok((session, stats))
+    Ok(session)
 }
+
+fn verify_host_key(session: &Session, server: &Server, is_jump: bool, hop: usize) -> Result<()> {
+    let actual = fingerprint(session)?;
+    if server.fingerprint.trim().is_empty() {
+        return Err(if is_jump {
+            jump_error(
+                "SSH_JUMP_HOST_UNTRUSTED",
+                "Jump server host fingerprint is not verified yet",
+                server,
+                hop,
+                "host_verification",
+                json!({"actual_fingerprint": actual}),
+            )
+        } else {
+            crate::operation_error::error_with_details(
+                "SSH_HOST_UNTRUSTED",
+                "SSH host is not trusted; verify its fingerprint",
+                json!({"actual_fingerprint": actual}),
+            )
+        });
+    }
+    if actual != server.fingerprint {
+        return Err(if is_jump {
+            jump_error(
+                "SSH_JUMP_HOST_KEY_MISMATCH",
+                "Jump server host fingerprint mismatch; connection aborted",
+                server,
+                hop,
+                "host_verification",
+                json!({"actual_fingerprint": actual, "expected_fingerprint": server.fingerprint}),
+            )
+        } else {
+            crate::operation_error::error_with_details(
+                "SSH_HOST_KEY_MISMATCH",
+                "SSH host fingerprint mismatch; connection aborted",
+                json!({"actual_fingerprint": actual, "expected_fingerprint": server.fingerprint}),
+            )
+        });
+    }
+    Ok(())
+}
+
+fn authenticate_session(
+    session: &Session,
+    server: &Server,
+    is_jump: bool,
+    hop: usize,
+    stats: &mut ConnectionStats,
+) -> Result<()> {
+    let auth_start = Instant::now();
+    let auth_result: Result<()> = match server.auth.as_str() {
+        "password" => {
+            let password = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
+                .get_password()
+                .context("SSH password is not configured")?;
+            session.userauth_password(&server.username, &password)?;
+            Ok(())
+        }
+        "key" => {
+            let passphrase =
+                match keyring::Entry::new("dev.remotedesk.ssh", &server.id)?.get_password() {
+                    Ok(passphrase) => Some(passphrase),
+                    Err(keyring::Error::NoEntry) => None,
+                    Err(error) => return Err(error.into()),
+                };
+            session.userauth_pubkey_file(
+                &server.username,
+                None,
+                Path::new(&server.key_path),
+                passphrase.as_deref(),
+            )?;
+            Ok(())
+        }
+        "agent" => {
+            session.userauth_agent(&server.username)?;
+            Ok(())
+        }
+        _ => bail!("Unsupported SSH authentication method"),
+    };
+    stats.authentication_ms += auth_start.elapsed().as_millis() as u64;
+    if let Err(error) = auth_result {
+        return Err(if is_jump {
+            jump_error(
+                "SSH_JUMP_AUTH_FAILED",
+                "Jump server authentication failed",
+                server,
+                hop,
+                "authentication",
+                json!({"reason": crate::operation_error::error_message(&error)}),
+            )
+        } else {
+            error
+        });
+    }
+    if !session.authenticated() {
+        return Err(if is_jump {
+            jump_error(
+                "SSH_JUMP_AUTH_FAILED",
+                "Jump server authentication failed",
+                server,
+                hop,
+                "authentication",
+                json!({}),
+            )
+        } else {
+            bail!("SSH authentication failed")
+        });
+    }
+    Ok(())
+}
+
+fn hop_connect_error(
+    error: anyhow::Error,
+    server: &Server,
+    is_jump: bool,
+    hop: usize,
+) -> anyhow::Error {
+    if !is_jump {
+        return crate::operation_error::with_stage(error, "connection");
+    }
+    jump_error(
+        "SSH_JUMP_CONNECT_FAILED",
+        "Cannot establish SSH session through jump server",
+        server,
+        hop,
+        "connection",
+        json!({"reason": crate::operation_error::error_message(&error)}),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetMode {
+    Authenticated,
+    HandshakeOnly,
+}
+
+fn connect_route_inner(
+    route: &ConnectionRoute,
+    settings: &RuntimeSettings,
+    mode: TargetMode,
+) -> Result<(Session, ConnectionStats)> {
+    let mut stats = ConnectionStats::default();
+    let permits = jump_transport::acquire_jump_permits(route)
+        .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
+    let deadline = route_deadline(settings);
+    let servers = route.servers();
+    let mut transport: Option<Transport> = None;
+
+    for (hop, server) in servers.iter().enumerate() {
+        let is_jump = hop + 1 < servers.len();
+        if is_jump {
+            jump_transport::validate_jump_server(server, hop)?;
+        }
+        let slot_start = Instant::now();
+        let _slot = connect_slot(server)
+            .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
+        stats.slot_wait_ms += slot_start.elapsed().as_millis() as u64;
+
+        let mut handshake_stats = HandshakeStats::default();
+        let next_transport = match transport.take() {
+            Some(existing) => existing,
+            None => Transport::Direct(connect_direct_transport(
+                server,
+                settings,
+                deadline,
+                &mut handshake_stats,
+            )?),
+        };
+        let session =
+            handshake_over_transport(next_transport, settings, deadline, &mut handshake_stats)
+                .map_err(|error| hop_connect_error(error, server, is_jump, hop))?;
+        stats.dns_resolve_ms += handshake_stats.dns_resolve_ms;
+        stats.tcp_connect_ms += handshake_stats.tcp_connect_ms;
+        stats.handshake_ms += handshake_stats.handshake_ms;
+
+        if is_jump || mode == TargetMode::Authenticated {
+            verify_host_key(&session, server, is_jump, hop)?;
+            authenticate_session(&session, server, is_jump, hop, &mut stats)?;
+        }
+        if !is_jump {
+            return Ok((session, stats));
+        }
+
+        let next = &servers[hop + 1];
+        let channel = session
+            .channel_direct_tcpip(&next.host, next.port, None)
+            .map_err(|error| {
+                jump_error(
+                    "SSH_JUMP_FORWARD_FAILED",
+                    "Jump server refused or could not open the TCP forwarding channel",
+                    server,
+                    hop,
+                    "forwarding",
+                    json!({
+                        "reason": error.to_string(),
+                        "next_server_id": next.id,
+                        "next_host": next.host,
+                        "next_port": next.port,
+                    }),
+                )
+            })?;
+        let socket = jump_transport::relay_channel(
+            session,
+            channel,
+            permits.clone(),
+            Duration::from_secs(settings.io_timeout_secs),
+        )?;
+        transport = Some(Transport::Jump(socket));
+    }
+    unreachable!("a connection route always contains a target server")
+}
+
+/// Establishes a fully authenticated session to the target over its route.
+pub(crate) fn connect_route(
+    route: &ConnectionRoute,
+    settings: &RuntimeSettings,
+) -> Result<(Session, ConnectionStats)> {
+    connect_route_inner(route, settings, TargetMode::Authenticated)
+}
+
+/// Handshakes the target without trusting/authenticating it; every upstream
+/// jump server is still fully verified and authenticated. Used for the initial
+/// host fingerprint probe.
+pub(crate) fn handshake_route(
+    route: &ConnectionRoute,
+    settings: &RuntimeSettings,
+) -> Result<Session> {
+    connect_route_inner(route, settings, TargetMode::HandshakeOnly).map(|(session, _)| session)
+}
+
+pub(crate) fn probe_fingerprint(
+    route: &ConnectionRoute,
+    settings: &RuntimeSettings,
+) -> Result<String> {
+    fingerprint(&handshake_route(route, settings)?)
+}
+
+pub fn handshake(server: &Server) -> Result<Session> {
+    handshake_with_settings(server, &RuntimeSettings::default())
+}
+pub fn handshake_with_settings(server: &Server, settings: &RuntimeSettings) -> Result<Session> {
+    let route = ConnectionRoute::new(vec![server.clone()]);
+    handshake_route(&route, settings)
+}
+
 pub fn fingerprint(session: &Session) -> Result<String> {
     let (key, _) = session
         .host_key()
@@ -286,61 +578,8 @@ pub(crate) fn connect_with_stats(
     server: &Server,
     settings: &RuntimeSettings,
 ) -> Result<(Session, ConnectionStats)> {
-    let mut stats = ConnectionStats::default();
-    let slot_start = Instant::now();
-    let _slot =
-        connect_slot(server).map_err(|e| crate::operation_error::with_stage(e, "connection"))?;
-    stats.slot_wait_ms = slot_start.elapsed().as_millis() as u64;
-    let (session, handshake) = handshake_timed(server, settings)
-        .map_err(|e| crate::operation_error::with_stage(e, "connection"))?;
-    stats.dns_resolve_ms = handshake.dns_resolve_ms;
-    stats.tcp_connect_ms = handshake.tcp_connect_ms;
-    stats.handshake_ms = handshake.handshake_ms;
-    let actual = fingerprint(&session)?;
-    if server.fingerprint.is_empty() {
-        return Err(crate::operation_error::error_with_details(
-            "SSH_HOST_UNTRUSTED",
-            "SSH host is not trusted; verify its fingerprint",
-            json!({"actual_fingerprint":actual}),
-        ));
-    }
-    if actual != server.fingerprint {
-        return Err(crate::operation_error::error_with_details(
-            "SSH_HOST_KEY_MISMATCH",
-            "SSH host fingerprint mismatch; connection aborted",
-            json!({"actual_fingerprint":actual,"expected_fingerprint":server.fingerprint}),
-        ));
-    }
-    let auth_start = Instant::now();
-    match server.auth.as_str() {
-        "password" => {
-            let password = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
-                .get_password()
-                .context("SSH password is not configured")?;
-            session.userauth_password(&server.username, &password)?;
-        }
-        "key" => {
-            let passphrase =
-                match keyring::Entry::new("dev.remotedesk.ssh", &server.id)?.get_password() {
-                    Ok(p) => Some(p),
-                    Err(keyring::Error::NoEntry) => None,
-                    Err(e) => return Err(e.into()),
-                };
-            session.userauth_pubkey_file(
-                &server.username,
-                None,
-                Path::new(&server.key_path),
-                passphrase.as_deref(),
-            )?;
-        }
-        "agent" => session.userauth_agent(&server.username)?,
-        _ => bail!("Unsupported SSH authentication method"),
-    }
-    stats.authentication_ms = auth_start.elapsed().as_millis() as u64;
-    if !session.authenticated() {
-        bail!("SSH authentication failed")
-    }
-    Ok((session, stats))
+    let route = ConnectionRoute::new(vec![server.clone()]);
+    connect_route(&route, settings)
 }
 pub(crate) fn remote_path(
     sftp: &Sftp,
@@ -523,9 +762,24 @@ pub fn operate_with_settings(
     op: &Operation,
     settings: &RuntimeSettings,
 ) -> Result<Value> {
+    let route = ConnectionRoute::new(vec![server.clone()]);
+    operate_with_route(&route, op, settings)
+}
+
+pub(crate) fn operate_with_route(
+    route: &ConnectionRoute,
+    op: &Operation,
+    settings: &RuntimeSettings,
+) -> Result<Value> {
     let upload_bytes = prepare_operation(op, settings)?;
-    let session = connect_with_settings(server, settings)?;
-    operate_with_session(server, op, settings, &session, upload_bytes.as_deref())
+    let (session, _) = connect_route(route, settings)?;
+    operate_with_session(
+        route.target(),
+        op,
+        settings,
+        &session,
+        upload_bytes.as_deref(),
+    )
 }
 
 pub fn operate_with_session(

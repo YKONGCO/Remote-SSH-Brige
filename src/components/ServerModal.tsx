@@ -23,6 +23,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import type { Server, LoginPathUpdate } from "../types";
+import { canUseAsJump, formatJumpPath, resolveJumpPath } from "../jump";
 import {
   permissionGroups,
   selectedMcpPermissions,
@@ -48,6 +49,7 @@ const serverColors = [
 export function ServerModal({
   initial,
   groups = [],
+  servers = [],
   onClose,
   onSave,
   onOpenSettings,
@@ -57,6 +59,7 @@ export function ServerModal({
   onOpenSettings?: () => void;
   initial: Server;
   groups?: string[];
+  servers?: Server[];
   onClose: () => void;
   onSave: (
     s: Server,
@@ -86,6 +89,15 @@ export function ServerModal({
     null,
   );
   const [settingsError, setSettingsError] = useState("");
+  const previewTarget: Server = {
+    ...server,
+    id: initial.id || "__new__",
+  };
+  const previewServers = servers.some((s) => s.id === previewTarget.id)
+    ? servers.map((s) => (s.id === previewTarget.id ? previewTarget : s))
+    : [...servers, previewTarget];
+  const resolvedPath = resolveJumpPath(previewServers, previewTarget);
+  const useJump = Boolean(server.jump_server_id);
   useEffect(() => {
     let active = true;
     api<RuntimeSettings>("runtime_settings")
@@ -110,7 +122,8 @@ export function ServerModal({
     !!initial.id &&
     (server.host.trim() !== initial.host ||
       server.port !== initial.port ||
-      server.username !== initial.username);
+      server.username !== initial.username ||
+      (server.jump_server_id ?? null) !== (initial.jump_server_id ?? null));
   const mcpEnabled = server.mcp_enabled !== false;
   const connectionChanged =
     identityChanged ||
@@ -268,6 +281,87 @@ export function ServerModal({
               </Select>
             </label>
           </div>
+          <div className="section-label">
+            <ServerIcon size={14} />
+            连接方式
+          </div>
+          <div className="form-grid">
+            <label>
+              连接模式
+              <Select
+                value={useJump ? "jump" : "direct"}
+                onValueChange={(value) =>
+                  set(
+                    "jump_server_id",
+                    value === "jump"
+                      ? (servers.find(
+                          (candidate) =>
+                            canUseAsJump(servers, candidate, previewTarget.id)
+                              .ok,
+                        )?.id ?? null)
+                      : null,
+                  )
+                }
+              >
+                <SelectTrigger aria-label="连接模式">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="direct">直接连接</SelectItem>
+                  <SelectItem value="jump">通过跳板机</SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+            {useJump && (
+              <label>
+                上游跳板机
+                <Select
+                  value={server.jump_server_id ?? ""}
+                  onValueChange={(value) => set("jump_server_id", value)}
+                >
+                  <SelectTrigger aria-label="上游跳板机">
+                    <SelectValue placeholder="选择跳板机" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {servers.map((candidate) => {
+                      const check = canUseAsJump(
+                        servers,
+                        candidate,
+                        previewTarget.id,
+                      );
+                      return (
+                        <SelectItem
+                          key={candidate.id}
+                          value={candidate.id}
+                          disabled={!check.ok}
+                        >
+                          {candidate.name} · {candidate.host}
+                          {candidate.group ? ` · ${candidate.group}` : ""}
+                          {check.ok ? "" : `（${check.reason}）`}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </label>
+            )}
+          </div>
+          {useJump && (
+            <div className="jump-path-preview">
+              <ArrowRight size={14} />
+              <span>
+                {resolvedPath
+                  ? formatJumpPath(previewServers, previewTarget)
+                  : "连接路径无效：请选择有效的跳板机"}
+              </span>
+              {!!initial.id &&
+                initial.jump_server_id !== server.jump_server_id && (
+                  <span className="jump-path-note">
+                    保存后将自动重新获取指纹（需跳板机已验证）
+                  </span>
+                )}
+            </div>
+          )}
           <div className="section-label">
             <KeyRound size={14} />
             身份认证

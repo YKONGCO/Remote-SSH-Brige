@@ -425,6 +425,27 @@
     display: inline-block;
     flex-shrink: 0;
   }
+  .jump-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--route-text, var(--text-secondary));
+  }
+  .jump-path-preview {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: -4px 0 14px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2, rgba(127, 127, 127, 0.08));
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+  .jump-path-note {
+    color: var(--warning-text, var(--text-secondary));
+  }
   .server-permission {
     color: var(--text-secondary);
     font-size: 11px;

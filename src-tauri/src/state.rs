@@ -101,6 +101,30 @@ impl AppState {
                 )
             })
     }
+    /// Resolves a server's full connection path from a configuration snapshot.
+    /// The configuration lock is released before this returns, so callers can
+    /// safely perform network operations with the resulting route.
+    pub fn route(&self, server_id: &str) -> Result<crate::connection_route::ConnectionRoute> {
+        let servers = self.config.lock().unwrap().servers.clone();
+        crate::connection_route::resolve_route(&servers, server_id)
+    }
+
+    /// Invalidates cached connections for a set of servers after a config change.
+    /// Idle sessions are always evicted; running tunnels and terminals are only
+    /// stopped when the connection identity actually changed.
+    fn invalidate_connections(&self, server_ids: &[String], connection_changed: bool) {
+        self.sessions.bump_generation();
+        self.sftp_sessions.bump_generation();
+        for id in server_ids {
+            self.sessions.remove(id);
+            self.sftp_sessions.remove(id);
+            if connection_changed {
+                self.tunnels.stop_server(id);
+                crate::terminal::close_server(&self.terminals, id);
+            }
+        }
+    }
+
     pub fn save_settings(&self, mut settings: RuntimeSettings) -> Result<RuntimeSettings> {
         settings.settings_version = SETTINGS_VERSION;
         settings.validate()?;
@@ -278,6 +302,9 @@ impl AppState {
         }
         let mut config = self.config.lock().unwrap();
         let previous = config.servers.iter().find(|s| s.id == server.id).cloned();
+        let jump_path_changed = previous
+            .as_ref()
+            .is_some_and(|old| old.jump_server_id != server.jump_server_id);
         let identity_changed = config
             .servers
             .iter()
@@ -286,6 +313,7 @@ impl AppState {
                 old.host != server.host
                     || old.port != server.port
                     || old.username != server.username
+                    || old.jump_server_id != server.jump_server_id
             });
         if let Some(old) = config.servers.iter().find(|s| s.id == server.id) {
             server.login_path = old.login_path.clone();
@@ -297,6 +325,13 @@ impl AppState {
             }
             if old.host != server.host || old.port != server.port {
                 server.fingerprint.clear();
+            }
+            // A different upstream path may reach a different host behind the
+            // same address; the fingerprint is refreshed after saving.
+            if old.jump_server_id != server.jump_server_id {
+                server.fingerprint.clear();
+                server.login_path = None;
+                server.login_path_synced_at = None;
             }
         } else {
             server.login_path = None;
@@ -320,24 +355,72 @@ impl AppState {
         } else {
             next.servers.push(server.clone());
         }
-        self.database.lock().unwrap().save_server(&server)?;
-        if config
-            .servers
-            .iter()
-            .find(|s| s.id == server.id)
-            .is_some_and(|old| serde_json::to_value(old).ok() != serde_json::to_value(&server).ok())
-        {
-            self.tunnels.stop_server(&server.id);
-        }
-
-        self.sessions.remove(&server.id);
-        self.sftp_sessions.remove(&server.id);
-        *config = next;
-        if previous.is_some_and(|old| {
-            crate::ssh::connection_signature(&old) != crate::ssh::connection_signature(&server)
+        // Validate the whole snapshot before persisting: the new jump path must
+        // not leave this or any dependent server with an invalid route.
+        crate::connection_route::validate_config(&next.servers)?;
+        let affected = {
+            let mut ids = vec![server.id.clone()];
+            ids.extend(crate::connection_route::dependents(
+                &config.servers,
+                &server.id,
+            ));
+            ids
+        };
+        let route_signature_changed = |id: &str| match (
+            crate::connection_route::resolve_route(&config.servers, id),
+            crate::connection_route::resolve_route(&next.servers, id),
+        ) {
+            (Ok(before), Ok(after)) => {
+                crate::connection_route::route_signature(&before, 0)
+                    != crate::connection_route::route_signature(&after, 0)
+            }
+            _ => true,
+        };
+        // Disabling a server or revoking its host trust must also tear down
+        // dependent connections, even though neither field is part of the
+        // connection signature.
+        let security_changed = previous.as_ref().is_some_and(|old| {
+            (old.enabled && !server.enabled)
+                || (!old.fingerprint.is_empty() && server.fingerprint.is_empty())
                 || (old.allow_terminal && !server.allow_terminal)
-        }) {
-            crate::terminal::close_server(&self.terminals, &server.id);
+        });
+        let route_changed =
+            security_changed || affected.iter().any(|id| route_signature_changed(id));
+        self.database.lock().unwrap().save_server(&server)?;
+        *config = next;
+        self.invalidate_connections(&affected, route_changed);
+        drop(config);
+
+        // Editing an existing server to use a different jump path must refresh
+        // the target fingerprint automatically. Upstream hops are verified and
+        // authenticated first; if the probe fails the fingerprint stays empty
+        // so the user can still verify it manually.
+        if jump_path_changed && server.enabled {
+            let refreshed = {
+                let route = crate::connection_route::resolve_route(
+                    &self.config.lock().unwrap().servers,
+                    &server.id,
+                )?;
+                let settings = self.settings.lock().unwrap().clone();
+                crate::ssh::probe_fingerprint(&route, &settings).ok()
+            };
+            if let Some(fingerprint) = refreshed {
+                let mut config = self.config.lock().unwrap();
+                if let Some(live) = config.servers.iter_mut().find(|s| s.id == server.id) {
+                    if live.jump_server_id == server.jump_server_id
+                        && live.host == server.host
+                        && live.port == server.port
+                        && live.username == server.username
+                    {
+                        live.fingerprint = fingerprint.clone();
+                        if let Err(error) = self.database.lock().unwrap().save_server(live) {
+                            eprintln!("Cannot persist refreshed fingerprint: {error:#}");
+                        } else {
+                            server.fingerprint = fingerprint;
+                        }
+                    }
+                }
+            }
         }
         Ok(server)
     }
@@ -345,7 +428,8 @@ impl AppState {
         let server = self.server(id)?;
         anyhow::ensure!(server.enabled, "Server is disabled");
         let settings = self.settings.lock().unwrap().clone();
-        let path = crate::ssh::sync_login_path(&server, &settings)?;
+        let route = self.route(&server.id)?;
+        let path = crate::ssh::sync_login_path(&route, &settings)?;
         self.store_login_path(&server, path)
     }
 
@@ -383,9 +467,24 @@ impl AppState {
             bail!("Close this server's terminal sessions first")
         }
         let mut config = self.config.lock().unwrap();
+        let dependents = crate::connection_route::dependents(&config.servers, id);
+        if !dependents.is_empty() {
+            let names: Vec<String> = config
+                .servers
+                .iter()
+                .filter(|s| dependents.contains(&s.id))
+                .map(|s| s.name.clone())
+                .collect();
+            bail!(
+                "Cannot delete a jump server that is still in use by: {}",
+                names.join(", ")
+            );
+        }
         let mut next = config.clone();
         next.servers.retain(|s| s.id != id);
         self.database.lock().unwrap().remove_server(id)?;
+        self.sessions.bump_generation();
+        self.sftp_sessions.bump_generation();
         self.sessions.remove(id);
         self.sftp_sessions.remove(id);
         self.tunnels.stop_server(id);
@@ -814,9 +913,10 @@ pub async fn execute_with_progress(
                 let _permit = state.sftp_sessions.acquire_file_operation(&live.id)?;
                 let mut attempts = 0;
                 loop {
+                    let route = state.route(&live.id)?;
                     let mut lease = state
                         .sftp_sessions
-                        .acquire(&live, &settings)
+                        .acquire(&route, &settings)
                         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
                     let result = crate::ssh::operate_with_session(
                         &live,
@@ -853,7 +953,8 @@ pub async fn execute_with_progress(
                     settings = validate_operation(&state, &current, &op, source)?;
                 }
             } else {
-                crate::ssh::operate_with_settings(&live, &op, &settings)
+                let route = state.route(&live.id)?;
+                crate::ssh::operate_with_route(&route, &op, &settings)
             }
         })();
         if source == "mcp" {

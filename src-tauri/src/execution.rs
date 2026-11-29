@@ -20,7 +20,8 @@ fn acquire_channel(
 ) -> Result<(crate::ssh_session::SessionLease, ssh2::Channel)> {
     let mut attempts = 0;
     loop {
-        let mut lease = state.sessions.acquire(server, settings)?;
+        let route = state.route(&server.id)?;
+        let mut lease = state.sessions.acquire(&route, settings)?;
         match lease.session().channel_session() {
             Ok(channel) => return Ok((lease, channel)),
             Err(error) => {

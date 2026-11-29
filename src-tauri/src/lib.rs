@@ -1,10 +1,12 @@
 mod audit_input;
 pub mod clients;
 pub mod command_policy;
+pub mod connection_route;
 pub mod database;
 pub mod execution;
 pub mod file_tools;
 pub mod jobs;
+pub mod jump_transport;
 pub mod mcp;
 mod mcp_args;
 mod mcp_response;
@@ -17,6 +19,7 @@ pub mod ssh;
 pub mod ssh_session;
 pub mod startup;
 pub mod state;
+pub mod tcp_relay;
 pub mod terminal;
 pub(crate) mod transfer_checkpoint;
 pub(crate) mod transfer_engine;
@@ -564,14 +567,12 @@ mod desktop {
     }
     #[tauri::command]
     async fn probe_host(state: Shared<'_>, id: String) -> Result<String, String> {
-        let server = state.server(&id).map_err(|e| e.to_string())?;
+        let route = state.route(&id).map_err(|e| e.to_string())?;
         let settings = state.settings.lock().unwrap().clone();
-        tokio::task::spawn_blocking(move || {
-            ssh::fingerprint(&ssh::handshake_with_settings(&server, &settings)?)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
+        tokio::task::spawn_blocking(move || ssh::probe_fingerprint(&route, &settings))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))
     }
     #[tauri::command]
     async fn operate(state: Shared<'_>, op: model::Operation) -> Result<serde_json::Value, String> {

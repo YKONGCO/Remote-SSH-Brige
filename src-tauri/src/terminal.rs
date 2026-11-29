@@ -451,9 +451,10 @@ fn run_worker(
         .upgrade()
         .context("Application state is no longer available")
         .and_then(|state| {
+            let route = state.route(&server.id)?;
             state
                 .sessions
-                .acquire_terminal(&server, &settings, &cancelled)
+                .acquire_terminal(&route, &settings, &cancelled)
         });
     timings.pool_acquire_ms = acquire_start.elapsed().as_millis() as u64;
     let mut lease = match lease {

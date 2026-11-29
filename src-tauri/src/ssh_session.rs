@@ -1,11 +1,15 @@
-use crate::model::{RuntimeSettings, Server};
+use crate::connection_route::{route_signature, ConnectionRoute};
+use crate::model::RuntimeSettings;
 use crate::ssh::ConnectionStats;
 use anyhow::Result;
 use serde_json::{json, Value};
 use ssh2::Session;
 use std::{
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +24,9 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct SessionManager {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
+    /// Bumped whenever server configuration or credentials change, so an
+    /// in-flight connection cannot be returned to a newly created pool.
+    generation: AtomicU64,
 }
 
 struct IdleSession {
@@ -186,9 +193,17 @@ impl SessionManager {
             .clone()
     }
 
-    pub fn acquire(&self, server: &Server, settings: &RuntimeSettings) -> Result<SessionLease> {
-        let signature = crate::ssh::connection_signature(server);
-        let pool = self.pool(&server.id);
+    pub fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn acquire(
+        &self,
+        route: &ConnectionRoute,
+        settings: &RuntimeSettings,
+    ) -> Result<SessionLease> {
+        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
+        let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let mut channel_failures = 0;
         loop {
@@ -255,7 +270,7 @@ impl SessionManager {
                     continue;
                 }
                 Step::Connect => {
-                    let result = connect_with_retry(server, settings, &|| false);
+                    let result = connect_with_retry(route, settings, &|| false);
                     let mut state = pool.state.lock().unwrap();
                     state.connecting = state.connecting.saturating_sub(1);
                     match result {
@@ -310,12 +325,12 @@ impl SessionManager {
 
     pub fn acquire_terminal(
         &self,
-        server: &Server,
+        route: &ConnectionRoute,
         settings: &RuntimeSettings,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionLease> {
-        let signature = crate::ssh::connection_signature(server);
-        let pool = self.pool(&server.id);
+        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
+        let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let limit = settings.max_terminals.max(1);
         let mut channel_failures = 0;
@@ -371,7 +386,7 @@ impl SessionManager {
                     }
                 }
                 Step::Connect => {
-                    let result = connect_with_retry(server, settings, cancelled);
+                    let result = connect_with_retry(route, settings, cancelled);
                     let mut state = pool.state.lock().unwrap();
                     state.terminal_connecting = state.terminal_connecting.saturating_sub(1);
                     match result {
@@ -491,6 +506,7 @@ impl SessionManager {
                 "connecting": 0, "terminal_connecting": 0,
                 "created": 0, "reused": 0, "failed": 0, "discarded": 0, "timed_out": 0,
                 "last_error": null,
+                "jump": crate::jump_transport::diagnostics(),
                 "limits": {
                     "max_foreground": MAX_FOREGROUND,
                     "max_jobs": MAX_JOBS,
@@ -514,6 +530,7 @@ impl SessionManager {
             "discarded": state.counters.discarded,
             "timed_out": state.counters.timed_out,
             "last_error": state.last_error,
+            "jump": crate::jump_transport::diagnostics(),
             "limits": {
                 "max_foreground": MAX_FOREGROUND,
                 "max_jobs": MAX_JOBS,
@@ -526,7 +543,7 @@ impl SessionManager {
 }
 
 fn connect_with_retry(
-    server: &Server,
+    route: &ConnectionRoute,
     settings: &RuntimeSettings,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Session, ConnectionStats)> {
@@ -535,7 +552,7 @@ fn connect_with_retry(
         if cancelled() {
             return Err(terminal_cancelled());
         }
-        match crate::ssh::connect_with_stats(server, settings) {
+        match crate::ssh::connect_route(route, settings) {
             Ok(session) => return Ok(session),
             Err(error) => {
                 if cancelled() {
@@ -563,6 +580,7 @@ fn terminal_cancelled() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Server;
 
     #[test]
     fn signatures_change_with_connection_identity_but_not_with_name() {

@@ -20,6 +20,7 @@ export interface Server {
   root: string;
   login_path?: string | null;
   login_path_synced_at?: string | null;
+  jump_server_id?: string | null;
 }
 export interface LoginPathUpdate {
   value: string | null;
@@ -189,6 +190,7 @@ export const newServer = (): Server => ({
   mcp_enabled: true,
   mcp_permissions: [...allMcpPermissions],
   root: "/",
+  jump_server_id: null,
 });
 export const labels: Record<string, string> = {
   port_forward_open: "创建端口转发",

@@ -8,6 +8,9 @@ pub const MAX_COMMAND_RULES: usize = 4096;
 
 pub const SETTINGS_VERSION: u32 = 4;
 
+/// Maximum number of jump servers allowed in a single connection route.
+pub const MAX_JUMP_HOPS: usize = 3;
+
 pub const LEGACY_DIAGNOSTIC_COMMANDS: &[&str] = &[
     "pwd", "ls", "cat", "head", "tail", "stat", "file", "du", "df", "free", "uptime", "whoami",
     "id", "uname", "date", "hostname", "ps", "ss", "netstat", "wc", "readlink", "realpath", "true",
@@ -412,6 +415,9 @@ pub struct Server {
     pub root: String,
     pub login_path: Option<String>,
     pub login_path_synced_at: Option<String>,
+    /// Optional upstream jump server. `None` means a direct connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_server_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -440,6 +446,7 @@ impl Default for Server {
             root: "/".into(),
             login_path: None,
             login_path_synced_at: None,
+            jump_server_id: None,
         }
     }
 }

@@ -1,10 +1,14 @@
-use crate::model::{RuntimeSettings, Server};
+use crate::connection_route::{route_signature, ConnectionRoute};
+use crate::model::RuntimeSettings;
 use anyhow::Result;
 use serde_json::{json, Value};
 use ssh2::Session;
 use std::{
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +21,7 @@ const FILE_OPERATION_LIMIT: usize = 2;
 pub struct SftpSessionManager {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
     file_operations: Mutex<HashMap<String, Arc<FileOperationPool>>>,
+    generation: AtomicU64,
 }
 
 struct IdleSession {
@@ -155,10 +160,18 @@ impl SftpSessionManager {
             .clone()
     }
 
-    pub fn acquire(&self, server: &Server, settings: &RuntimeSettings) -> Result<SftpLease> {
-        let signature = crate::ssh::connection_signature(server);
+    pub fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn acquire(
+        &self,
+        route: &ConnectionRoute,
+        settings: &RuntimeSettings,
+    ) -> Result<SftpLease> {
+        let signature = route_signature(route, self.generation.load(Ordering::SeqCst));
         let io_timeout_secs = settings.io_timeout_secs;
-        let pool = self.pool(&server.id);
+        let pool = self.pool(&route.target().id);
         let max_connections = settings
             .transfers
             .per_server_concurrent
@@ -208,7 +221,8 @@ impl SftpSessionManager {
                     pool.changed.notify_all();
                 }
                 Step::Connect => {
-                    let result = crate::ssh::connect_with_settings(server, settings);
+                    let result =
+                        crate::ssh::connect_route(route, settings).map(|(session, _)| session);
                     let mut state = pool.state.lock().unwrap();
                     state.connecting = state.connecting.saturating_sub(1);
                     match result {
@@ -327,6 +341,7 @@ impl SftpSessionManager {
                 "idle": 0, "active": 0, "connecting": 0,
                 "created": 0, "reused": 0, "failed": 0, "discarded": 0, "timed_out": 0,
                 "last_error": null,
+                "jump": crate::jump_transport::diagnostics(),
                 "limits": { "max_idle": MAX_IDLE, "idle_ttl_secs": IDLE_TTL.as_secs(), "file_operation_limit": FILE_OPERATION_LIMIT },
             });
         };
@@ -341,6 +356,7 @@ impl SftpSessionManager {
             "discarded": state.counters.discarded,
             "timed_out": state.counters.timed_out,
             "last_error": state.last_error,
+            "jump": crate::jump_transport::diagnostics(),
             "limits": { "max_idle": MAX_IDLE, "idle_ttl_secs": IDLE_TTL.as_secs(), "file_operation_limit": FILE_OPERATION_LIMIT },
         })
     }
