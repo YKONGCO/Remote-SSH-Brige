@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::connection_route::route_signature;
 use crate::{
     connection_route::{jump_error, ConnectionRoute},
     file_tools,
@@ -27,7 +25,7 @@ use std::os::windows::io::{AsRawSocket, RawSocket};
 
 #[cfg(test)]
 pub(crate) fn connection_signature(server: &Server) -> String {
-    route_signature(&ConnectionRoute::new(vec![server.clone()]), 0)
+    crate::connection_route::connection_identity(&ConnectionRoute::new(vec![server.clone()]))
 }
 
 /// Transport used for one hop of a connection route. A direct hop owns a TCP
@@ -802,11 +800,17 @@ pub fn prepare_operation(op: &Operation, settings: &RuntimeSettings) -> Result<O
     }
 }
 
+/// Direct-only entry point. Callers that hold a server with a jump path must
+/// resolve the full route through `AppState::route` instead of bypassing it.
 pub fn operate_with_settings(
     server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
 ) -> Result<Value> {
+    anyhow::ensure!(
+        server.jump_server_id.is_none(),
+        "Server has a jump server configured; resolve a ConnectionRoute instead"
+    );
     let route = ConnectionRoute::new(vec![server.clone()]);
     operate_with_route(&route, op, settings)
 }

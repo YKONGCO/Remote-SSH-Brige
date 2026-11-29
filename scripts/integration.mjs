@@ -429,6 +429,14 @@ const configServer = {
   ],
   root: "/workspace",
 };
+const gateway = {
+  ...configServer,
+  id: "jump-gateway",
+  name: "Jump gateway",
+  mcp_permissions: [],
+  // Hops do not need to be discoverable; only the target is addressed by MCP.
+  mcp_enabled: false,
+};
 const configServers = [
   configServer,
   { ...configServer, id: "no-job-host", mcp_permissions: ["exec"] },
@@ -455,6 +463,45 @@ const configServers = [
     name: "Wrong fingerprint",
     fingerprint: "SHA256:wrong",
   },
+  // One hop: secondary -> gateway. Two hops: target -> secondary -> gateway.
+  gateway,
+  {
+    ...configServer,
+    id: "jump-secondary",
+    name: "Jump secondary",
+    jump_server_id: gateway.id,
+    mcp_permissions: ["read_file", "list_files", "exec"],
+  },
+  {
+    ...configServer,
+    id: "jump-target",
+    name: "Jump target",
+    jump_server_id: "jump-secondary",
+  },
+  {
+    ...gateway,
+    id: "jump-disabled",
+    name: "Disabled jump",
+    enabled: false,
+  },
+  {
+    ...configServer,
+    id: "jump-disabled-target",
+    name: "Disabled jump target",
+    jump_server_id: "jump-disabled",
+  },
+  {
+    ...gateway,
+    id: "jump-untrusted",
+    name: "Untrusted jump",
+    fingerprint: "",
+  },
+  {
+    ...configServer,
+    id: "jump-untrusted-target",
+    name: "Untrusted jump target",
+    jump_server_id: "jump-untrusted",
+  },
 ];
 const settingsDB = new DatabaseSync(resolve(work, "remote-desk.sqlite3"));
 settingsDB.exec(
@@ -463,8 +510,8 @@ settingsDB.exec(
 settingsDB.exec("PRAGMA user_version=3");
 const insertServer = settingsDB.prepare(`INSERT INTO servers
   (id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,
-   allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+   allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,jump_server_id)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
 for (const server of configServers) {
   insertServer.run(
     server.id,
@@ -484,6 +531,7 @@ for (const server of configServers) {
     server.root,
     Number(server.mcp_enabled !== false),
     JSON.stringify(server.mcp_permissions),
+    server.jump_server_id ?? null,
   );
 }
 settingsDB
@@ -1740,6 +1788,70 @@ try {
     await deniedTransport.close();
   }
   check("MCP SDK rejects unauthorized connection", denied);
+
+  // Real SSH sessions through one and two upstream hops. The fixture forwards
+  // direct-tcpip channels to itself, so every hop is authenticated and its
+  // host key verified exactly like a direct connection.
+  const singleHop = await call("read_file", {
+    server_id: "jump-secondary",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Single-hop jump reads the target file",
+    !singleHop.error && singleHop.value === "hello SSH\n",
+  );
+  const multiHop = await call("read_file", {
+    server_id: "jump-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Multi-hop jump reads the target file",
+    !multiHop.error && multiHop.value === "hello SSH\n",
+  );
+  const multiHopExec = await call("exec", {
+    server_id: "jump-target",
+    command: "printf jump-ok",
+  });
+  check(
+    "Multi-hop jump runs a command on the target",
+    !multiHopExec.error && multiHopExec.value.includes("jump-ok"),
+  );
+  const multiHopWrite = await call("write_file", {
+    server_id: "jump-target",
+    path: "/workspace/jump-write.txt",
+    content: "through hops",
+  });
+  check(
+    "Multi-hop jump writes a file",
+    !multiHopWrite.error,
+    multiHopWrite.value,
+  );
+  const multiHopWritten = await call("read_file", {
+    server_id: "jump-target",
+    path: "/workspace/jump-write.txt",
+  });
+  check(
+    "Multi-hop jump reads back the written file",
+    !multiHopWritten.error && multiHopWritten.value === "through hops",
+  );
+  const disabledHop = await call("read_file", {
+    server_id: "jump-disabled-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Disabled jump server is rejected before connecting",
+    disabledHop.error && disabledHop.value.startsWith("SSH_JUMP_DISABLED:"),
+  );
+  const untrustedHop = await call("read_file", {
+    server_id: "jump-untrusted-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Untrusted jump server is rejected before connecting",
+    untrustedHop.error &&
+      untrustedHop.value.startsWith("SSH_JUMP_HOST_UNTRUSTED:"),
+  );
+
   const { runTransferChecks } = await import("./transfer-checks.mjs");
   await runTransferChecks({
     binary,

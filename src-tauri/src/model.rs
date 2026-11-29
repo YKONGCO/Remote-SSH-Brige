@@ -1,4 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
 pub const MCP_SERVER_NAME: &str = "remote-ssh";
 pub const MCP_SERVER_TITLE: &str = "Remote SSH Brige";
 pub const MAX_TRANSFER_MIB: u64 = 8_589_934_591;
@@ -498,16 +503,46 @@ impl Server {
             .collect()
     }
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+/// Process-local version of one server's complete connection path.
+///
+/// The configuration owns one shared token per server. Route snapshots keep a
+/// clone and their captured value, so any pool can decide on its own whether a
+/// cached connection is still reusable. Nothing here is persisted: sessions
+/// are released when the app exits.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionRevision {
+    value: Arc<AtomicU64>,
+}
+
+impl ConnectionRevision {
+    pub fn new() -> Self {
+        Self {
+            value: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn bump(&self) {
+        self.value.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn value(&self) -> u64 {
+        self.value.load(Ordering::SeqCst)
+    }
+
+    pub fn is_current(&self, snapshot: u64) -> bool {
+        self.value() == snapshot
+    }
+}
+
+/// In-memory configuration. Connection revisions are deliberately not
+/// serialized: they describe the lifetime of sessions in this process only.
+#[derive(Clone, Default)]
 pub struct Config {
     pub servers: Vec<Server>,
-    /// Per-server connection version. Bumped only when a server's connection
-    /// identity or credentials change, so unrelated servers keep their pools.
-    pub revisions: std::collections::HashMap<String, u64>,
-    /// Monotonic counter for connection-affecting changes; used to detect a
-    /// route snapshot becoming stale while a connection is being established.
-    pub epoch: u64,
+    /// Version of each server's full connection path. A change to an upstream
+    /// hop bumps the hop and every dependent target, so every route that uses
+    /// it becomes stale in one step.
+    pub revisions: std::collections::HashMap<String, ConnectionRevision>,
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

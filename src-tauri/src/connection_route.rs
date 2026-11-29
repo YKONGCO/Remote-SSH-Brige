@@ -1,7 +1,7 @@
-use crate::model::{Server, MAX_JUMP_HOPS};
+use crate::model::{ConnectionRevision, Server, MAX_JUMP_HOPS};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A resolved SSH connection path, ordered by actual connection sequence.
 /// The first element is the server reached from the local machine; the last
@@ -9,51 +9,52 @@ use std::collections::HashSet;
 #[derive(Clone, Debug)]
 pub struct ConnectionRoute {
     servers: Vec<Server>,
-    /// Connection revision of each hop, captured together with the servers.
-    revisions: Vec<u64>,
-    /// Configuration epoch captured together with the route.
-    epoch: u64,
+    /// Shared version of the target's full connection path. Only the target's
+    /// version matters: when an upstream hop changes, the config layer bumps
+    /// every dependent target together with that hop.
+    revision: ConnectionRevision,
+    /// Version captured together with the server configs under one lock.
+    revision_value: u64,
 }
 
 impl ConnectionRoute {
     pub fn new(servers: Vec<Server>) -> Self {
         debug_assert!(!servers.is_empty());
-        let count = servers.len();
         Self {
             servers,
-            revisions: vec![0; count],
-            epoch: 0,
+            revision: ConnectionRevision::new(),
+            revision_value: 0,
         }
     }
 
-    /// Builds a route whose server configs, revisions and epoch all come from
-    /// the same configuration lock acquisition.
-    pub fn with_config(
-        servers: Vec<Server>,
-        revisions: &std::collections::HashMap<String, u64>,
-        epoch: u64,
-    ) -> Self {
-        let route_revisions = servers
-            .iter()
-            .map(|server| revisions.get(&server.id).copied().unwrap_or(0))
-            .collect();
-        Self {
-            servers,
-            revisions: route_revisions,
-            epoch,
+    /// Attaches the target's shared connection version from the same
+    /// configuration snapshot the servers came from.
+    pub fn with_config(mut self, revisions: &HashMap<String, ConnectionRevision>) -> Self {
+        if let Some(revision) = revisions.get(&self.target().id) {
+            self.revision_value = revision.value();
+            self.revision = revision.clone();
         }
+        self
     }
 
-    pub fn epoch(&self) -> u64 {
-        self.epoch
+    pub fn revision(&self) -> &ConnectionRevision {
+        &self.revision
     }
 
-    pub fn is_current(&self, epoch: u64) -> bool {
-        self.epoch == epoch
+    pub fn revision_value(&self) -> u64 {
+        self.revision_value
     }
 
-    pub fn revisions(&self) -> &[u64] {
-        &self.revisions
+    /// Whether no connection-affecting configuration changed since this route
+    /// was resolved.
+    pub fn is_current(&self) -> bool {
+        self.revision.is_current(self.revision_value)
+    }
+
+    /// Identity used by connection pools to reuse only sessions established
+    /// for the same target and connection version.
+    pub fn signature(&self) -> String {
+        format!("{}:{}", self.target().id, self.revision_value)
     }
 
     /// The server the caller actually wants to reach.
@@ -205,12 +206,13 @@ pub fn dependents(servers: &[Server], upstream_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Signature of a complete connection path. Any hop's connection identity
-/// changes the whole chain's signature.
-pub fn route_signature(route: &ConnectionRoute, generation: u64) -> String {
-    let mut signature = format!("v3\0{}\0{}\0", generation, route.servers.len());
-    for (index, server) in route.servers().iter().enumerate() {
-        signature.push_str(&format!(
+/// Configuration fingerprint of a whole connection path. It carries no
+/// version information: the config layer compares it before and after a save
+/// only to decide whether a new connection revision is required.
+pub fn connection_identity(route: &ConnectionRoute) -> String {
+    let mut identity = format!("v1\0{}\0", route.servers.len());
+    for server in route.servers() {
+        identity.push_str(&format!(
             "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0",
             server.id,
             server.host,
@@ -219,10 +221,10 @@ pub fn route_signature(route: &ConnectionRoute, generation: u64) -> String {
             server.auth,
             server.key_path,
             server.fingerprint,
-            route.revisions().get(index).copied().unwrap_or(0),
+            server.jump_server_id.as_deref().unwrap_or(""),
         ));
     }
-    signature
+    identity
 }
 
 #[cfg(test)]
@@ -332,46 +334,60 @@ mod tests {
     }
 
     #[test]
-    fn signatures_cover_every_hop_and_generation() {
+    fn connection_identity_covers_every_hop_without_version_data() {
         let servers = vec![server("a", None), server("target", Some("a"))];
-        let route = resolve_route(&servers, "target").unwrap();
-        let original = route_signature(&route, 1);
-        assert_ne!(original, route_signature(&route, 2));
+        let original = connection_identity(&resolve_route(&servers, "target").unwrap());
         let mut changed = servers.clone();
         changed[0].host = "other.internal".into();
-        let changed_route = resolve_route(&changed, "target").unwrap();
-        assert_ne!(original, route_signature(&changed_route, 1));
+        assert_ne!(
+            original,
+            connection_identity(&resolve_route(&changed, "target").unwrap())
+        );
+        let mut changed = servers.clone();
+        changed[1].username = "admin".into();
+        assert_ne!(
+            original,
+            connection_identity(&resolve_route(&changed, "target").unwrap())
+        );
+        let mut renamed = servers;
+        renamed[1].name = "renamed".into();
+        assert_eq!(
+            original,
+            connection_identity(&resolve_route(&renamed, "target").unwrap())
+        );
     }
 
     #[test]
-    fn per_hop_revisions_invalidate_only_routes_through_that_hop() {
+    fn route_validity_follows_the_targets_shared_revision() {
         let servers = vec![
             server("a", None),
             server("b", Some("a")),
             server("independent", None),
         ];
-        let revisions = std::collections::HashMap::from([
-            ("a".to_owned(), 1_u64),
-            ("b".to_owned(), 0),
-            ("independent".to_owned(), 0),
+        let revisions: HashMap<String, ConnectionRevision> = HashMap::from([
+            ("a".to_owned(), ConnectionRevision::new()),
+            ("b".to_owned(), ConnectionRevision::new()),
+            ("independent".to_owned(), ConnectionRevision::new()),
         ]);
-        let through_a = ConnectionRoute::with_config(
-            resolve_route(&servers, "b").unwrap().servers().to_vec(),
-            &revisions,
-            0,
-        );
-        let independent = ConnectionRoute::with_config(
-            resolve_route(&servers, "independent")
-                .unwrap()
-                .servers()
-                .to_vec(),
-            &revisions,
-            0,
-        );
-        let old_through_a = route_signature(&ConnectionRoute::new(through_a.servers().to_vec()), 0);
-        let old_independent =
-            route_signature(&ConnectionRoute::new(independent.servers().to_vec()), 0);
-        assert_ne!(old_through_a, route_signature(&through_a, 0));
-        assert_eq!(old_independent, route_signature(&independent, 0));
+        let through_a = resolve_route(&servers, "b")
+            .unwrap()
+            .with_config(&revisions);
+        let independent = resolve_route(&servers, "independent")
+            .unwrap()
+            .with_config(&revisions);
+        assert!(through_a.is_current());
+        assert!(independent.is_current());
+
+        // Mirrors the config layer: the upstream hop and all its dependents
+        // are bumped together, while unrelated servers keep their revision.
+        for id in std::iter::once("a").chain(dependents(&servers, "a").iter().map(String::as_str)) {
+            revisions[id].bump();
+        }
+        assert!(!through_a.is_current());
+        assert!(independent.is_current());
+        let fresh = resolve_route(&servers, "b")
+            .unwrap()
+            .with_config(&revisions);
+        assert_ne!(through_a.signature(), fresh.signature());
     }
 }

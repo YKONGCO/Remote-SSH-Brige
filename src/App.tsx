@@ -584,6 +584,7 @@ export default function App() {
         old.key_path !== s.key_path ||
         old.fingerprint !== s.fingerprint ||
         old.enabled !== s.enabled ||
+        !!secret ||
         (old.jump_server_id ?? null) !== (s.jump_server_id ?? null));
     if (connectionChanged) {
       const impact = await api<{

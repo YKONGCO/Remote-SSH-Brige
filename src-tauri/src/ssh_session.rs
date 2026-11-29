@@ -1,15 +1,12 @@
-use crate::connection_route::{route_signature, ConnectionRoute};
-use crate::model::RuntimeSettings;
+use crate::connection_route::ConnectionRoute;
+use crate::model::{ConnectionRevision, RuntimeSettings};
 use crate::ssh::ConnectionStats;
 use anyhow::Result;
 use serde_json::{json, Value};
 use ssh2::Session;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,10 +21,6 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct SessionManager {
     pools: Mutex<HashMap<String, Arc<Pool>>>,
-    /// Mirror of the configuration epoch. Used only to reject a route snapshot
-    /// that became stale while a connection was being established; the pool
-    /// signature itself uses per-hop revisions carried by the route.
-    epoch: AtomicU64,
 }
 
 struct IdleSession {
@@ -60,7 +53,6 @@ struct PoolState {
 struct Pool {
     state: Mutex<PoolState>,
     changed: Condvar,
-    invalidated: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +65,8 @@ enum LeaseRole {
 struct LeaseCore {
     pool: Arc<Pool>,
     signature: String,
+    revision: ConnectionRevision,
+    revision_value: u64,
     role: Mutex<LeaseRole>,
     reused: bool,
     stats: ConnectionStats,
@@ -158,7 +152,7 @@ impl SessionLease {
             LeaseRole::Terminal => state.terminals = state.terminals.saturating_sub(1),
         }
         if healthy
-            && !pool.invalidated.load(Ordering::SeqCst)
+            && self.core.revision.is_current(self.core.revision_value)
             && role != LeaseRole::Terminal
             && session.authenticated()
             && state.idle.len() < MAX_IDLE
@@ -185,32 +179,30 @@ impl Drop for SessionLease {
 impl SessionManager {
     fn pool(&self, server_id: &str) -> Arc<Pool> {
         let mut pools = self.pools.lock().unwrap();
-        if pools
-            .get(server_id)
-            .is_some_and(|pool| pool.invalidated.load(Ordering::SeqCst))
-        {
-            pools.remove(server_id);
-        }
         pools
             .entry(server_id.to_string())
             .or_insert_with(|| {
                 Arc::new(Pool {
                     state: Mutex::new(PoolState::default()),
                     changed: Condvar::new(),
-                    invalidated: AtomicBool::new(false),
                 })
             })
             .clone()
     }
 
-    /// Mirrors the configuration epoch so in-flight connects can be rejected
-    /// when the configuration changes while they are being established.
-    pub fn set_epoch(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::SeqCst);
-    }
-
-    fn is_current(&self, route: &ConnectionRoute) -> bool {
-        route.is_current(self.epoch.load(Ordering::SeqCst))
+    /// Drops idle sessions whose connection version has changed and wakes
+    /// waiters so they can re-check their route before borrowing a session.
+    /// The pool itself stays stable for the lifetime of the server.
+    pub fn invalidate(&self, server_ids: &[String]) {
+        for id in server_ids {
+            let pool = self.pools.lock().unwrap().get(id).cloned();
+            if let Some(pool) = pool {
+                let mut state = pool.state.lock().unwrap();
+                state.counters.discarded += state.idle.len() as u64;
+                state.idle.clear();
+                pool.changed.notify_all();
+            }
+        }
     }
 
     fn stale_error() -> anyhow::Error {
@@ -225,15 +217,15 @@ impl SessionManager {
         route: &ConnectionRoute,
         settings: &RuntimeSettings,
     ) -> Result<SessionLease> {
-        if !self.is_current(route) {
+        if !route.is_current() {
             return Err(Self::stale_error());
         }
-        let signature = route_signature(route, route.epoch());
+        let signature = route.signature();
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let mut channel_failures = 0;
         loop {
-            if pool.invalidated.load(Ordering::SeqCst) || !self.is_current(route) {
+            if !route.is_current() {
                 return Err(Self::stale_error());
             }
             enum Step {
@@ -272,7 +264,7 @@ impl SessionManager {
                 Step::Reuse(session) => {
                     let healthy = session.channel_session().is_ok();
                     let mut state = pool.state.lock().unwrap();
-                    if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                    if !route.is_current() {
                         state.foreground = state.foreground.saturating_sub(1);
                         state.counters.discarded += 1;
                         drop(state);
@@ -284,7 +276,7 @@ impl SessionManager {
                         drop(state);
                         return Ok(Self::lease(
                             pool.clone(),
-                            signature.clone(),
+                            route,
                             session,
                             true,
                             LeaseRole::Foreground,
@@ -311,7 +303,7 @@ impl SessionManager {
                     state.connecting = state.connecting.saturating_sub(1);
                     match result {
                         Ok((session, stats)) => {
-                            if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                            if !route.is_current() {
                                 state.counters.discarded += 1;
                                 drop(state);
                                 drop(session);
@@ -323,7 +315,7 @@ impl SessionManager {
                             drop(state);
                             return Ok(Self::lease(
                                 pool.clone(),
-                                signature.clone(),
+                                route,
                                 session,
                                 false,
                                 LeaseRole::Foreground,
@@ -371,10 +363,10 @@ impl SessionManager {
         settings: &RuntimeSettings,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SessionLease> {
-        if !self.is_current(route) {
+        if !route.is_current() {
             return Err(Self::stale_error());
         }
-        let signature = route_signature(route, route.epoch());
+        let signature = route.signature();
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
         let limit = settings.max_terminals.max(1);
@@ -383,7 +375,7 @@ impl SessionManager {
             if cancelled() {
                 return Err(terminal_cancelled());
             }
-            if pool.invalidated.load(Ordering::SeqCst) || !self.is_current(route) {
+            if !route.is_current() {
                 return Err(Self::stale_error());
             }
             enum Step {
@@ -408,7 +400,7 @@ impl SessionManager {
                 Step::Reuse(session) => {
                     let healthy = session.channel_session().is_ok();
                     let mut state = pool.state.lock().unwrap();
-                    if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                    if !route.is_current() {
                         state.foreground = state.foreground.saturating_sub(1);
                         state.counters.discarded += 1;
                         drop(state);
@@ -420,7 +412,7 @@ impl SessionManager {
                         drop(state);
                         return Ok(Self::lease(
                             pool.clone(),
-                            signature.clone(),
+                            route,
                             session,
                             true,
                             LeaseRole::Terminal,
@@ -453,7 +445,7 @@ impl SessionManager {
                                 drop(session);
                                 return Err(terminal_cancelled());
                             }
-                            if !self.is_current(route) || pool.invalidated.load(Ordering::SeqCst) {
+                            if !route.is_current() {
                                 state.counters.discarded += 1;
                                 pool.changed.notify_all();
                                 drop(state);
@@ -466,7 +458,7 @@ impl SessionManager {
                             drop(state);
                             return Ok(Self::lease(
                                 pool.clone(),
-                                signature.clone(),
+                                route,
                                 session,
                                 false,
                                 LeaseRole::Terminal,
@@ -516,7 +508,7 @@ impl SessionManager {
 
     fn lease(
         pool: Arc<Pool>,
-        signature: String,
+        route: &ConnectionRoute,
         session: Session,
         reused: bool,
         role: LeaseRole,
@@ -525,7 +517,9 @@ impl SessionManager {
         SessionLease {
             core: Arc::new(LeaseCore {
                 pool,
-                signature,
+                signature: route.signature(),
+                revision: route.revision().clone(),
+                revision_value: route.revision_value(),
                 role: Mutex::new(role),
                 reused,
                 stats,
@@ -556,10 +550,11 @@ impl SessionManager {
         }
     }
 
+    /// Used only when a server is deleted; config changes keep the pool and
+    /// invalidate it through its connection revision instead.
     pub fn remove(&self, server_id: &str) {
         let pool = self.pools.lock().unwrap().remove(server_id);
         if let Some(pool) = pool {
-            pool.invalidated.store(true, Ordering::SeqCst);
             let mut state = pool.state.lock().unwrap();
             state.counters.discarded += state.idle.len() as u64;
             state.idle.clear();
@@ -677,11 +672,13 @@ mod tests {
     #[test]
     fn stale_route_is_rejected_before_connecting() {
         let manager = SessionManager::default();
-        manager.set_epoch(7);
+        let revision = ConnectionRevision::new();
         let route = ConnectionRoute::new(vec![Server {
             id: "stale".into(),
             ..Default::default()
-        }]);
+        }])
+        .with_config(&HashMap::from([("stale".to_owned(), revision.clone())]));
+        revision.bump();
         assert!(manager
             .acquire(&route, &RuntimeSettings::default())
             .is_err());

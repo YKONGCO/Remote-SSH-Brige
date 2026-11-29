@@ -35,10 +35,17 @@ pub struct AppState {
 impl AppState {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
         let database = Database::open(&dir)?;
+        let servers = database.servers()?;
+        // Every server needs a shared version token from the start: routes
+        // created before the first config change must become stale together
+        // with routes created later, otherwise an old lease could re-enter a
+        // pool with a signature the config no longer accepts.
         let config = Config {
-            servers: database.servers()?,
-            revisions: std::collections::HashMap::new(),
-            epoch: 0,
+            revisions: servers
+                .iter()
+                .map(|server| (server.id.clone(), ConnectionRevision::new()))
+                .collect(),
+            servers,
         };
         let audit = database.recent_audits(500)?;
         let settings = database.settings()?;
@@ -109,11 +116,7 @@ impl AppState {
     pub fn route(&self, server_id: &str) -> Result<crate::connection_route::ConnectionRoute> {
         let config = self.config.lock().unwrap();
         let route = crate::connection_route::resolve_route(&config.servers, server_id)?;
-        Ok(crate::connection_route::ConnectionRoute::with_config(
-            route.servers().to_vec(),
-            &config.revisions,
-            config.epoch,
-        ))
+        Ok(route.with_config(&config.revisions))
     }
 
     /// Counts active tasks that would be affected by a connection change.
@@ -149,9 +152,9 @@ impl AppState {
         })
     }
 
-    /// Invalidates cached connections for a set of servers after a config change.
-    /// Idle sessions are always evicted. Security revocations additionally stop
-    /// running jobs and transfers instead of relying on stale connections.
+    /// Applies the config-change rules to live work. Pool invalidation is
+    /// driven solely by the connection revision, so this function only deals
+    /// with tasks that must be stopped or closed.
     fn invalidate_connections(
         &self,
         server_ids: &[String],
@@ -159,8 +162,6 @@ impl AppState {
         security_revoked: bool,
     ) {
         for id in server_ids {
-            self.sessions.remove(id);
-            self.sftp_sessions.remove(id);
             if connection_changed {
                 self.tunnels.stop_server(id);
                 crate::terminal::close_server(&self.terminals, id);
@@ -352,9 +353,6 @@ impl AppState {
         }
         let mut config = self.config.lock().unwrap();
         let previous = config.servers.iter().find(|s| s.id == server.id).cloned();
-        let jump_path_changed = previous
-            .as_ref()
-            .is_some_and(|old| old.jump_server_id != server.jump_server_id);
         let identity_changed = config
             .servers
             .iter()
@@ -411,31 +409,30 @@ impl AppState {
             ));
             ids
         };
-        let route_signature_changed = |id: &str| match (
+        let connection_identity_changed = |id: &str| match (
             crate::connection_route::resolve_route(&config.servers, id),
             crate::connection_route::resolve_route(&next.servers, id),
         ) {
             (Ok(before), Ok(after)) => {
-                crate::connection_route::route_signature(&before, 0)
-                    != crate::connection_route::route_signature(&after, 0)
+                crate::connection_route::connection_identity(&before)
+                    != crate::connection_route::connection_identity(&after)
             }
             _ => true,
         };
-        // Disabling a server or revoking its host trust must also tear down
-        // dependent connections, even though neither field is part of the
-        // connection signature.
+        // Disabling a server, revoking its host trust or removing terminal
+        // access is a security change even though it is not part of the path
+        // identity. It still requires fresh connections to be established.
         let security_changed = previous.as_ref().is_some_and(|old| {
             (old.enabled && !server.enabled)
                 || (!old.fingerprint.is_empty() && server.fingerprint.is_empty())
                 || (old.allow_terminal && !server.allow_terminal)
         });
-        let route_changed =
-            security_changed || affected.iter().any(|id| route_signature_changed(id));
-        let credential_changed = secret.as_deref().is_some_and(|secret| !secret.is_empty())
+        let connection_changed = security_changed
+            || affected.iter().any(|id| connection_identity_changed(id))
+            || secret.as_deref().is_some_and(|secret| !secret.is_empty())
             || previous
                 .as_ref()
                 .is_some_and(|old| old.auth != server.auth || old.key_path != server.key_path);
-        let connection_changed = route_changed || credential_changed || jump_path_changed;
 
         // Credentials are written only after the whole configuration passed
         // validation, so a rejected path change cannot replace a password.
@@ -445,21 +442,25 @@ impl AppState {
                 .context("Cannot save system credentials")?;
         }
 
-        // Per-server revisions invalidate only this server and its dependents.
-        let mut revisions = config.revisions.clone();
-        if connection_changed {
-            config.epoch = config.epoch.saturating_add(1);
-            for id in &affected {
-                let revision = revisions.entry(id.clone()).or_insert(0);
-                *revision = revision.saturating_add(1);
-            }
-        }
-        next.revisions = revisions;
-        next.epoch = config.epoch;
+        // Publish config first: validation, credentials and SQLite have all
+        // succeeded by this point. Bumping afterwards avoids invalidating live
+        // connections for a save that ultimately failed.
         self.database.lock().unwrap().save_server(&server)?;
         *config = next;
-        self.sessions.set_epoch(config.epoch);
-        self.sftp_sessions.set_epoch(config.epoch);
+        if connection_changed {
+            // One version per affected server. Upstream hops and every
+            // dependent target are bumped together; unrelated servers keep
+            // their pools.
+            for id in &affected {
+                config
+                    .revisions
+                    .entry(id.clone())
+                    .or_insert_with(ConnectionRevision::new)
+                    .bump();
+            }
+            self.sessions.invalidate(&affected);
+            self.sftp_sessions.invalidate(&affected);
+        }
         self.invalidate_connections(&affected, connection_changed, security_changed);
         // Changing the upstream path changes which host `host:port` reaches.
         // The fingerprint must be re-verified explicitly by the user; obtaining
@@ -525,7 +526,6 @@ impl AppState {
         let mut next = config.clone();
         next.servers.retain(|s| s.id != id);
         next.revisions.remove(id);
-        next.epoch = next.epoch.saturating_add(1);
         self.database.lock().unwrap().remove_server(id)?;
         self.sessions.remove(id);
         self.sftp_sessions.remove(id);
@@ -533,8 +533,6 @@ impl AppState {
         self.jobs.close_server(id);
         self.transfers.pause_server(id);
         *config = next;
-        self.sessions.set_epoch(config.epoch);
-        self.sftp_sessions.set_epoch(config.epoch);
         crate::terminal::remove_server(&self.terminals, id);
         match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),

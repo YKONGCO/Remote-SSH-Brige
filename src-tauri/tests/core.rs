@@ -1618,6 +1618,38 @@ fn sqlite_v6_upgrades_with_jump_server_column() {
 }
 
 #[test]
+fn routes_resolved_after_restart_share_the_config_revision() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let server = state
+        .save_server(
+            Server {
+                name: "Host".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    drop(state);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    let route = state.route(&server.id).unwrap();
+    assert!(route.is_current());
+    let mut edited = state.server(&server.id).unwrap();
+    edited.username = "deploy".into();
+    state.save_server(edited, None).unwrap();
+    assert!(
+        !route.is_current(),
+        "a route resolved from a restarted config must become stale"
+    );
+    assert!(state.route(&server.id).unwrap().is_current());
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
 fn jump_path_change_requires_explicit_fingerprint_confirmation() {
     let dir = workspace();
     let state = AppState::open(dir.clone()).unwrap();
@@ -1648,10 +1680,30 @@ fn jump_path_change_requires_explicit_fingerprint_confirmation() {
     state.save_server(trusted, None).unwrap();
     assert_eq!(state.server(&target.id).unwrap().fingerprint, "SHA256:old");
 
-    let (before_revision, before_epoch) = {
-        let config = state.config.lock().unwrap();
-        (config.revisions[&target.id], config.epoch)
+    let unrelated = state
+        .save_server(
+            Server {
+                name: "Unrelated".into(),
+                host: "10.0.9.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let revision = |id: &str| {
+        state
+            .config
+            .lock()
+            .unwrap()
+            .revisions
+            .get(id)
+            .map(|revision| revision.value())
+            .unwrap_or(0)
     };
+    let before_target = revision(&target.id);
+    let before_unrelated = revision(&unrelated.id);
+
     let mut edited = state.server(&target.id).unwrap();
     edited.jump_server_id = Some(gateway.id.clone());
     let saved = state.save_server(edited, None).unwrap();
@@ -1660,10 +1712,17 @@ fn jump_path_change_requires_explicit_fingerprint_confirmation() {
         "a new path must not auto-trust a fingerprint"
     );
     assert!(state.server(&target.id).unwrap().fingerprint.is_empty());
-    let config = state.config.lock().unwrap();
-    assert_eq!(config.revisions[&target.id], before_revision + 1);
-    assert_eq!(config.epoch, before_epoch + 1);
-    drop(config);
+    assert_eq!(revision(&target.id), before_target + 1);
+    assert_eq!(revision(&unrelated.id), before_unrelated);
+
+    // Changing an upstream hop invalidates the hop and every dependent target
+    // through the same per-server revision, without touching other servers.
+    let target_before = revision(&target.id);
+    let mut gateway_edit = state.server(&gateway.id).unwrap();
+    gateway_edit.username = "jumpuser".into();
+    state.save_server(gateway_edit, None).unwrap();
+    assert_eq!(revision(&target.id), target_before + 1);
+    assert_eq!(revision(&unrelated.id), before_unrelated);
     drop(state);
     cleanup(dir);
 }
