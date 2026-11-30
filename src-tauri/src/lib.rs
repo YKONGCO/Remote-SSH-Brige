@@ -1,7 +1,7 @@
 mod audit_input;
 pub mod clients;
 pub mod command_policy;
-pub mod connection_route;
+
 pub mod database;
 pub mod execution;
 pub mod file_tools;

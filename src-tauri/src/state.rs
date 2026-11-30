@@ -113,9 +113,9 @@ impl AppState {
     /// Resolves a server's full connection path from a configuration snapshot.
     /// The configuration lock is released before this returns, so callers can
     /// safely perform network operations with the resulting route.
-    pub fn route(&self, server_id: &str) -> Result<crate::connection_route::ConnectionRoute> {
+    pub fn route(&self, server_id: &str) -> Result<crate::ssh::ConnectionRoute> {
         let config = self.config.lock().unwrap();
-        let route = crate::connection_route::resolve_route(&config.servers, server_id)?;
+        let route = crate::ssh::resolve_route(&config.servers, server_id)?;
         Ok(route.with_config(&config.revisions))
     }
 
@@ -123,7 +123,7 @@ impl AppState {
     pub fn route_impact(&self, server_id: &str) -> serde_json::Value {
         let dependents = {
             let config = self.config.lock().unwrap();
-            crate::connection_route::dependents(&config.servers, server_id)
+            crate::ssh::dependents(&config.servers, server_id)
         };
         let mut ids = vec![server_id.to_owned()];
         ids.extend(dependents.clone());
@@ -400,22 +400,22 @@ impl AppState {
         }
         // Validate the whole snapshot before persisting: the new jump path must
         // not leave this or any dependent server with an invalid route.
-        crate::connection_route::validate_config(&next.servers)?;
+        crate::ssh::validate_config(&next.servers)?;
         let affected = {
             let mut ids = vec![server.id.clone()];
-            ids.extend(crate::connection_route::dependents(
+            ids.extend(crate::ssh::dependents(
                 &config.servers,
                 &server.id,
             ));
             ids
         };
         let connection_identity_changed = |id: &str| match (
-            crate::connection_route::resolve_route(&config.servers, id),
-            crate::connection_route::resolve_route(&next.servers, id),
+            crate::ssh::resolve_route(&config.servers, id),
+            crate::ssh::resolve_route(&next.servers, id),
         ) {
             (Ok(before), Ok(after)) => {
-                crate::connection_route::connection_identity(&before)
-                    != crate::connection_route::connection_identity(&after)
+                crate::ssh::connection_identity(&before)
+                    != crate::ssh::connection_identity(&after)
             }
             _ => true,
         };
@@ -515,7 +515,7 @@ impl AppState {
             bail!("Close this server's terminal sessions first")
         }
         let mut config = self.config.lock().unwrap();
-        let dependents = crate::connection_route::dependents(&config.servers, id);
+        let dependents = crate::ssh::dependents(&config.servers, id);
         if !dependents.is_empty() {
             let names: Vec<String> = config
                 .servers

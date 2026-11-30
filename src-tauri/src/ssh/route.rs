@@ -1,7 +1,44 @@
-use crate::model::{ConnectionRevision, Server, MAX_JUMP_HOPS};
+use crate::model::{Server, MAX_JUMP_HOPS};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+/// Process-local version of one server's complete connection path.
+///
+/// The configuration owns one shared token per server. Route snapshots keep a
+/// clone and their captured value, so any pool can decide on its own whether a
+/// cached connection is still reusable. Nothing here is persisted: sessions
+/// are released when the app exits.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionRevision {
+    value: Arc<AtomicU64>,
+}
+
+impl ConnectionRevision {
+    pub fn new() -> Self {
+        Self {
+            value: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn bump(&self) {
+        self.value.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn value(&self) -> u64 {
+        self.value.load(Ordering::SeqCst)
+    }
+
+    pub fn is_current(&self, snapshot: u64) -> bool {
+        self.value() == snapshot
+    }
+}
 
 /// A resolved SSH connection path, ordered by actual connection sequence.
 /// The first element is the server reached from the local machine; the last

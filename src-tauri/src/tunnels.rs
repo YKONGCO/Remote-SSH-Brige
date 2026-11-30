@@ -283,7 +283,7 @@ fn run_listener(
     listener: TcpListener,
     tunnel: &Arc<Tunnel>,
     weak: Weak<AppState>,
-    route: crate::connection_route::ConnectionRoute,
+    route: crate::ssh::ConnectionRoute,
 ) {
     let server = route.target().clone();
     let source = tunnel.info.lock().unwrap().source.clone();
@@ -388,7 +388,7 @@ fn run_listener(
 fn forward(
     mut socket: TcpStream,
     tunnel: &Tunnel,
-    route: &crate::connection_route::ConnectionRoute,
+    route: &crate::ssh::ConnectionRoute,
     settings: &crate::model::RuntimeSettings,
 ) -> Result<()> {
     if tunnel.cancel.load(Ordering::SeqCst) {
@@ -579,7 +579,7 @@ mod tests {
                 .insert("test".into(), tunnel.clone());
             let t = tunnel.clone();
             let weak = Arc::downgrade(&state);
-            let route = crate::connection_route::ConnectionRoute::new(vec![server.clone()]);
+            let route = crate::ssh::ConnectionRoute::new(vec![server.clone()]);
             let worker = std::thread::spawn(move || run_listener(listener, &t, weak, route));
             match mode {
                 "permission" => {

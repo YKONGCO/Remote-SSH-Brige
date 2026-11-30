@@ -4,7 +4,7 @@
 //! agents.
 
 use crate::{
-    connection_route::ConnectionRoute,
+    ssh::ConnectionRoute,
     tcp_relay::{is_retryable, Relay},
 };
 use anyhow::{Context, Result};
@@ -355,7 +355,7 @@ fn run_relay(
 /// enabled and must already have a trusted host fingerprint configured.
 pub(crate) fn validate_jump_server(server: &crate::model::Server, hop: usize) -> Result<()> {
     if !server.enabled {
-        return Err(crate::connection_route::jump_error(
+        return Err(crate::ssh::jump_error(
             "SSH_JUMP_DISABLED",
             "Jump server is disabled; enable it before using it as an upstream hop",
             server,
@@ -365,7 +365,7 @@ pub(crate) fn validate_jump_server(server: &crate::model::Server, hop: usize) ->
         ));
     }
     if server.fingerprint.trim().is_empty() {
-        return Err(crate::connection_route::jump_error(
+        return Err(crate::ssh::jump_error(
             "SSH_JUMP_HOST_UNTRUSTED",
             "Jump server host fingerprint is not verified yet",
             server,
@@ -421,7 +421,7 @@ pub(crate) fn diagnostics() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection_route::ConnectionRoute;
+    use crate::ssh::ConnectionRoute;
     use crate::model::Server;
 
     #[test]

@@ -1,5 +1,5 @@
-use crate::connection_route::ConnectionRoute;
-use crate::model::{ConnectionRevision, RuntimeSettings};
+use crate::model::RuntimeSettings;
+use crate::ssh::{ConnectionRevision, ConnectionRoute};
 use crate::ssh::ConnectionStats;
 use anyhow::Result;
 use serde_json::{json, Value};
