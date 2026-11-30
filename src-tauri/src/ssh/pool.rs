@@ -649,7 +649,7 @@ impl SessionPool {
             "discarded": state.counters.discarded,
             "timed_out": state.counters.timed_out,
             "last_error": state.last_error,
-            "jump": crate::jump_transport::diagnostics(),
+            "jump": crate::ssh::transport::diagnostics(),
             "limits": {
                 "max_foreground": MAX_FOREGROUND,
                 "max_jobs": MAX_JOBS,
@@ -668,7 +668,7 @@ fn empty_diagnostics() -> Value {
         "connecting": 0, "terminal_connecting": 0,
         "created": 0, "reused": 0, "failed": 0, "discarded": 0, "timed_out": 0,
         "last_error": null,
-        "jump": crate::jump_transport::diagnostics(),
+        "jump": crate::ssh::transport::diagnostics(),
         "limits": {
             "max_foreground": MAX_FOREGROUND,
             "max_jobs": MAX_JOBS,

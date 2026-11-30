@@ -408,7 +408,7 @@ fn forward(
     socket.set_nonblocking(true)?;
     session.set_blocking(false);
     session.set_keepalive(true, 15);
-    let mut relay = crate::tcp_relay::Relay::default();
+    let mut relay = crate::ssh::transport::Relay::default();
     let mut sent_eof = false;
     let mut received_eof = false;
     let mut keepalive = Instant::now();

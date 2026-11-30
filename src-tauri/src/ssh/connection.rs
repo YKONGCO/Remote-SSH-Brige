@@ -1,7 +1,9 @@
 use crate::{
-    jump_transport::{self, JumpSocket},
     model::{RuntimeSettings, Server},
-    ssh::route::{jump_error, ConnectionRoute},
+    ssh::{
+        route::{jump_error, ConnectionRoute},
+        transport::{self, JumpSocket},
+    },
 };
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -542,7 +544,7 @@ fn connect_route_inner(
     // per-server handshake slots. All are RAII and share one deadline, so a
     // partial holder cannot wait forever for a later permit.
     let _global = acquire_global_connect(deadline, cancelled)?;
-    let permits = jump_transport::acquire_jump_permits_with(route, cancelled, deadline)
+    let permits = transport::acquire_jump_permits_with(route, cancelled, deadline)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
     let servers = route.servers();
     let mut transport: Option<Transport> = None;
@@ -553,7 +555,7 @@ fn connect_route_inner(
         }
         let is_jump = hop + 1 < servers.len();
         if is_jump {
-            jump_transport::validate_jump_server(server, hop)?;
+            transport::validate_jump_server(server, hop)?;
         }
         let slot_start = Instant::now();
         let _slot = connect_slot(server, deadline)
@@ -610,7 +612,7 @@ fn connect_route_inner(
                     }),
                 )
             })?;
-        let socket = jump_transport::relay_channel(
+        let socket = transport::relay_channel(
             session,
             channel,
             permits.clone(),

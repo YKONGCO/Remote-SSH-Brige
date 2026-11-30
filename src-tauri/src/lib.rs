@@ -6,7 +6,7 @@ pub mod database;
 pub mod execution;
 pub mod file_tools;
 pub mod jobs;
-pub mod jump_transport;
+
 pub mod mcp;
 mod mcp_args;
 mod mcp_response;
@@ -17,7 +17,7 @@ pub mod security;
 pub mod ssh;
 pub mod startup;
 pub mod state;
-pub mod tcp_relay;
+
 pub mod terminal;
 pub(crate) mod transfer_checkpoint;
 pub(crate) mod transfer_engine;
