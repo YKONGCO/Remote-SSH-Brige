@@ -114,6 +114,7 @@ pub fn error_code(error: &anyhow::Error) -> &'static str {
         "TRANSFER_NOT_FOUND",
         "TRANSFER_NOT_COMPLETED",
         "SERVER_DISABLED",
+        "OPERATION_CANCELLED",
         "SSH_SESSION_BUSY",
         "SSH_CHANNEL_FAILED",
         "SSH_SUBMIT_FAILED",

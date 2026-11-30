@@ -5,6 +5,32 @@ use crate::{
 use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// Cancellation token observed by one request for its whole lifetime.
+///
+/// The token is captured once when the request starts, so a request keeps
+/// observing the token it was admitted under. Stopping the MCP service
+/// replaces the shared slot with `None`; without this snapshot, in-flight
+/// requests would read the missing token as "not cancelled" and keep waiting.
+/// Desktop operations are not part of the MCP service lifecycle and are never
+/// cancelled through it.
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Option<CancellationToken>);
+
+impl Cancel {
+    pub(crate) fn observe(state: &AppState, source: &str) -> Self {
+        Self(if source == "mcp" {
+            state.cancel.lock().unwrap().clone()
+        } else {
+            None
+        })
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.as_ref().is_some_and(|token| token.is_cancelled())
+    }
+}
 
 pub async fn execute(state: Arc<AppState>, op: Operation, source: &'static str) -> Result<Value> {
     execute_with_progress(state, op, source, None).await
@@ -16,6 +42,7 @@ pub async fn execute_with_progress(
     source: &'static str,
     progress: crate::jobs::Progress,
 ) -> Result<Value> {
+    let cancel = Cancel::observe(&state, source);
     if op.kind == "port_forward_open" {
         op.path = format!("127.0.0.1:{}", op.local_port);
         op.target = format!("{}:{}", op.remote_host, op.remote_port);
@@ -48,7 +75,7 @@ pub async fn execute_with_progress(
     }
     let start = std::time::Instant::now();
     if op.kind == "exec" {
-        return execute_exec(state, op, source, progress, start).await;
+        return execute_exec(state, op, source, progress, start, cancel).await;
     }
     let server = state.server(&op.server_id)?;
     tokio::task::spawn_blocking(move || {
@@ -67,31 +94,37 @@ pub async fn execute_with_progress(
                 None
             };
             let _guard = file_lock.as_ref().map(|lock| lock.lock().unwrap());
-            let live = state.server(&op.server_id)?;
+            if op.kind == "job" {
+                let live = state.server(&op.server_id)?;
+                validate_operation(&state, &live, &op, source)?;
+                return state.jobs.operate(&op, &progress);
+            }
+            // One configuration snapshot: authorization, SSH path and the
+            // server object used by the operation are read once and reused for
+            // the whole task, so the permission decision and the connection
+            // target cannot come from different configurations.
+            let (live, route) = state.route_and_server(&op.server_id)?;
             let settings = validate_operation(&state, &live, &op, source)?;
             if op.kind.starts_with("port_forward_") {
                 crate::tunnels::operate(&state, &live, &op, source)
-            } else if op.kind == "job" {
-                state.jobs.operate(&op, &progress)
             } else if op.kind.starts_with("terminal_") {
-                crate::terminal::operate(&state, &live, &op, source)
+                let route = (op.kind == "terminal_open").then_some(&route);
+                crate::terminal::operate(&state, &live, route, &op, source)
             } else if crate::files::uses_session_pool(&op) {
-                let mut settings = settings;
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
                 let mut attempts = 0;
                 loop {
-                    let route = state.route(&live.id)?;
-                    // Synchronization boundary: re-confirm server state,
-                    // connection version, permission, policy and cancellation
-                    // before committing the remote file operation.
-                    revalidate_commit(&state, &op, source, &route)?;
+                    // Emergency boundary: the admitted task keeps its
+                    // authorization and its SSH path; disabling the server,
+                    // revoking host trust or cancelling still aborts it.
+                    guard_commit(&state, &route, &cancel)?;
                     let mut lease = state
                         .sessions
                         .acquire_with_cancel(
                             &route,
                             &settings,
                             crate::ssh::pool::Purpose::File,
-                            Some(&|| cancelled(&state)),
+                            Some(&|| cancel.is_cancelled()),
                         )
                         .map_err(|error| crate::error::with_stage(error, "connection"))?;
                     let result = crate::files::operate_with_session(
@@ -118,16 +151,9 @@ pub async fn execute_with_progress(
                     }
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempts)));
-                    let current = state.server(&op.server_id)?;
-                    anyhow::ensure!(
-                        serde_json::to_value(&current)? == serde_json::to_value(&live)?,
-                        "Server configuration changed during retry"
-                    );
-                    settings = validate_operation(&state, &current, &op, source)?;
                 }
             } else {
-                let route = state.route(&live.id)?;
-                revalidate_commit(&state, &op, source, &route)?;
+                guard_commit(&state, &route, &cancel)?;
                 crate::files::operate_with_route(&route, &op, &settings)
             }
         })();
@@ -155,6 +181,7 @@ async fn execute_exec(
     source: &'static str,
     progress: crate::jobs::Progress,
     start: std::time::Instant,
+    cancel: Cancel,
 ) -> Result<Value> {
     // Permission checks and SSH path resolution use one consistent server
     // snapshot.
@@ -321,6 +348,7 @@ async fn execute_exec(
             &progress,
             approval.as_ref(),
             &route,
+            &cancel,
         );
         let handed_off = result
             .as_ref()
@@ -467,34 +495,31 @@ pub(crate) fn validate_operation(
     Ok(settings)
 }
 
-/// Whether the operation is cancelled (existing cancellation mechanism).
-pub(crate) fn cancelled(state: &AppState) -> bool {
-    state
-        .cancel
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|token| token.is_cancelled())
-}
-
-/// Synchronization boundary before committing a remote operation.
+/// Emergency safety boundary before committing a remote action for an already
+/// authorized task.
 ///
-/// Re-confirm, against the live configuration, that the server still exists and
-/// is enabled, that the connection version is unchanged (`route` is current and
-/// its connection identity matches), that the operation permission is still
-/// granted, that security policy still allows it, and that cancellation is not
-/// requested. Permission changes acquire the `config` lock and bump the
-/// connection revision under the same lock before releasing it; this re-check
-/// runs afterwards, so any permission change ordered before this point is
-/// observed here. A permission change ordered after this point wins, and the
-/// connection-time `route.is_current()` re-check in the pool rejects it.
-pub(crate) fn revalidate_commit(
+/// Authorization is decided once, when the task is admitted, and is not
+/// re-evaluated here: ordinary permission or settings changes must not abort a
+/// task that was already approved. Only genuine safety events do — the server
+/// is gone or disabled, the SSH connection path changed (host, credentials,
+/// jump chain, trust fingerprint), or the task was cancelled.
+pub(crate) fn guard_commit(
     state: &AppState,
-    op: &Operation,
-    source: &str,
     route: &crate::ssh::ConnectionRoute,
+    cancel: &Cancel,
 ) -> Result<()> {
-    let live = state.server(&op.server_id)?;
+    anyhow::ensure!(
+        !cancel.is_cancelled(),
+        crate::error::error(
+            "OPERATION_CANCELLED",
+            "Operation was cancelled before it was committed"
+        )
+    );
+    let live = state.server(&route.target().id)?;
+    anyhow::ensure!(
+        live.enabled,
+        crate::error::error("SERVER_DISABLED", "Server is disabled")
+    );
     anyhow::ensure!(
         route.is_current(),
         crate::error::error(
@@ -508,11 +533,6 @@ pub(crate) fn revalidate_commit(
             "SOURCE_CHANGED",
             "SSH connection configuration changed before committing the operation"
         )
-    );
-    validate_operation(state, &live, op, source)?;
-    anyhow::ensure!(
-        !cancelled(state),
-        crate::error::error("SSH_SESSION_BUSY", "Operation was cancelled before commit")
     );
     Ok(())
 }

@@ -70,8 +70,9 @@ fn acquire_channel(
     state: &Arc<AppState>,
     settings: &RuntimeSettings,
     route: &ConnectionRoute,
+    cancel: &crate::operation::Cancel,
 ) -> Result<(crate::ssh::pool::SessionLease, ssh2::Channel)> {
-    let cancelled = || crate::operation::cancelled(state);
+    let cancelled = || cancel.is_cancelled();
     let mut attempts = 0;
     loop {
         let mut lease = state.sessions.acquire_with_cancel(
@@ -98,7 +99,8 @@ fn acquire_channel(
     }
 }
 
-pub fn execute(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute(
     state: &Arc<AppState>,
     op: &Operation,
     settings: &RuntimeSettings,
@@ -106,19 +108,10 @@ pub fn execute(
     progress: &Progress,
     approval: Option<&ApprovalView>,
     route: &ConnectionRoute,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
     let server = route.target();
-    let (mut lease, mut channel) = acquire_channel(state, settings, route)?;
-    // Synchronization boundary: re-confirm server state, connection version,
-    // operation permission, security policy and cancellation immediately before
-    // committing the remote operation.
-    if let Err(error) = crate::operation::revalidate_commit(state, op, source, route) {
-        lease.release(false);
-        return Err(error);
-    }
-    let reused = lease.reused();
-    let handoff = lease.handle();
     let mut execution = Job::new(&server.id);
     execution.server_name = server.name.clone();
     execution.command = op.command.clone();
@@ -126,6 +119,9 @@ pub fn execute(
     let job = Arc::new(execution);
 
     job.data.lock().unwrap().hidden = true;
+    // Register before any connection work: an emergency stop (server disable,
+    // delete, trust revocation) can then find and close this task instead of
+    // racing a command that is already being submitted.
     state.jobs.register(&job);
 
     struct Foreground(Arc<Job>, Arc<AppState>);
@@ -146,16 +142,37 @@ pub fn execute(
     }
     let _foreground = Foreground(job.clone(), state.clone());
 
-    channel
-        .exec(&command_with_login_path(server, &op.command))
-        .map_err(|error| {
-            let message = error.to_string();
+    let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
+    // Synchronization boundary: re-confirm that the server is still enabled,
+    // the SSH path unchanged and the task not cancelled before committing.
+    crate::operation::guard_commit(state, route, cancel)?;
+    let reused = lease.reused();
+    let handoff = lease.handle();
+
+    {
+        // Commit boundary: `close_server` sets `close` under this same lock, so
+        // an emergency stop lands either entirely before this check or after
+        // the command has been submitted — never in between.
+        let data = job.data.lock().unwrap();
+        anyhow::ensure!(
+            !data.close,
             error_with_details(
-                "SSH_SUBMIT_FAILED",
-                "Command submission failed; it was not retried and the remote outcome is unknown",
-                json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
+                "OPERATION_CANCELLED",
+                "Command was cancelled before it was sent",
+                json!({"command_sent":false,"outcome_unknown":false}),
             )
-        })?;
+        );
+        channel
+            .exec(&command_with_login_path(server, &op.command))
+            .map_err(|error| {
+                let message = error.to_string();
+                error_with_details(
+                    "SSH_SUBMIT_FAILED",
+                    "Command submission failed; it was not retried and the remote outcome is unknown",
+                    json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
+                )
+            })?;
+    }
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,

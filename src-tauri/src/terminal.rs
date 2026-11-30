@@ -279,11 +279,13 @@ fn append(buffer: &Arc<Mutex<Buffer>>, wake: &Arc<Condvar>, bytes: &[u8]) {
 pub fn operate(
     state: &Arc<AppState>,
     server: &Server,
+    route: Option<&crate::ssh::ConnectionRoute>,
     op: &Operation,
     source: &str,
 ) -> Result<Value> {
     if op.kind == "terminal_open" {
-        return open(state, server, op, source);
+        let route = route.context("Terminal creation requires a resolved connection route")?;
+        return open(state, server, route, op, source);
     }
     let handle = state.terminals.lock().unwrap().get(&op.session_id).cloned();
     let Some(handle) = handle else {
@@ -341,7 +343,13 @@ pub fn operate(
         _ => bail!("Unsupported terminal action"),
     }
 }
-fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) -> Result<Value> {
+fn open(
+    state: &Arc<AppState>,
+    server: &Server,
+    route: &crate::ssh::ConnectionRoute,
+    op: &Operation,
+    source: &str,
+) -> Result<Value> {
     let started = Instant::now();
     let settings = state.settings.lock().unwrap().clone();
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -390,6 +398,7 @@ fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) ->
     let worker_state = Arc::downgrade(state);
     let worker_handle = handle.clone();
     let worker_server = server.clone();
+    let worker_route = route.clone();
     let worker_settings = settings.clone();
     let worker_id = session_id.clone();
     let cols = op.cols.clamp(20, 500);
@@ -401,6 +410,7 @@ fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) ->
                 worker_state,
                 worker_handle,
                 worker_server,
+                worker_route,
                 worker_settings,
                 worker_id,
                 cols,
@@ -430,6 +440,7 @@ fn run_worker(
     state: Weak<AppState>,
     handle: Arc<TerminalHandle>,
     server: Server,
+    route: crate::ssh::ConnectionRoute,
     settings: RuntimeSettings,
     id: String,
     cols: u32,
@@ -451,7 +462,6 @@ fn run_worker(
         .upgrade()
         .context("Application state is no longer available")
         .and_then(|state| {
-            let route = state.route(&server.id)?;
             state
                 .sessions
                 .acquire_terminal(&route, &settings, &cancelled)
@@ -527,6 +537,23 @@ fn run_worker(
         if cancelled() {
             let _ = channel.close();
             return Ok(());
+        }
+        // Terminals are a continuing capability: an MCP terminal must still be
+        // allowed by the current configuration when it becomes usable, not only
+        // when it was requested.
+        if handle.mcp {
+            let permitted = state.upgrade().is_some_and(|state| {
+                state
+                    .server(&server.id)
+                    .is_ok_and(|live| live.permits_mcp("terminal_open"))
+            });
+            if !permitted {
+                let _ = channel.close();
+                return Err(crate::error::error(
+                    "PERMISSION_DENIED",
+                    "Terminal permission was revoked before the session became ready",
+                ));
+            }
         }
         session.set_blocking(false);
         if !handle.begin_running() {

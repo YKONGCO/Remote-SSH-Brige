@@ -209,7 +209,7 @@ pub fn save_with_login_path(
     });
     let terminal_revoked = previous
         .as_ref()
-        .is_some_and(|old| old.allow_terminal && !server.allow_terminal);
+        .is_some_and(|old| terminal_access(old) && !terminal_access(&server));
     let connection_changed = identity_changed
         || fingerprint_changed
         || secret.as_deref().is_some_and(|secret| !secret.is_empty())
@@ -247,21 +247,15 @@ pub fn save_with_login_path(
             None => error,
         });
     }
-    // Decide invalidation per field. Connection revision updates, idle-pool
-    // invalidation, tunnel/terminal teardown and job pausing only apply to
-    // SSH-affecting changes; terminal-permission changes are scoped to terminal.
+    // Decide invalidation per field. Connection revisions describe SSH
+    // connection validity only, so permission changes never bump them: they
+    // tear down the capability they revoke (terminals, tunnels) and are
+    // enforced through task authorization instead.
     let invalidate_ssh = connection_changed || security_revoked;
-    let revision_targets: &[String] = if invalidate_ssh {
-        &affected
-    } else if terminal_revoked {
-        std::slice::from_ref(&server.id)
-    } else {
-        &[]
-    };
-    for id in revision_targets {
-        next.revisions.entry(id.clone()).or_default().bump();
-    }
     if invalidate_ssh {
+        for id in &affected {
+            next.revisions.entry(id.clone()).or_default().bump();
+        }
         state.sessions.invalidate(&affected);
     }
     *config = next;
@@ -362,6 +356,15 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     }
 }
 
+/// Whether the server currently grants any terminal capability, derived from
+/// the effective MCP permissions rather than the legacy `allow_terminal` flag.
+fn terminal_access(server: &Server) -> bool {
+    server
+        .effective_mcp_permissions()
+        .iter()
+        .any(|kind| kind.starts_with("terminal_") || *kind == "list_terminals")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,14 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn terminal_permission_change_is_local_to_that_server() {
+    fn permission_changes_do_not_invalidate_connections() {
         let (guard, gateway, target) = jump_chain();
         let gateway_route = route(&guard.state, &gateway.id).unwrap();
         let target_route = route(&guard.state, &target.id).unwrap();
         let mut changed = gateway.clone();
         changed.mcp_permissions = Some(vec!["read_file".into()]);
         guard.state.save_server(changed, None).unwrap();
-        assert!(!gateway_route.is_current());
+        assert!(gateway_route.is_current());
         assert!(target_route.is_current());
     }
 

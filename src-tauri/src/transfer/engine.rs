@@ -334,6 +334,12 @@ pub(crate) fn transfer(
     let mut connection = settings.clone();
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
     let route = state.route(&server.id)?;
+    // The SSH path is part of the task authorization: a changed jump chain or
+    // host must not silently redirect an in-flight or retried transfer.
+    anyhow::ensure!(
+        h.route_identity.is_empty() || crate::ssh::connection_identity(&route) == h.route_identity,
+        "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
+    );
     let mut lease = state
         .sessions
         .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)
@@ -365,12 +371,14 @@ fn transfer_with_session(
         .transfer_request
         .as_ref()
         .context("Missing transfer spec")?;
+    // Validate before any remote change: creating the parent directory used to
+    // happen before the commit check.
+    crate::transfer::validate_commit(state, server, op, source, local)?;
     if upload && spec.create_parents {
         crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;
     }
     let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
-        crate::transfer::validate_commit(state, server, op, source, local)?;
         if upload {
             match sftp.lstat(&remote) {
                 Ok(metadata) => {
@@ -394,7 +402,6 @@ fn transfer_with_session(
                 "SOURCE_CHANGED: Remote source is not a directory"
             );
             std::fs::create_dir_all(local)?;
-            crate::transfer::validate_commit(state, server, op, source, local)?;
         }
         h.resumed(0);
         h.verified(0);
@@ -402,7 +409,6 @@ fn transfer_with_session(
     }
     if !upload && spec.create_parents {
         std::fs::create_dir_all(local.parent().context("Invalid local parent")?)?;
-        crate::transfer::validate_commit(state, server, op, source, local)?;
     }
     let id = &op.transfer_id;
     let temp = if upload {

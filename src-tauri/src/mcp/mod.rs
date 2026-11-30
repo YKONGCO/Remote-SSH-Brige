@@ -680,7 +680,10 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
 }
 pub async fn stop(state: Arc<AppState>) -> Result<()> {
     let _guard = state.service_lock.lock().await;
-    if let Some(cancel) = state.cancel.lock().unwrap().take() {
+    // Keep the cancelled token in place instead of replacing it with `None`:
+    // in-flight requests that observe the shared slot must still see the
+    // cancellation rather than a missing token.
+    if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }
     state.tunnels.stop_mcp();

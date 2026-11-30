@@ -23,6 +23,7 @@ impl Handle {
             "origin":self.origin.lock().unwrap().clone(),
             "checkpoint":self.checkpoint.lock().unwrap().clone(),
             "server":self.server_identity.lock().unwrap().clone(),
+            "route_identity":self.route_identity,
         });
         let id = record["snapshot"]["transfer_id"]
             .as_str()
@@ -174,6 +175,10 @@ impl TransferManager {
                 checkpoint: Mutex::new(checkpoint),
                 worker_active: std::sync::atomic::AtomicBool::new(false),
                 server_identity: Mutex::new(server),
+                route_identity: record["route_identity"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_default(),
                 journal_lock: Mutex::new(()),
                 lifecycle: tokio::sync::Mutex::new(()),
                 window: Mutex::new(Default::default()),
@@ -380,17 +385,13 @@ pub(crate) fn spawn_worker(state: Arc<AppState>, h: Arc<Handle>) {
 
 async fn run_task(state: Arc<AppState>, h: Arc<Handle>, source: &'static str) -> Result<Value> {
     let op = h.operation.lock().unwrap().clone();
-    let server = state.server(&op.server_id)?;
+    // Use the server snapshot the task was authorized with, so paths, roots and
+    // the SSH target all describe the approved transfer.
+    let server = match h.server_identity.lock().unwrap().clone() {
+        Some(server) => server,
+        None => state.server(&op.server_id)?,
+    };
     let settings = state.settings.lock().unwrap().clone();
-    authorize(&server, &op, source)?;
-    crate::security::check(&settings, &op, source)?;
-    let identity = h.server_identity.lock().unwrap().clone();
-    anyhow::ensure!(
-        identity
-            .as_ref()
-            .is_some_and(|s| serde_json::to_value(s).ok() == serde_json::to_value(&server).ok()),
-        "Server configuration changed; create a new transfer"
-    );
     let resolved = local_path(
         op.transfer_request
             .as_ref()
@@ -491,26 +492,14 @@ async fn attempt_transfer(
         }
     });
     let joined = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let live = state.server(&server.id)?;
-        authorize(&live, &op, source)?;
-        anyhow::ensure!(
-            serde_json::to_value(&live)? == serde_json::to_value(&server)?,
-            "Server configuration changed; create a new transfer"
-        );
         let settings = state.settings.lock().unwrap().clone();
         crate::security::check(&settings, &op, source)?;
-        local_path(
-            op.transfer_request.as_ref().unwrap(),
-            op.kind == "upload_file",
-            &settings,
-            source,
-        )?;
         h.update(|s| {
             s.status = "running".into();
             s.next_retry_at = None;
         });
         h.phase("connecting");
-        crate::transfer::engine::transfer(&state, &live, &op, &settings, &resolved, &h)
+        crate::transfer::engine::transfer(&state, &server, &op, &settings, &resolved, &h)
     })
     .await;
     watchdog.abort();
