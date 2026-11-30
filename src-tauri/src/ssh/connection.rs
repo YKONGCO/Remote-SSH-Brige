@@ -58,6 +58,68 @@ impl AsRawSocket for Transport {
     }
 }
 
+/// Safety cap on simultaneous new SSH connection attempts across all servers.
+/// Live session counts are owned by the pool; this bounds local thread and
+/// socket growth when many servers start connecting at once.
+const MAX_GLOBAL_CONNECTS: usize = 64;
+
+#[derive(Default)]
+struct GlobalConnectLimiter {
+    active: usize,
+}
+
+static GLOBAL_CONNECT_LIMITER: OnceLock<(Mutex<GlobalConnectLimiter>, Condvar)> = OnceLock::new();
+
+struct GlobalConnectSlot;
+
+impl Drop for GlobalConnectSlot {
+    fn drop(&mut self) {
+        let (state, changed) = GLOBAL_CONNECT_LIMITER
+            .get()
+            .expect("global connect limiter is initialized");
+        let mut limiter = state.lock().unwrap();
+        limiter.active = limiter.active.saturating_sub(1);
+        changed.notify_all();
+    }
+}
+
+fn acquire_global_connect(
+    deadline: Instant,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<GlobalConnectSlot> {
+    let (state, changed) =
+        GLOBAL_CONNECT_LIMITER.get_or_init(|| (Mutex::new(GlobalConnectLimiter::default()), Condvar::new()));
+    let mut limiter = state.lock().unwrap();
+    loop {
+        if cancelled.is_some_and(|cancel| cancel()) {
+            bail!("Connection attempt was cancelled");
+        }
+        if limiter.active < MAX_GLOBAL_CONNECTS {
+            limiter.active += 1;
+            return Ok(GlobalConnectSlot);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::operation_error::error_with_details(
+                "SSH_SESSION_BUSY",
+                "Too many SSH connections are being established; retry shortly",
+                json!({"active": limiter.active, "max_global_connects": MAX_GLOBAL_CONNECTS}),
+            ));
+        }
+        let (next, timeout) = changed
+            .wait_timeout(limiter, remaining.min(Duration::from_millis(250)))
+            .unwrap();
+        limiter = next;
+        if timeout.timed_out() && Instant::now() >= deadline {
+            return Err(crate::operation_error::error_with_details(
+                "SSH_SESSION_BUSY",
+                "Too many SSH connections are being established; retry shortly",
+                json!({"active": limiter.active, "max_global_connects": MAX_GLOBAL_CONNECTS}),
+            ));
+        }
+    }
+}
+
 struct ConnectThrottle {
     state: Mutex<HashMap<String, usize>>,
     changed: Condvar,
@@ -238,6 +300,24 @@ fn route_deadline(settings: &RuntimeSettings) -> Instant {
         )
 }
 
+/// Authentication and forwarding-channel setup share the connection deadline
+/// instead of restarting with a full I/O timeout. Once the target session is
+/// delivered, callers restore the configured data-plane timeout.
+fn setup_connect_timeout(
+    session: &Session,
+    stream: &TcpStream,
+    deadline: Instant,
+    settings: &RuntimeSettings,
+) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "Connection deadline exceeded");
+    let timeout = remaining.min(Duration::from_secs(settings.io_timeout_secs));
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    session.set_timeout(millis(timeout));
+    Ok(())
+}
+
 /// Opens the first transport hop with local DNS resolution and TCP connect.
 fn connect_direct_transport(
     server: &Server,
@@ -306,10 +386,7 @@ fn handshake_over_transport(
     let start = Instant::now();
     session.handshake()?;
     stats.handshake_ms += start.elapsed().as_millis() as u64;
-    let io_timeout = Duration::from_secs(settings.io_timeout_secs);
-    timeout_socket.set_read_timeout(Some(io_timeout))?;
-    timeout_socket.set_write_timeout(Some(io_timeout))?;
-    session.set_timeout((settings.io_timeout_secs * 1000) as u32);
+    setup_connect_timeout(&session, &timeout_socket, deadline, settings)?;
     Ok(session)
 }
 
@@ -466,6 +543,10 @@ fn connect_route_inner(
         return Err(stale_route_error());
     }
     let mut stats = ConnectionStats::default();
+    // Acquire in a fixed order: global safety cap, whole jump chain, then
+    // per-server handshake slots. All are RAII and share one deadline, so a
+    // partial holder cannot wait forever for a later permit.
+    let _global = acquire_global_connect(deadline, cancelled)?;
     let permits = jump_transport::acquire_jump_permits_with(route, cancelled, deadline)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
     let servers = route.servers();
@@ -512,6 +593,7 @@ fn connect_route_inner(
             if !route.is_current() {
                 return Err(stale_route_error());
             }
+            session.set_timeout(millis(Duration::from_secs(settings.io_timeout_secs)));
             return Ok((session, stats));
         }
 
