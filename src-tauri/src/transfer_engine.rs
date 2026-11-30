@@ -374,9 +374,9 @@ fn transfer_with_session(
         .as_ref()
         .context("Missing transfer spec")?;
     if upload && spec.create_parents {
-        crate::ssh::create_parent_directories(&sftp, server, &spec.remote_path)?;
+        crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;
     }
-    let remote = crate::ssh::remote_path(&sftp, server, &spec.remote_path, upload)?;
+    let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
         crate::transfers::validate_commit(state, server, op, source, local)?;
         if upload {
@@ -462,7 +462,7 @@ fn transfer_with_session(
                 path_check.overwrite = true;
                 crate::security::check(&settings, op, source)?;
                 if source == "mcp" {
-                    crate::file_tools::require_mcp_permissions(
+                    crate::files::require_mcp_permissions(
                         &current,
                         &[op.kind.as_str(), "transfer"],
                     )?;
@@ -602,7 +602,7 @@ fn transfer_with_session(
         };
         crate::transfers::validate_commit(state, server, op, source, local)?;
         anyhow::ensure!(
-            crate::ssh::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
+            crate::files::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
             "Remote path changed"
         );
         h.begin_commit()?;
@@ -612,7 +612,7 @@ fn transfer_with_session(
             checkpoint.commit_pending = true;
         }
         h.persist()?;
-        if let Err(failure) = crate::ssh::commit_extension(
+        if let Err(failure) = crate::files::commit_extension(
             session,
             if spec.overwrite {
                 "posix-rename@openssh.com"
@@ -691,7 +691,7 @@ fn transfer_with_session(
         h.verified(total);
         crate::transfers::validate_commit(state, server, op, source, local)?;
         anyhow::ensure!(
-            crate::ssh::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
+            crate::files::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
             "Remote source path changed"
         );
         h.begin_commit()?;

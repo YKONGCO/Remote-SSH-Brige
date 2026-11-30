@@ -1046,7 +1046,7 @@ fn authorize(server: &Server, op: &Operation, source: &str) -> Result<()> {
         if op.kind != "transfer" {
             required.push("transfer");
         }
-        crate::file_tools::require_mcp_permissions(server, &required)
+        crate::files::require_mcp_permissions(server, &required)
             .map_err(|e| crate::operation_error::with_stage(e, "authorization"))?;
     }
     Ok(())

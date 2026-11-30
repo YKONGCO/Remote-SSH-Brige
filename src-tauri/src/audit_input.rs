@@ -91,7 +91,7 @@ pub fn capture(op: &Operation) -> AuditInput {
                 match request {
                     FileRequest::Preview => {
                         args["preview"] = json!(true);
-                        args["preview_limit_bytes"] = json!(crate::file_tools::PREVIEW_BYTES);
+                        args["preview_limit_bytes"] = json!(crate::files::PREVIEW_BYTES);
                     }
                     FileRequest::Read { offset, limit } | FileRequest::List { offset, limit } => {
                         args["offset"] = json!(offset);

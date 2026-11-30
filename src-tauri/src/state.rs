@@ -469,7 +469,7 @@ impl AppState {
         anyhow::ensure!(server.enabled, "Server is disabled");
         let settings = self.settings.lock().unwrap().clone();
         let route = self.route(&server.id)?;
-        let path = crate::ssh::sync_login_path(&route, &settings)?;
+        let path = crate::execution::sync_login_path(&route, &settings)?;
         self.store_login_path(&server, path)
     }
 
@@ -932,7 +932,7 @@ pub async fn execute_with_progress(
     }
     tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<Value> {
-            let file_lock = if crate::file_tools::mutates(&op.kind) {
+            let file_lock = if crate::files::mutates(&op.kind) {
                 Some(
                     state
                         .file_mutation_locks
@@ -954,9 +954,9 @@ pub async fn execute_with_progress(
                 state.jobs.operate(&op, &progress)
             } else if op.kind.starts_with("terminal_") {
                 crate::terminal::operate(&state, &live, &op, source)
-            } else if crate::ssh::uses_session_pool(&op) {
+            } else if crate::files::uses_session_pool(&op) {
                 let mut settings = settings;
-                let prepared = crate::ssh::prepare_operation(&op, &settings)?;
+                let prepared = crate::files::prepare_operation(&op, &settings)?;
                 let mut attempts = 0;
                 loop {
                     let route = state.route(&live.id)?;
@@ -964,7 +964,7 @@ pub async fn execute_with_progress(
                         .sessions
                         .acquire(&route, &settings, crate::ssh::pool::Purpose::File)
                         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
-                    let result = crate::ssh::operate_with_session(
+                    let result = crate::files::operate_with_session(
                         &live,
                         &op,
                         &settings,
@@ -1000,7 +1000,7 @@ pub async fn execute_with_progress(
                 }
             } else {
                 let route = state.route(&live.id)?;
-                crate::ssh::operate_with_route(&route, &op, &settings)
+                crate::files::operate_with_route(&route, &op, &settings)
             }
         })();
         if source == "mcp" {
@@ -1245,7 +1245,7 @@ fn validate_operation(
         if op.kind == "edit_file" {
             required.push("read_file");
         }
-        crate::file_tools::require_mcp_permissions(server, &required)
+        crate::files::require_mcp_permissions(server, &required)
             .map_err(|e| crate::operation_error::with_stage(e, "authorization"))?;
     }
     if op.kind.starts_with("port_forward_") {
@@ -1321,7 +1321,7 @@ fn validate_operation(
         );
     }
     let settings = state.settings.lock().unwrap().clone();
-    crate::ssh::validate_payload(op, &settings)?;
+    crate::files::validate_payload(op, &settings)?;
     crate::security::check(&settings, op, source)
         .map_err(|e| crate::operation_error::with_stage(e, "policy"))?;
     Ok(settings)

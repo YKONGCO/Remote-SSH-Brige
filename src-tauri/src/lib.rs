@@ -4,7 +4,8 @@ pub mod command_policy;
 
 pub mod database;
 pub mod execution;
-pub mod file_tools;
+pub mod files;
+
 pub mod jobs;
 
 pub mod mcp;
@@ -12,7 +13,7 @@ mod mcp_args;
 mod mcp_response;
 pub mod model;
 pub mod operation_error;
-pub mod safe_remove;
+
 pub mod security;
 pub mod ssh;
 pub mod startup;

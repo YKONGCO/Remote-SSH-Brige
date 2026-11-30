@@ -222,7 +222,7 @@ fn plan(
                 }
             } else {
                 let sftp = sftp.as_ref().unwrap();
-                let resolved = crate::ssh::remote_path(sftp, server, &remote, false)?;
+                let resolved = crate::files::remote_path(sftp, server, &remote, false)?;
                 let metadata = sftp.lstat(Path::new(&remote))?;
                 anyhow::ensure!(
                     (metadata.perm.unwrap_or(0) & 0o170000) != 0o120000,
@@ -324,7 +324,7 @@ async fn start_inner(
     anyhow::ensure!(server.enabled, "SERVER_DISABLED: Server is disabled");
     let kind = direction.kind();
     if source == "mcp" {
-        crate::file_tools::require_mcp_permissions(&server, &[kind, "transfer"])?;
+        crate::files::require_mcp_permissions(&server, &[kind, "transfer"])?;
     }
     let settings = state.settings.lock().unwrap().clone();
     let check = Operation {
