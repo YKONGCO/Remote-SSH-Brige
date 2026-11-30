@@ -1,6 +1,7 @@
 mod audit_input;
 pub mod clients;
 pub mod command_policy;
+pub mod config;
 
 pub mod database;
 pub mod execution;

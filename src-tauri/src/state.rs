@@ -1,5 +1,5 @@
 use crate::{database::Database, model::*, terminal::TerminalHandle};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -92,84 +92,35 @@ impl AppState {
         Ok(state)
     }
     pub fn server(&self, id: &str) -> Result<Server> {
-        self.config
-            .lock()
-            .unwrap()
-            .servers
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or_else(|| {
-                crate::operation_error::error_with_details(
-                    "SERVER_NOT_FOUND",
-                    "Server not found; use a server_id from list_servers",
-                    json!({"field":"server_id","server_id":id}),
-                )
-            })
+        crate::config::server(self, id)
     }
+
     /// Resolves a server's full connection path from a configuration snapshot.
     /// The configuration lock is released before this returns, so callers can
     /// safely perform network operations with the resulting route.
     pub fn route(&self, server_id: &str) -> Result<crate::ssh::ConnectionRoute> {
-        let config = self.config.lock().unwrap();
-        let route = crate::ssh::resolve_route(&config.servers, server_id)?;
-        Ok(route.with_config(&config.revisions))
+        crate::config::route(self, server_id)
     }
 
     /// Counts active tasks that would be affected by a connection change.
     pub fn route_impact(&self, server_id: &str) -> serde_json::Value {
-        let dependents = {
-            let config = self.config.lock().unwrap();
-            crate::ssh::dependents(&config.servers, server_id)
-        };
-        let mut ids = vec![server_id.to_owned()];
-        ids.extend(dependents.clone());
-        let terminals = self
-            .terminals
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|t| ids.contains(&t.info().server_id) && t.info().alive)
-            .count();
-        let tunnels = self
-            .tunnels
-            .list(None)
-            .into_iter()
-            .filter(|t| ids.contains(&t.server_id))
-            .count();
-        let jobs: usize = ids.iter().map(|id| self.jobs.active_count(id)).sum();
-        let transfers: usize = ids.iter().map(|id| self.transfers.active_count(id)).sum();
-        serde_json::json!({
-            "server_id": server_id,
-            "dependent_servers": dependents,
-            "terminals": terminals,
-            "tunnels": tunnels,
-            "jobs": jobs,
-            "transfers": transfers,
-        })
+        crate::config::route_impact(self, server_id)
     }
 
     /// Applies the config-change rules to live work. Pool invalidation is
     /// driven solely by the connection revision, so this function only deals
     /// with tasks that must be stopped or closed.
-    fn invalidate_connections(
-        &self,
-        server_ids: &[String],
-        connection_changed: bool,
-        security_revoked: bool,
-    ) {
-        for id in server_ids {
-            if connection_changed {
-                self.tunnels.stop_server(id);
-                crate::terminal::close_server(&self.terminals, id);
-            }
-            if security_revoked {
-                // Closing SSH does not necessarily stop a remote process; mark
-                // the job outcome as cancelled/unknown and keep transfer
-                // checkpoints so the user can resume deliberately.
-                self.jobs.close_server(id);
-                self.transfers.pause_server(id);
-            }
+    pub(crate) fn invalidate_connections(&self, stop_ids: &[String], security_ids: &[String]) {
+        for id in stop_ids {
+            self.tunnels.stop_server(id);
+            crate::terminal::close_server(&self.terminals, id);
+        }
+        for id in security_ids {
+            // Closing SSH does not necessarily stop a remote process; mark the
+            // job outcome as cancelled/unknown and keep transfer checkpoints so
+            // the user can resume deliberately.
+            self.jobs.close_server(id);
+            self.transfers.pause_server(id);
         }
     }
 
@@ -291,257 +242,30 @@ impl AppState {
         }).map(|_| ())
     }
     pub fn save_server(&self, server: Server, secret: Option<String>) -> Result<Server> {
-        self.save_server_with_login_path(server, secret, None)
+        crate::config::save(self, server, secret)
     }
 
     pub fn save_server_with_login_path(
         &self,
-        mut server: Server,
+        server: Server,
         secret: Option<String>,
         login_path_update: Option<LoginPathUpdate>,
     ) -> Result<Server> {
-        if let Some(path) = login_path_update
-            .as_ref()
-            .and_then(|update| update.value.as_ref())
-        {
-            anyhow::ensure!(
-                !path.contains('\0') && path.len() <= 65536,
-                "Invalid PATH: must not contain NUL or exceed 65536 bytes"
-            );
-        }
-        if let Some(permissions) = &mut server.mcp_permissions {
-            permissions.retain(|kind| kind != "terminal_resize");
-            anyhow::ensure!(
-                permissions
-                    .iter()
-                    .all(|kind| MCP_OPERATIONS.contains(&kind.as_str())),
-                "Unknown MCP permission"
-            );
-            permissions.sort();
-            permissions.dedup();
-            server.allow_exec = permissions.iter().any(|kind| kind == "exec");
-            server.allow_write = permissions
-                .iter()
-                .any(|kind| matches!(kind.as_str(), "write_file" | "edit_file" | "remove_path"));
-            server.allow_terminal = permissions
-                .iter()
-                .any(|kind| kind.starts_with("terminal_") || kind == "list_terminals");
-        }
-        server.name = server.name.trim().to_string();
-        server.host = server.host.trim().to_string();
-        if server.name.is_empty()
-            || server.host.is_empty()
-            || server.username.trim().is_empty()
-            || server.port == 0
-        {
-            bail!("Server name, host, username and a valid port are required")
-        }
-        if !["password", "key", "agent"].contains(&server.auth.as_str()) {
-            bail!("Unsupported authentication method")
-        }
-        if server.auth == "key" && server.key_path.is_empty() {
-            bail!("Private key path must be absolute")
-        }
-        if !server.root.starts_with('/') || server.root.split('/').any(|p| p == "..") {
-            bail!("File root must be absolute and must not contain ..")
-        }
-        if server.id.is_empty() {
-            server.id = uuid::Uuid::new_v4().to_string();
-        }
-        let mut config = self.config.lock().unwrap();
-        let previous = config.servers.iter().find(|s| s.id == server.id).cloned();
-        let identity_changed = config
-            .servers
-            .iter()
-            .find(|s| s.id == server.id)
-            .is_some_and(|old| {
-                old.host != server.host
-                    || old.port != server.port
-                    || old.username != server.username
-                    || old.jump_server_id != server.jump_server_id
-            });
-        if let Some(old) = config.servers.iter().find(|s| s.id == server.id) {
-            server.login_path = old.login_path.clone();
-            server.login_path_synced_at = old.login_path_synced_at.clone();
-            if old.host != server.host || old.port != server.port || old.username != server.username
-            {
-                server.login_path = None;
-                server.login_path_synced_at = None;
-            }
-            if old.host != server.host || old.port != server.port {
-                server.fingerprint.clear();
-            }
-            // A different upstream path may reach a different host behind the
-            // same address; the user must re-verify the target fingerprint.
-            if old.jump_server_id != server.jump_server_id {
-                server.fingerprint.clear();
-                server.login_path = None;
-                server.login_path_synced_at = None;
-            }
-        } else {
-            server.login_path = None;
-            server.login_path_synced_at = None;
-            if !server.fingerprint.is_empty() {
-                bail!("Leave the fingerprint empty for a new server, then verify the host")
-            }
-        }
-        if let Some(update) = login_path_update.filter(|_| !identity_changed) {
-            server.login_path = update.value;
-            server.login_path_synced_at = None;
-        }
-        let mut next = config.clone();
-        if let Some(s) = next.servers.iter_mut().find(|s| s.id == server.id) {
-            *s = server.clone();
-        } else {
-            next.servers.push(server.clone());
-        }
-        // Validate the whole snapshot before persisting: the new jump path must
-        // not leave this or any dependent server with an invalid route.
-        crate::ssh::validate_config(&next.servers)?;
-        let affected = {
-            let mut ids = vec![server.id.clone()];
-            ids.extend(crate::ssh::dependents(&config.servers, &server.id));
-            ids
-        };
-        let connection_identity_changed = |id: &str| match (
-            crate::ssh::resolve_route(&config.servers, id),
-            crate::ssh::resolve_route(&next.servers, id),
-        ) {
-            (Ok(before), Ok(after)) => {
-                crate::ssh::connection_identity(&before) != crate::ssh::connection_identity(&after)
-            }
-            _ => true,
-        };
-        // Disabling a server, revoking its host trust or removing terminal
-        // access is a security change even though it is not part of the path
-        // identity. It still requires fresh connections to be established.
-        let security_changed = previous.as_ref().is_some_and(|old| {
-            (old.enabled && !server.enabled)
-                || (!old.fingerprint.is_empty() && server.fingerprint.is_empty())
-                || (old.allow_terminal && !server.allow_terminal)
-        });
-        let connection_changed = security_changed
-            || affected.iter().any(|id| connection_identity_changed(id))
-            || secret.as_deref().is_some_and(|secret| !secret.is_empty())
-            || previous
-                .as_ref()
-                .is_some_and(|old| old.auth != server.auth || old.key_path != server.key_path);
-
-        // Credentials are written only after the whole configuration passed
-        // validation, so a rejected path change cannot replace a password.
-        if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
-            keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
-                .set_password(&secret)
-                .context("Cannot save system credentials")?;
-        }
-
-        // Publish config first: validation, credentials and SQLite have all
-        // succeeded by this point. Bumping afterwards avoids invalidating live
-        // connections for a save that ultimately failed.
-        self.database.lock().unwrap().save_server(&server)?;
-        if connection_changed {
-            // One version per affected server. Upstream hops and every
-            // dependent target are bumped together; unrelated servers keep
-            // their pools.
-            for id in &affected {
-                next.revisions
-                    .entry(id.clone())
-                    .or_insert_with(ConnectionRevision::new)
-                    .bump();
-            }
-            // Idle eviction is cheap and stays under the config lock: no new
-            // route can be resolved with the new version until the lock is
-            // released, so a fresh idle session cannot be evicted here.
-            self.sessions.invalidate(&affected);
-        }
-        *config = next;
-        drop(config);
-        // Stopping tunnels/terminals/jobs/transfers may wait for task exit.
-        // Never hold the global config lock while doing so.
-        self.invalidate_connections(&affected, connection_changed, security_changed);
-        // Changing the upstream path changes which host `host:port` reaches.
-        // The fingerprint must be re-verified explicitly by the user; obtaining
-        // a candidate fingerprint and trusting it stay separate operations.
-        Ok(server)
+        crate::config::save_with_login_path(self, server, secret, login_path_update)
     }
+
     pub fn sync_login_path(&self, id: &str) -> Result<Server> {
-        let server = self.server(id)?;
-        anyhow::ensure!(server.enabled, "Server is disabled");
-        let settings = self.settings.lock().unwrap().clone();
-        let route = self.route(&server.id)?;
-        let path = crate::execution::sync_login_path(&route, &settings)?;
-        self.store_login_path(&server, path)
+        crate::config::sync_login_path(self, id)
     }
 
     pub fn store_login_path(&self, expected: &Server, path: String) -> Result<Server> {
-        anyhow::ensure!(
-            !path.contains('\0') && path.len() <= 65536,
-            "Invalid login PATH"
-        );
-        let mut config = self.config.lock().unwrap();
-        let live = config
-            .servers
-            .iter_mut()
-            .find(|s| s.id == expected.id)
-            .context("Server was removed during PATH synchronization")?;
-        anyhow::ensure!(
-            serde_json::to_value(&*live)? == serde_json::to_value(expected)?,
-            "Server configuration changed during PATH synchronization; retry"
-        );
-        let mut updated = live.clone();
-        updated.login_path = Some(path);
-        updated.login_path_synced_at = Some(chrono::Utc::now().to_rfc3339());
-        self.database.lock().unwrap().save_server(&updated)?;
-        *live = updated.clone();
-        Ok(updated)
+        crate::config::store_login_path(self, expected, path)
     }
 
     pub fn remove_server(&self, id: &str) -> Result<()> {
-        if self
-            .terminals
-            .lock()
-            .unwrap()
-            .values()
-            .any(|t| t.info().server_id == id && t.info().alive)
-        {
-            bail!("Close this server's terminal sessions first")
-        }
-        let mut config = self.config.lock().unwrap();
-        let dependents = crate::ssh::dependents(&config.servers, id);
-        if !dependents.is_empty() {
-            let names: Vec<String> = config
-                .servers
-                .iter()
-                .filter(|s| dependents.contains(&s.id))
-                .map(|s| s.name.clone())
-                .collect();
-            bail!(
-                "Cannot delete a jump server that is still in use by: {}",
-                names.join(", ")
-            );
-        }
-        let mut next = config.clone();
-        next.servers.retain(|s| s.id != id);
-        // Routes resolved earlier still hold a clone of this revision. Bump it
-        // before removing the config entry so those routes become stale and a
-        // late lease return cannot re-enter a pool for a deleted server.
-        if let Some(revision) = next.revisions.get(id) {
-            revision.bump();
-        }
-        next.revisions.remove(id);
-        self.database.lock().unwrap().remove_server(id)?;
-        *config = next;
-        drop(config);
-        self.sessions.remove(id);
-        self.tunnels.stop_server(id);
-        self.jobs.close_server(id);
-        self.transfers.pause_server(id);
-        crate::terminal::remove_server(&self.terminals, id);
-        match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
-            Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        crate::config::remove(self, id)
     }
+
     pub fn log(
         &self,
         server: &Server,
