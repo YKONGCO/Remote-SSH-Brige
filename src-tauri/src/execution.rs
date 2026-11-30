@@ -17,11 +17,14 @@ fn acquire_channel(
     state: &Arc<AppState>,
     server: &Server,
     settings: &RuntimeSettings,
-) -> Result<(crate::ssh_session::SessionLease, ssh2::Channel)> {
+) -> Result<(crate::ssh::pool::SessionLease, ssh2::Channel)> {
     let mut attempts = 0;
     loop {
         let route = state.route(&server.id)?;
-        let mut lease = state.sessions.acquire(&route, settings)?;
+        let mut lease =
+            state
+                .sessions
+                .acquire(&route, settings, crate::ssh::pool::Purpose::Command)?;
         match lease.session().channel_session() {
             Ok(channel) => return Ok((lease, channel)),
             Err(error) => {

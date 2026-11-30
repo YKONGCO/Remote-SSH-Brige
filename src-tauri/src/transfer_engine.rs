@@ -335,8 +335,8 @@ pub(crate) fn transfer(
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
     let route = state.route(&server.id)?;
     let mut lease = state
-        .sftp_sessions
-        .acquire(&route, &connection)
+        .sessions
+        .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
     h.session_reused(lease.reused());
     let outcome = transfer_with_session(

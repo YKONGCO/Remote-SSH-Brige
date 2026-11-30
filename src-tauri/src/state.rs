@@ -17,8 +17,7 @@ pub struct AppState {
     pub config: Mutex<Config>,
     pub settings: Mutex<RuntimeSettings>,
     pub jobs: crate::jobs::JobManager,
-    pub sessions: crate::ssh_session::SessionManager,
-    pub sftp_sessions: crate::sftp_session::SftpSessionManager,
+    pub sessions: crate::ssh::pool::SessionPool,
     pub tunnels: crate::tunnels::TunnelManager,
     pub transfers: crate::transfers::TransferManager,
     pub approvals: crate::security::ApprovalQueue,
@@ -64,8 +63,7 @@ impl AppState {
             config: Mutex::new(config),
             settings: Mutex::new(settings),
             jobs: crate::jobs::JobManager::default(),
-            sessions: crate::ssh_session::SessionManager::default(),
-            sftp_sessions: crate::sftp_session::SftpSessionManager::default(),
+            sessions: crate::ssh::pool::SessionPool::default(),
             tunnels: crate::tunnels::TunnelManager::default(),
             transfers: crate::transfers::TransferManager::default(),
             approvals: crate::security::ApprovalQueue::default(),
@@ -88,7 +86,6 @@ impl AppState {
                 let Some(state) = weak.upgrade() else { break };
                 state.jobs.prune_expired();
                 state.sessions.prune();
-                state.sftp_sessions.prune();
                 state.transfers.prune();
                 crate::terminal::prune(&state.terminals);
             })?;
@@ -403,10 +400,7 @@ impl AppState {
         crate::ssh::validate_config(&next.servers)?;
         let affected = {
             let mut ids = vec![server.id.clone()];
-            ids.extend(crate::ssh::dependents(
-                &config.servers,
-                &server.id,
-            ));
+            ids.extend(crate::ssh::dependents(&config.servers, &server.id));
             ids
         };
         let connection_identity_changed = |id: &str| match (
@@ -414,8 +408,7 @@ impl AppState {
             crate::ssh::resolve_route(&next.servers, id),
         ) {
             (Ok(before), Ok(after)) => {
-                crate::ssh::connection_identity(&before)
-                    != crate::ssh::connection_identity(&after)
+                crate::ssh::connection_identity(&before) != crate::ssh::connection_identity(&after)
             }
             _ => true,
         };
@@ -460,7 +453,6 @@ impl AppState {
             // route can be resolved with the new version until the lock is
             // released, so a fresh idle session cannot be evicted here.
             self.sessions.invalidate(&affected);
-            self.sftp_sessions.invalidate(&affected);
         }
         *config = next;
         drop(config);
@@ -541,7 +533,6 @@ impl AppState {
         *config = next;
         drop(config);
         self.sessions.remove(id);
-        self.sftp_sessions.remove(id);
         self.tunnels.stop_server(id);
         self.jobs.close_server(id);
         self.transfers.pause_server(id);
@@ -966,13 +957,12 @@ pub async fn execute_with_progress(
             } else if crate::ssh::uses_session_pool(&op) {
                 let mut settings = settings;
                 let prepared = crate::ssh::prepare_operation(&op, &settings)?;
-                let _permit = state.sftp_sessions.acquire_file_operation(&live.id)?;
                 let mut attempts = 0;
                 loop {
                     let route = state.route(&live.id)?;
                     let mut lease = state
-                        .sftp_sessions
-                        .acquire(&route, &settings)
+                        .sessions
+                        .acquire(&route, &settings, crate::ssh::pool::Purpose::File)
                         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
                     let result = crate::ssh::operate_with_session(
                         &live,

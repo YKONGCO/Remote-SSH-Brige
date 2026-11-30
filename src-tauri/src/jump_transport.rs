@@ -421,8 +421,8 @@ pub(crate) fn diagnostics() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::ConnectionRoute;
     use crate::model::Server;
+    use crate::ssh::ConnectionRoute;
 
     #[test]
     fn permits_are_bounded_per_jump_server() {

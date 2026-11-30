@@ -1,4 +1,5 @@
 mod connection;
+pub mod pool;
 pub mod route;
 
 pub use connection::*;

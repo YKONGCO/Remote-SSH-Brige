@@ -22,11 +22,6 @@ use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket, RawSocket};
 
-#[cfg(test)]
-pub(crate) fn connection_signature(server: &Server) -> String {
-    crate::ssh::connection_identity(&ConnectionRoute::new(vec![server.clone()]))
-}
-
 /// Transport used for one hop of a connection route. A direct hop owns a TCP
 /// stream; a jump hop owns the internal socket whose relay carries the SSH
 /// session through the upstream jump server's channel.
@@ -87,8 +82,8 @@ fn acquire_global_connect(
     deadline: Instant,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<GlobalConnectSlot> {
-    let (state, changed) =
-        GLOBAL_CONNECT_LIMITER.get_or_init(|| (Mutex::new(GlobalConnectLimiter::default()), Condvar::new()));
+    let (state, changed) = GLOBAL_CONNECT_LIMITER
+        .get_or_init(|| (Mutex::new(GlobalConnectLimiter::default()), Condvar::new()));
     let mut limiter = state.lock().unwrap();
     loop {
         if cancelled.is_some_and(|cancel| cancel()) {
