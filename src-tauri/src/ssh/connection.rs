@@ -205,6 +205,17 @@ mod tests {
             .expect("a stale route must be rejected");
         assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
     }
+
+    #[test]
+    fn global_connect_slots_are_bounded_and_returned_by_raii() {
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let held: Vec<_> = (0..MAX_GLOBAL_CONNECTS)
+            .map(|_| acquire_global_connect(deadline, None).unwrap())
+            .collect();
+        assert!(acquire_global_connect(deadline, None).is_err());
+        drop(held);
+        assert!(acquire_global_connect(deadline, None).is_ok());
+    }
 }
 
 #[derive(Clone, Copy, Default)]

@@ -149,137 +149,6 @@ pub fn capture(op: &Operation) -> AuditInput {
     AuditInput { data, truncated }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn mcp_queries_and_failed_reads_record_inputs_and_outputs() {
-        use crate::{
-            model::Server,
-            state::{self, AppState},
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let app = AppState::open(dir.path().to_path_buf()).unwrap();
-        app.config.lock().unwrap().servers.push(Server {
-            id: "s".into(),
-            mcp_permissions: Some(vec!["job".into(), "transfer".into()]),
-            ..Default::default()
-        });
-        for kind in ["job", "transfer"] {
-            let op = Operation {
-                kind: kind.into(),
-                server_id: "s".into(),
-                job_action: "list".into(),
-                transfer_action: "list".into(),
-                ..Default::default()
-            };
-            state::execute(app.clone(), op, "mcp").await.unwrap();
-        }
-        let op = Operation {
-            kind: "job".into(),
-            server_id: "s".into(),
-            job_action: "read".into(),
-            job_id: "job_missing".into(),
-            stdout_cursor: 123,
-            ..Default::default()
-        };
-        assert!(state::execute(app.clone(), op, "mcp").await.is_err());
-        let audits = app.audit.lock().unwrap();
-        assert_eq!(audits.len(), 3);
-        assert!(audits[0].response.as_ref().unwrap().data["jobs"].is_array());
-        assert!(audits[1].response.as_ref().unwrap().data["transfers"].is_array());
-        let response = audits[2].response.as_ref().unwrap();
-        assert_eq!(
-            response.input.as_ref().unwrap().data["arguments"]["stdout_cursor"],
-            123
-        );
-        assert_eq!(response.data["code"], "JOB_NOT_FOUND");
-        assert!(response.data["message"].is_string());
-        assert!(response.data.get("error").is_none());
-    }
-    #[test]
-    fn request_and_response_round_trip_sqlite_and_export() {
-        use crate::{model::Server, state::AppState};
-        let dir = tempfile::tempdir().unwrap();
-        let state = AppState::open(dir.path().to_path_buf()).unwrap();
-        let op = Operation {
-            kind: "exec".into(),
-            server_id: "s".into(),
-            command: format!("echo {}", "x".repeat(1200)),
-            timeout_secs: 30,
-            ..Default::default()
-        };
-        let server = Server {
-            id: "s".into(),
-            ..Default::default()
-        };
-        state
-            .log(
-                &server,
-                "mcp",
-                &op,
-                &Ok(json!({"stdout":"test output","stderr":"","exit_code":0})),
-                10,
-            )
-            .unwrap();
-        let id = state.audit.lock().unwrap()[0].id.clone();
-        let entry = state.audit_details(&id).unwrap();
-        let response = entry.response.unwrap();
-        assert_eq!(
-            response.input.unwrap().data["arguments"]["command"],
-            op.command
-        );
-        assert_eq!(response.data["stdout"], "test output");
-        let db = crate::database::Database::open_reader(dir.path()).unwrap();
-        let page = db.audit_page(&Default::default()).unwrap();
-        assert!(page.entries[0].response.is_none());
-        let mut output = Vec::new();
-        db.export_audits(&Default::default(), &mut output).unwrap();
-        let entries: serde_json::Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(
-            entries[0]["response"]["input"]["data"]["arguments"]["timeout_secs"],
-            30
-        );
-        let legacy: crate::model::AuditResponse =
-            serde_json::from_value(json!({"data":{"stdout":"old"},"truncated":false})).unwrap();
-        assert!(legacy.input.is_none());
-    }
-    #[test]
-    fn captures_long_commands_and_marks_utf8_safe_truncation() {
-        let mut op = Operation {
-            kind: "exec".into(),
-            command: "echo hello".into(),
-            timeout_secs: 30,
-            ..Default::default()
-        };
-        let input = capture(&op);
-        assert_eq!(input.data["arguments"]["command"], "echo hello");
-        assert_eq!(input.data["arguments"]["timeout_secs"], 30);
-        assert!(!input.truncated);
-        op.command = "中".repeat(10000);
-        let input = capture(&op);
-        assert!(input.truncated);
-        assert!(input.data["arguments"]["command"].as_str().unwrap().len() <= 16384);
-    }
-    #[test]
-    fn file_parameters_are_recorded_without_file_bodies() {
-        let op = Operation {
-            kind: "write_file".into(),
-            content: "DO_NOT_STORE".into(),
-            path: "/tmp/test".into(),
-            file_request: Some(FileRequest::Write {
-                mode: Default::default(),
-                create_parents: false,
-            }),
-            ..Default::default()
-        };
-        let input = capture(&op);
-        assert_eq!(input.data["arguments"]["mode"], "overwrite");
-        assert_eq!(input.data["arguments"]["content_bytes"], 12);
-        assert!(!input.data.to_string().contains("DO_NOT_STORE"));
-    }
-}
-
 pub fn log(
     state: &AppState,
     server: &Server,
@@ -426,8 +295,6 @@ fn classify_tool_call(op: &Operation, value: &Value) -> (AuditOutcome, Option<St
                 } else {
                     (AuditOutcome::NonzeroExit, Some(format!("EXIT_{code}")))
                 }
-            } else if value["status"] == "exited" {
-                (AuditOutcome::Success, None)
             } else {
                 (AuditOutcome::Success, None)
             }
@@ -498,9 +365,10 @@ fn classify_audit(
             let details = error
                 .downcast_ref::<crate::error::OperationError>()
                 .and_then(|error| error.details.as_ref());
-            let outcome = if details.is_some_and(|details| details["outcome_unknown"] == true) {
-                AuditOutcome::Unknown
-            } else if code == "SSH_DISCONNECTED" || code == "COMMIT_STATUS_UNKNOWN" {
+            let outcome = if details.is_some_and(|details| details["outcome_unknown"] == true)
+                || code == "SSH_DISCONNECTED"
+                || code == "COMMIT_STATUS_UNKNOWN"
+            {
                 AuditOutcome::Unknown
             } else if details.is_some_and(|details| details["partial"] == true) {
                 AuditOutcome::Partial
@@ -701,5 +569,136 @@ fn audit_response(op: &Operation, result: &Result<Value>) -> AuditResponse {
         data,
         truncated,
         input: Some(capture(op)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn mcp_queries_and_failed_reads_record_inputs_and_outputs() {
+        use crate::{
+            model::Server,
+            state::{self, AppState},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppState::open(dir.path().to_path_buf()).unwrap();
+        app.config.lock().unwrap().servers.push(Server {
+            id: "s".into(),
+            mcp_permissions: Some(vec!["job".into(), "transfer".into()]),
+            ..Default::default()
+        });
+        for kind in ["job", "transfer"] {
+            let op = Operation {
+                kind: kind.into(),
+                server_id: "s".into(),
+                job_action: "list".into(),
+                transfer_action: "list".into(),
+                ..Default::default()
+            };
+            state::execute(app.clone(), op, "mcp").await.unwrap();
+        }
+        let op = Operation {
+            kind: "job".into(),
+            server_id: "s".into(),
+            job_action: "read".into(),
+            job_id: "job_missing".into(),
+            stdout_cursor: 123,
+            ..Default::default()
+        };
+        assert!(state::execute(app.clone(), op, "mcp").await.is_err());
+        let audits = app.audit.lock().unwrap();
+        assert_eq!(audits.len(), 3);
+        assert!(audits[0].response.as_ref().unwrap().data["jobs"].is_array());
+        assert!(audits[1].response.as_ref().unwrap().data["transfers"].is_array());
+        let response = audits[2].response.as_ref().unwrap();
+        assert_eq!(
+            response.input.as_ref().unwrap().data["arguments"]["stdout_cursor"],
+            123
+        );
+        assert_eq!(response.data["code"], "JOB_NOT_FOUND");
+        assert!(response.data["message"].is_string());
+        assert!(response.data.get("error").is_none());
+    }
+    #[test]
+    fn request_and_response_round_trip_sqlite_and_export() {
+        use crate::{model::Server, state::AppState};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path().to_path_buf()).unwrap();
+        let op = Operation {
+            kind: "exec".into(),
+            server_id: "s".into(),
+            command: format!("echo {}", "x".repeat(1200)),
+            timeout_secs: 30,
+            ..Default::default()
+        };
+        let server = Server {
+            id: "s".into(),
+            ..Default::default()
+        };
+        state
+            .log(
+                &server,
+                "mcp",
+                &op,
+                &Ok(json!({"stdout":"test output","stderr":"","exit_code":0})),
+                10,
+            )
+            .unwrap();
+        let id = state.audit.lock().unwrap()[0].id.clone();
+        let entry = state.audit_details(&id).unwrap();
+        let response = entry.response.unwrap();
+        assert_eq!(
+            response.input.unwrap().data["arguments"]["command"],
+            op.command
+        );
+        assert_eq!(response.data["stdout"], "test output");
+        let db = crate::database::Database::open_reader(dir.path()).unwrap();
+        let page = db.audit_page(&Default::default()).unwrap();
+        assert!(page.entries[0].response.is_none());
+        let mut output = Vec::new();
+        db.export_audits(&Default::default(), &mut output).unwrap();
+        let entries: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            entries[0]["response"]["input"]["data"]["arguments"]["timeout_secs"],
+            30
+        );
+        let legacy: crate::model::AuditResponse =
+            serde_json::from_value(json!({"data":{"stdout":"old"},"truncated":false})).unwrap();
+        assert!(legacy.input.is_none());
+    }
+    #[test]
+    fn captures_long_commands_and_marks_utf8_safe_truncation() {
+        let mut op = Operation {
+            kind: "exec".into(),
+            command: "echo hello".into(),
+            timeout_secs: 30,
+            ..Default::default()
+        };
+        let input = capture(&op);
+        assert_eq!(input.data["arguments"]["command"], "echo hello");
+        assert_eq!(input.data["arguments"]["timeout_secs"], 30);
+        assert!(!input.truncated);
+        op.command = "中".repeat(10000);
+        let input = capture(&op);
+        assert!(input.truncated);
+        assert!(input.data["arguments"]["command"].as_str().unwrap().len() <= 16384);
+    }
+    #[test]
+    fn file_parameters_are_recorded_without_file_bodies() {
+        let op = Operation {
+            kind: "write_file".into(),
+            content: "DO_NOT_STORE".into(),
+            path: "/tmp/test".into(),
+            file_request: Some(FileRequest::Write {
+                mode: Default::default(),
+                create_parents: false,
+            }),
+            ..Default::default()
+        };
+        let input = capture(&op);
+        assert_eq!(input.data["arguments"]["mode"], "overwrite");
+        assert_eq!(input.data["arguments"]["content_bytes"], 12);
+        assert!(!input.data.to_string().contains("DO_NOT_STORE"));
     }
 }

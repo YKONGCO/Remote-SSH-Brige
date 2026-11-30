@@ -353,4 +353,38 @@ mod tests {
         assert!(queue.decide(&view.id, true, |_| Ok(())).is_err());
         assert!(queue.list().is_empty());
     }
+
+    #[tokio::test]
+    async fn approval_records_the_connection_revision_it_was_requested_for() {
+        let queue = Arc::new(ApprovalQueue::default());
+        let worker = queue.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .request(
+                    &Server {
+                        id: "s1".into(),
+                        ..Default::default()
+                    },
+                    &Operation {
+                        kind: "exec".into(),
+                        command: "rm -rf /tmp/x".into(),
+                        ..Default::default()
+                    },
+                    &assessment(),
+                    "mcp",
+                    30,
+                    7,
+                )
+                .await
+        });
+        while queue.list().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let view = queue.list().remove(0);
+        assert_eq!(view.revision_value, 7);
+        assert_eq!(view.server_id, "s1");
+        assert_eq!(view.command, "rm -rf /tmp/x");
+        queue.decide(&view.id, true, |_| Ok(())).unwrap();
+        assert_eq!(task.await.unwrap().unwrap().revision_value, 7);
+    }
 }

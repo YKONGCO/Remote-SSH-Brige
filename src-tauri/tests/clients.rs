@@ -192,7 +192,7 @@ fn malformed_files_and_invalid_maps_are_never_overwritten() {
         assert!(clients::install(&target, &status("first")).is_err());
         assert_eq!(fs::read_to_string(&target.path).unwrap(), source);
         assert_eq!(
-            clients::list(&[target.clone()], &status("first"))[0].status,
+            clients::list(std::slice::from_ref(&target), &status("first"))[0].status,
             "error"
         );
     }

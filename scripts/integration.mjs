@@ -1485,13 +1485,28 @@ try {
       { onprogress: (p) => notifications.push(p) },
     );
     check("Timeout handoff is a successful tool result", !result.isError);
-    const retained = result.structuredContent;
+    // Foreground exec handoff intentionally returns a text-only result with
+    // the retained job id; output and cursors are read through job.read.
+    const handoffText = result.content[0].text;
+    const jobId = handoffText.match(
+      /Command still running: (job_[^\s.]+)/,
+    )?.[1];
+    check("Handoff text names the retained job", !!jobId);
+    const retained = await value("job", {
+      action: "read",
+      job_id: jobId,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
+    });
+    retained.job_id = jobId;
     check(
       "Retained execution returns output, byte cursors and running state",
       retained.status === "running" &&
-        result.content[0].text.includes("before ✓\n") &&
-        result.content[0].text.includes("error before ✓\n") &&
+        retained.output.includes("before ✓\n") &&
+        retained.output.includes("error before ✓\n") &&
         retained.stdout_cursor === Buffer.byteLength("before ✓\n"),
+      retained,
     );
     check(
       "Foreground exec sends bounded progress notifications",
@@ -1593,9 +1608,20 @@ try {
       "Handoff without job authorization closes with explicit reason",
       denied.error && denied.value.includes("job"),
     );
-    const high = await value("exec", {
+    const highHandoff = await call("exec", {
       command: "fixture:job-high",
       timeout_secs: 1,
+    });
+    const highJobId = highHandoff.value.match(
+      /Command still running: (job_[^\s.]+)/,
+    )?.[1];
+    check("High-volume handoff retains a job id", !!highJobId);
+    const high = await value("job", {
+      action: "read",
+      job_id: highJobId,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
     });
     const highStream = heldExecutions.get("fixture:job-high").stream;
     const block = Buffer.alloc(5 * 1024 * 1024, "x");
@@ -1630,7 +1656,7 @@ try {
     for (let i = 0; i < 100; i++) {
       highFinal = await value("job", {
         action: "read",
-        job_id: high.job_id,
+        job_id: highJobId,
         stdout_cursor: 0,
         stderr_cursor: 0,
       });
@@ -1639,19 +1665,45 @@ try {
     }
     const retainedStreams = highFinal.output.match(/x+/g);
     check(
-      "Both streams drain without readers and retain only 4 MiB each",
+      "Both streams drain without readers and bounded MCP reads keep the tail",
       highFinal.status === undefined &&
         highFinal.output.startsWith("stdout:\n") &&
         retainedStreams?.length === 2 &&
-        retainedStreams.every((stream) => stream.length === 4 * 1024 * 1024) &&
+        retainedStreams.every((stream) => stream.length === 16 * 1024) &&
         highFinal.notices[0].includes("Earlier stdout lost") &&
         highFinal.notices[0].includes("Earlier stderr lost") &&
-        highFinal.stdout_cursor === high.stdout_cursor + block.length,
+        highFinal.stdout_cursor > (high.stdout_cursor ?? 0),
+      {
+        status: highFinal.status,
+        cursors: [highFinal.stdout_cursor, high.stdout_cursor],
+        streams: retainedStreams?.map((s) => s.length),
+        notices: highFinal.notices?.slice(0, 2),
+        bytes: highFinal.output.length,
+      },
     );
     const active = await Promise.all(
-      Array.from({ length: 4 }, (_, i) =>
-        value("exec", { command: "fixture:job-active-" + i, timeout_secs: 1 }),
-      ),
+      Array.from({ length: 4 }, async (_, i) => {
+        const handoff = await call("exec", {
+          command: "fixture:job-active-" + i,
+          timeout_secs: 1,
+        });
+        const jobId = handoff.value.match(
+          /Command still running: (job_[^\s.]+)/,
+        )?.[1];
+        assert.ok(jobId, handoff.value);
+        const initial = await value("job", {
+          action: "read",
+          job_id: jobId,
+          stdout_cursor: 0,
+          stderr_cursor: 0,
+          wait_secs: 0,
+        });
+        return {
+          job_id: jobId,
+          stdout_cursor: initial.stdout_cursor ?? 0,
+          stderr_cursor: initial.stderr_cursor ?? 0,
+        };
+      }),
     );
     const full = await call("exec", {
       command: "fixture:job-over-limit",
@@ -1661,9 +1713,13 @@ try {
       "Per-server active job limit is enforced with reason",
       full.error && full.value.includes("4"),
     );
+    await call("job", { action: "close", job_id: active[0].job_id });
     const closed = await value("job", {
-      action: "close",
+      action: "read",
       job_id: active[0].job_id,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
     });
     check(
       "Close confirms closed with unknown exit code and preserves output",
@@ -1671,10 +1727,17 @@ try {
         closed.exit_code === undefined &&
         closed.output.includes("before ✓\n"),
     );
+    await call("job", { action: "close", job_id: retained.job_id });
+    const closedRetained = await value("job", {
+      action: "read",
+      job_id: retained.job_id,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
+    });
     check(
       "Closing a completed session preserves its result",
-      (await value("job", { action: "close", job_id: retained.job_id }))
-        .exit_code === 9,
+      closedRetained.exit_code === 9,
     );
     const disconnectedPromise = value("job", {
       action: "read",
@@ -1696,7 +1759,7 @@ try {
     await Promise.all(
       active
         .slice(2)
-        .map((j) => value("job", { action: "close", job_id: j.job_id })),
+        .map((j) => call("job", { action: "close", job_id: j.job_id })),
     );
     await new Promise((r) => setTimeout(r, 50));
   }

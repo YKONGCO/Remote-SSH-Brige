@@ -1,4 +1,4 @@
-mod remove;
+pub mod remove;
 
 use crate::{
     model::{FileEdit, FileRequest, Operation, RuntimeSettings, Server, WriteMode},
@@ -659,7 +659,7 @@ pub fn prepare_operation(op: &Operation, settings: &RuntimeSettings) -> Result<O
     settings.validate()?;
     validate_payload(op, settings)?;
     let limit = settings.transfer_limit(&op.kind);
-    if op.kind == "upload" && op.content.len() as u64 > ((limit + 2) / 3) * 4 {
+    if op.kind == "upload" && op.content.len() as u64 > limit.div_ceil(3) * 4 {
         bail!(
             "File exceeds the {} MiB upload limit",
             settings.upload_limit_mib
@@ -800,7 +800,7 @@ pub fn operate_with_session(
         let mut edit =
             crate::files::edit_text(original, edits, settings.transfer_limit("write_file"))?;
         atomic_write(
-            &session,
+            session,
             &sftp,
             &p,
             edit.content.as_bytes(),
@@ -933,7 +933,7 @@ pub fn operate_with_session(
                     settings.upload_limit_mib
                 )
             }
-            let created = atomic_write(&session, &sftp, &p, &bytes, mode)?;
+            let created = atomic_write(session, &sftp, &p, &bytes, mode)?;
             Ok(
                 json!({"path":p.to_string_lossy().replace('\\', "/"), "created":created,"written":bytes.len(),"written_bytes":bytes.len()}),
             )
@@ -1268,7 +1268,7 @@ pub fn validate_payload(op: &Operation, settings: &RuntimeSettings) -> Result<()
     }
     if op.kind == "upload" {
         anyhow::ensure!(
-            op.content.len() as u64 <= ((limit + 2) / 3) * 4,
+            op.content.len() as u64 <= limit.div_ceil(3) * 4,
             "File exceeds the {} MiB upload limit",
             settings.upload_limit_mib
         );

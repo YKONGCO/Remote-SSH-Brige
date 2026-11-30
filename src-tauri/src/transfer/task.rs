@@ -511,7 +511,7 @@ async fn attempt_transfer(
             s.next_retry_at = None;
         });
         h.phase("connecting");
-        crate::transfer::engine::transfer(&state, &live, &op, &settings, source, &resolved, &h)
+        crate::transfer::engine::transfer(&state, &live, &op, &settings, &resolved, &h)
     })
     .await;
     watchdog.abort();

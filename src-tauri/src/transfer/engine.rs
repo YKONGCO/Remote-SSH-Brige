@@ -314,7 +314,7 @@ fn stream(
         }
         h.window.lock().unwrap().success();
         h.report(offset, total, start, initial);
-        if offset % (4 * CHUNK_BYTES as u64) == 0 || offset == total {
+        if offset.is_multiple_of(4 * CHUNK_BYTES as u64) || offset == total {
             destination.flush()?;
             h.persist()?;
         }
@@ -327,7 +327,6 @@ pub(crate) fn transfer(
     server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
-    source: &str,
     local: &Path,
     h: &Handle,
 ) -> Result<Value> {
@@ -340,16 +339,7 @@ pub(crate) fn transfer(
         .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)
         .map_err(|error| crate::error::with_stage(error, "connection"))?;
     h.session_reused(lease.reused());
-    let outcome = transfer_with_session(
-        state,
-        server,
-        op,
-        settings,
-        source,
-        local,
-        h,
-        lease.session(),
-    );
+    let outcome = transfer_with_session(state, server, op, settings, local, h, lease.session());
     let healthy = outcome
         .as_ref()
         .err()
@@ -363,11 +353,12 @@ fn transfer_with_session(
     server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
-    source: &str,
     local: &Path,
     h: &Handle,
     session: &mut ssh2::Session,
 ) -> Result<Value> {
+    let source = h.origin();
+    let source = source.as_str();
     let sftp = session.sftp()?;
     let upload = op.kind == "upload_file";
     let spec = op
@@ -714,6 +705,61 @@ fn transfer_with_session(
     }
 }
 
+pub(crate) async fn cleanup(
+    state: &std::sync::Arc<AppState>,
+    h: &Handle,
+    source: &str,
+) -> Result<()> {
+    let checkpoint = h.checkpoint.lock().unwrap().clone();
+    if checkpoint.temp.is_empty() {
+        return Ok(());
+    }
+    let op = h.operation.lock().unwrap().clone();
+    let server = state.server(&op.server_id)?;
+    h.validate_server(&server)?;
+    let spec = op
+        .transfer_request
+        .as_ref()
+        .context("Missing transfer spec")?;
+    if op.kind == "upload_file" {
+        let remove = Operation {
+            kind: "remove_path".into(),
+            server_id: op.server_id,
+            path: checkpoint.temp,
+            file_request: Some(crate::model::FileRequest::Remove {
+                recursive: false,
+                missing_ok: true,
+            }),
+            ..Default::default()
+        };
+        Box::pin(crate::state::execute(
+            state.clone(),
+            remove,
+            if source == "mcp" { "mcp" } else { "desktop" },
+        ))
+        .await?;
+    } else {
+        let settings = state.settings.lock().unwrap().clone();
+        let temp_spec = crate::transfer::TransferSpec {
+            local_path: checkpoint.temp.clone(),
+            overwrite: true,
+            ..spec.clone()
+        };
+        let path = crate::transfer::local_path(&temp_spec, false, &settings, source)?;
+        anyhow::ensure!(
+            path.file_name().and_then(|name| name.to_str())
+                == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),
+            "Invalid temporary file name"
+        );
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,59 +834,4 @@ mod tests {
         }
         assert!(crate::error::retryable(&error("IO_TIMEOUT", "temporary")));
     }
-}
-
-pub(crate) async fn cleanup(
-    state: &std::sync::Arc<AppState>,
-    h: &Handle,
-    source: &str,
-) -> Result<()> {
-    let checkpoint = h.checkpoint.lock().unwrap().clone();
-    if checkpoint.temp.is_empty() {
-        return Ok(());
-    }
-    let op = h.operation.lock().unwrap().clone();
-    let server = state.server(&op.server_id)?;
-    h.validate_server(&server)?;
-    let spec = op
-        .transfer_request
-        .as_ref()
-        .context("Missing transfer spec")?;
-    if op.kind == "upload_file" {
-        let remove = Operation {
-            kind: "remove_path".into(),
-            server_id: op.server_id,
-            path: checkpoint.temp,
-            file_request: Some(crate::model::FileRequest::Remove {
-                recursive: false,
-                missing_ok: true,
-            }),
-            ..Default::default()
-        };
-        Box::pin(crate::state::execute(
-            state.clone(),
-            remove,
-            if source == "mcp" { "mcp" } else { "desktop" },
-        ))
-        .await?;
-    } else {
-        let settings = state.settings.lock().unwrap().clone();
-        let temp_spec = crate::transfer::TransferSpec {
-            local_path: checkpoint.temp.clone(),
-            overwrite: true,
-            ..spec.clone()
-        };
-        let path = crate::transfer::local_path(&temp_spec, false, &settings, source)?;
-        anyhow::ensure!(
-            path.file_name().and_then(|name| name.to_str())
-                == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),
-            "Invalid temporary file name"
-        );
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }

@@ -181,6 +181,10 @@ pub struct Handle {
     queued_recorded: std::sync::atomic::AtomicBool,
 }
 impl Handle {
+    pub(crate) fn origin(&self) -> String {
+        self.origin.lock().unwrap().clone()
+    }
+
     fn snapshot(&self) -> Snapshot {
         let mut view = self.snapshot.lock().unwrap().clone();
         if !terminal(&view.status) {

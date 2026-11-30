@@ -1,6 +1,6 @@
 use remote_ssh_brige_lib::{
-    command_policy::{assess, Decision},
     model::{migrate_settings_value, CommandPolicy, Operation, RuntimeSettings, Server},
+    security::policy::{assess, Decision},
     security::{self, ApprovalQueue},
     state::{self, AppState},
 };
@@ -19,7 +19,7 @@ fn decision(command: &str, policy: CommandPolicy) -> Decision {
 }
 
 fn error_code(error: &anyhow::Error) -> &'static str {
-    remote_ssh_brige_lib::file_tools::error_code(error)
+    remote_ssh_brige_lib::files::error_code(error)
 }
 
 #[test]
@@ -244,8 +244,10 @@ fn invalid_migrated_rule_lists_are_rejected() {
     let mut policy = CommandPolicy::default();
     policy.protected_commands.push("bad:name".into());
     assert!(policy.validate().is_err());
-    let mut policy = CommandPolicy::default();
-    policy.legacy_whitelist = Some(vec!["../escape".into()]);
+    let policy = CommandPolicy {
+        legacy_whitelist: Some(vec!["../escape".into()]),
+        ..Default::default()
+    };
     assert!(policy.validate().is_err());
 }
 
@@ -314,11 +316,13 @@ fn base_checks_keep_read_only_deletion_and_terminal_limits() {
         )
         .is_ok());
     }
-    let mut disabled = RuntimeSettings::default();
-    disabled.command_policy = Some(CommandPolicy {
-        exec_disabled: true,
+    let disabled = RuntimeSettings {
+        command_policy: Some(CommandPolicy {
+            exec_disabled: true,
+            ..Default::default()
+        }),
         ..Default::default()
-    });
+    };
     let exec = Operation {
         kind: "exec".into(),
         command: "ls".into(),
@@ -330,7 +334,7 @@ fn base_checks_keep_read_only_deletion_and_terminal_limits() {
     );
 }
 
-fn builtin_assessment() -> remote_ssh_brige_lib::command_policy::Assessment {
+fn builtin_assessment() -> remote_ssh_brige_lib::security::policy::Assessment {
     assess("rm -rf /tmp/x", &RuntimeSettings::default())
 }
 
@@ -363,6 +367,7 @@ async fn approval_is_single_use_cancellable_and_fails_closed_when_journaling_fai
                 &builtin_assessment(),
                 "mcp",
                 30,
+                0,
             )
             .await
     });
@@ -433,7 +438,7 @@ async fn approval_timeout_uses_the_configured_deadline_and_removes_the_request()
         .unwrap()
         .unwrap_err();
     assert_eq!(error_code(&error), "APPROVAL_TIMEOUT");
-    let details = remote_ssh_brige_lib::file_tools::error_response(&error, &Operation::default());
+    let details = remote_ssh_brige_lib::files::error_response(&error, &Operation::default());
     assert_eq!(details["details"]["timeout_secs"], 1);
     assert!(state.approvals.list().is_empty());
 }
@@ -510,7 +515,7 @@ async fn plain_exec_reports_approval_required_without_connecting() {
     .await
     .unwrap_err();
     assert_eq!(error_code(&error), "APPROVAL_REQUIRED");
-    let response = remote_ssh_brige_lib::file_tools::error_response(&error, &Operation::default());
+    let response = remote_ssh_brige_lib::files::error_response(&error, &Operation::default());
     assert_eq!(response["details"]["next_tool"], "exec_approved");
     assert!(response["details"]["matched_rules"]
         .as_array()

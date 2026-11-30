@@ -129,6 +129,24 @@ pub(crate) fn verify_prefix(
     Ok((offset, whole))
 }
 
+pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0; CHUNK_BYTES];
+    loop {
+        h.check_cancelled()?;
+        let count = reader.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&bytes[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn hash_local(path: &Path, h: &Handle) -> Result<String> {
+    digest_reader(&mut File::open(path)?, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,22 +241,4 @@ mod tests {
             5u64 * 1024 * 1024 * 1024 + 17
         );
     }
-}
-
-pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle) -> Result<String> {
-    let mut hash = Sha256::new();
-    let mut bytes = vec![0; CHUNK_BYTES];
-    loop {
-        h.check_cancelled()?;
-        let count = reader.read(&mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&bytes[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-pub(crate) fn hash_local(path: &Path, h: &Handle) -> Result<String> {
-    digest_reader(&mut File::open(path)?, h)
 }

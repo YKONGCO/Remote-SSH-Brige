@@ -66,37 +66,6 @@ fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
         .to_owned())
 }
 
-#[cfg(test)]
-mod login_path_tests {
-    use super::*;
-
-    #[test]
-    fn cache_is_quoted_without_changing_original_commands() {
-        let mut server = Server::default();
-        let command = "python --version; pip --version\nprintf done";
-        assert_eq!(command_with_login_path(&server, command), command);
-        server.login_path = Some("/opt/a'b:$(touch /tmp/injected):/usr/bin\n/tools".into());
-        assert_eq!(
-            command_with_login_path(&server, command),
-            format!(
-                "export PATH='/opt/a'\\''b:$(touch /tmp/injected):/usr/bin\n/tools'\n{command}"
-            )
-        );
-    }
-
-    #[test]
-    fn login_output_ignores_startup_messages_and_preserves_path_bytes() {
-        assert_eq!(
-            parse_login_path(b"welcome\n\0marker\0/opt/a b:/bin\n\0goodbye", "marker").unwrap(),
-            "/opt/a b:/bin\n"
-        );
-        assert_eq!(parse_login_path(b"\0marker\0\0", "marker").unwrap(), "");
-        assert!(parse_login_path(b"welcome /bin", "marker").is_err());
-        assert!(parse_login_path(b"\0marker\0/bin", "marker").is_err());
-        assert!(parse_login_path(b"\0marker\0\xff\0", "marker").is_err());
-    }
-}
-
 fn acquire_channel(
     state: &Arc<AppState>,
     server: &Server,
@@ -387,5 +356,36 @@ fn audit_final(state: Weak<AppState>, server: &Server, op: &Operation, source: &
         ) {
             eprintln!("Job final audit failed: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod login_path_tests {
+    use super::*;
+
+    #[test]
+    fn cache_is_quoted_without_changing_original_commands() {
+        let mut server = Server::default();
+        let command = "python --version; pip --version\nprintf done";
+        assert_eq!(command_with_login_path(&server, command), command);
+        server.login_path = Some("/opt/a'b:$(touch /tmp/injected):/usr/bin\n/tools".into());
+        assert_eq!(
+            command_with_login_path(&server, command),
+            format!(
+                "export PATH='/opt/a'\\''b:$(touch /tmp/injected):/usr/bin\n/tools'\n{command}"
+            )
+        );
+    }
+
+    #[test]
+    fn login_output_ignores_startup_messages_and_preserves_path_bytes() {
+        assert_eq!(
+            parse_login_path(b"welcome\n\0marker\0/opt/a b:/bin\n\0goodbye", "marker").unwrap(),
+            "/opt/a b:/bin\n"
+        );
+        assert_eq!(parse_login_path(b"\0marker\0\0", "marker").unwrap(), "");
+        assert!(parse_login_path(b"welcome /bin", "marker").is_err());
+        assert!(parse_login_path(b"\0marker\0/bin", "marker").is_err());
+        assert!(parse_login_path(b"\0marker\0\xff\0", "marker").is_err());
     }
 }

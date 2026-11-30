@@ -340,7 +340,7 @@ impl JobManager {
                 let mut data = job.data.lock().unwrap();
                 if data.status == "running" {
                     data.close = true;
-                    data.status = "cancelled".into();
+                    data.status = "cancelled";
                 }
                 job.changed.notify_all();
             }

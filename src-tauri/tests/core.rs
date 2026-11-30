@@ -191,7 +191,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("failed"),
-            &Err(remote_ssh_brige_lib::operation_error::error(
+            &Err(remote_ssh_brige_lib::error::error(
                 "SSH_CONNECT_FAILED",
                 "connection failed",
             )),
@@ -215,7 +215,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("partial"),
-            &Err(remote_ssh_brige_lib::operation_error::error_with_details(
+            &Err(remote_ssh_brige_lib::error::error_with_details(
                 "IO_ERROR",
                 "partial delete",
                 serde_json::json!({"partial":true,"removed_entries":1}),
@@ -228,7 +228,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("unknown"),
-            &Err(remote_ssh_brige_lib::operation_error::error_with_details(
+            &Err(remote_ssh_brige_lib::error::error_with_details(
                 "IO_ERROR",
                 "write outcome unknown",
                 serde_json::json!({"outcome_unknown":true}),

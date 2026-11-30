@@ -614,7 +614,7 @@ fn inspect_words(
             analysis.matches.push(RuleMatch {
                 source: "legacy_whitelist",
                 command: name.to_string(),
-                reason: reason.into(),
+                reason,
                 argument: None,
             });
         }
@@ -696,9 +696,13 @@ fn inspect_words(
             }
         } else if name == "runuser" {
             match wrapper_inner(name, args) {
-                Some(inner) if !inner.is_empty() => {
-                    inspect_wrapped(&inner, dynamic, policy, nesting, analysis)?
-                }
+                Some(inner) if !inner.is_empty() => inspect_wrapped(
+                    inner.as_ref(),
+                    wrapped_dynamic(inner.as_ref(), matches!(inner, Cow::Borrowed(_)), dynamic),
+                    policy,
+                    nesting,
+                    analysis,
+                )?,
                 _ => uncertain(analysis, name, "runuser without a command starts a shell"),
             }
         } else {
@@ -729,7 +733,13 @@ fn inspect_words(
             let inner = wrapper_inner(name, args);
             match inner {
                 Some(inner) if !inner.is_empty() => {
-                    inspect_wrapped(&inner, dynamic, policy, nesting, analysis)?;
+                    inspect_wrapped(
+                        inner.as_ref(),
+                        wrapped_dynamic(inner.as_ref(), matches!(inner, Cow::Borrowed(_)), dynamic),
+                        policy,
+                        nesting,
+                        analysis,
+                    )?;
                 }
                 Some(_) => {}
                 None if matches!(name, "sudo" | "doas") => uncertain(
@@ -826,19 +836,21 @@ fn is_wrapper(name: &str) -> bool {
     .contains(&name)
 }
 
+fn wrapped_dynamic<'a>(inner: &[String], borrowed: bool, dynamic: &'a [bool]) -> &'a [bool] {
+    if borrowed && dynamic.len() >= inner.len() {
+        &dynamic[dynamic.len() - inner.len()..]
+    } else {
+        &[]
+    }
+}
+
 fn inspect_wrapped(
-    inner: &Cow<'_, [String]>,
+    inner: &[String],
     dynamic: &[bool],
     policy: &CommandPolicy,
     nesting: usize,
     analysis: &mut Analysis,
 ) -> Result<(), String> {
-    let dynamic = match inner {
-        Cow::Borrowed(words) if dynamic.len() >= words.len() => {
-            &dynamic[dynamic.len() - words.len()..]
-        }
-        _ => &[],
-    };
     inspect_words(inner, dynamic, policy, nesting + 1, analysis)
 }
 

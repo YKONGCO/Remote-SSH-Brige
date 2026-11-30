@@ -3,7 +3,6 @@
 
 use crate::{
     model::{LoginPathUpdate, Server, MCP_OPERATIONS},
-    ssh::ConnectionRevision,
     state::AppState,
 };
 use anyhow::{bail, Context, Result};
@@ -172,9 +171,7 @@ pub fn save_with_login_path(
     // Every server needs a shared version token from the moment it is added.
     // Without this, routes resolved for a new server would hold a private
     // revision that later saves or deletion could not invalidate.
-    next.revisions
-        .entry(server.id.clone())
-        .or_insert_with(ConnectionRevision::new);
+    next.revisions.entry(server.id.clone()).or_default();
     // Validate the whole snapshot before persisting: the new jump path must
     // not leave this or any dependent server with an invalid route.
     crate::ssh::validate_config(&next.servers)?;
@@ -212,19 +209,21 @@ pub fn save_with_login_path(
     // connections for a save that ultimately failed.
     state.database.lock().unwrap().save_server(&server)?;
     if connection_changed || security_revoked || terminal_revoked {
-        // One version per affected server. Upstream hops and every
-        // dependent target are bumped together; unrelated servers keep
-        // their pools.
-        for id in &affected {
-            next.revisions
-                .entry(id.clone())
-                .or_insert_with(ConnectionRevision::new)
-                .bump();
+        // Path and security changes invalidate the whole affected chain. A
+        // terminal-only permission change stays local: downstream job and
+        // transfer sessions must not be forced to reconnect.
+        let invalidated: &[String] = if connection_changed || security_revoked {
+            &affected
+        } else {
+            std::slice::from_ref(&server.id)
+        };
+        for id in invalidated {
+            next.revisions.entry(id.clone()).or_default().bump();
         }
         // Idle eviction is cheap and stays under the config lock: no new
         // route can be resolved with the new version until the lock is
         // released, so a fresh idle session cannot be evicted here.
-        state.sessions.invalidate(&affected);
+        state.sessions.invalidate(invalidated);
     }
     *config = next;
     drop(config);
@@ -354,5 +353,64 @@ mod tests {
         remove(&state, &server.id).unwrap();
         assert!(!snapshot_route.is_current());
         assert!(route(&state, &server.id).is_err());
+    }
+
+    fn jump_chain() -> (AppStateGuard, Server, Server) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path().join("data")).unwrap();
+        let gateway = state
+            .save_server(
+                Server {
+                    name: "gateway".into(),
+                    host: "127.0.0.1".into(),
+                    username: "root".into(),
+                    auth: "agent".into(),
+                    mcp_permissions: Some(vec!["terminal_open".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let target = state
+            .save_server(
+                Server {
+                    name: "target".into(),
+                    host: "127.0.0.2".into(),
+                    username: "root".into(),
+                    auth: "agent".into(),
+                    jump_server_id: Some(gateway.id.clone()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        (AppStateGuard { state, _dir: dir }, gateway, target)
+    }
+
+    struct AppStateGuard {
+        state: std::sync::Arc<AppState>,
+        _dir: tempfile::TempDir,
+    }
+
+    #[test]
+    fn terminal_permission_change_is_local_to_that_server() {
+        let (guard, gateway, target) = jump_chain();
+        let gateway_route = route(&guard.state, &gateway.id).unwrap();
+        let target_route = route(&guard.state, &target.id).unwrap();
+        let mut changed = gateway.clone();
+        changed.mcp_permissions = Some(vec!["read_file".into()]);
+        guard.state.save_server(changed, None).unwrap();
+        assert!(!gateway_route.is_current());
+        assert!(target_route.is_current());
+    }
+
+    #[test]
+    fn disabling_a_jump_server_invalidates_dependent_routes() {
+        let (guard, gateway, target) = jump_chain();
+        let target_route = route(&guard.state, &target.id).unwrap();
+        let mut changed = gateway.clone();
+        changed.enabled = false;
+        guard.state.save_server(changed, None).unwrap();
+        assert!(!target_route.is_current());
     }
 }
