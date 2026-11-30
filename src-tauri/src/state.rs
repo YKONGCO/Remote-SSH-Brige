@@ -1101,6 +1101,10 @@ async fn execute_exec(
                 );
             }
 
+            let revision_value = match state.route(&server.id) {
+                Ok(route) => route.revision_value(),
+                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
+            };
             let view = match state
                 .approvals
                 .request(
@@ -1109,6 +1113,7 @@ async fn execute_exec(
                     &assessment,
                     source,
                     settings.approval_timeout_secs,
+                    revision_value,
                 )
                 .await
                 .map_err(|error| crate::operation_error::with_stage(error, "approval"))
@@ -1133,7 +1138,14 @@ async fn execute_exec(
                     ),
                 );
             }
-            if view.command != op.command || view.server_id != live.id {
+            let current_revision = match state.route(&live.id) {
+                Ok(route) => route.revision_value(),
+                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
+            };
+            if view.command != op.command
+                || view.server_id != live.id
+                || view.revision_value != current_revision
+            {
                 return exec_failure(
                     &state,
                     &server,

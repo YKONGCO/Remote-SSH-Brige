@@ -168,6 +168,11 @@ pub fn execute(
     execution.source = source.into();
     let job = Arc::new(execution);
     job.set_connection(connection);
+    // Register before the worker starts so cancellation, server changes and
+    // status queries all observe the same task object. Hidden jobs are not
+    // listed and do not consume the background job quota until promoted.
+    job.data.lock().unwrap().hidden = true;
+    state.jobs.register(&job);
 
     struct Foreground(Arc<Job>);
     impl Drop for Foreground {

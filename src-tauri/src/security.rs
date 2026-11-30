@@ -82,6 +82,8 @@ pub struct ApprovalView {
     pub command_bytes: usize,
     pub command_sha256: String,
     pub server_sha256: String,
+    /// Connection path version captured when the approval was requested.
+    pub revision_value: u64,
     pub timeout_secs: u64,
     pub created_at: String,
     pub expires_at: String,
@@ -174,6 +176,7 @@ impl ApprovalQueue {
         assessment: &Assessment,
         source: &str,
         timeout_secs: u64,
+        revision_value: u64,
     ) -> Result<ApprovalView> {
         anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
@@ -183,8 +186,8 @@ impl ApprovalQueue {
         let server_sha256 = sha256_hex(&serde_json::to_vec(server)?);
         let digest = sha256_hex(
             format!(
-                "{}\0{}\0{}\0{}\0{}",
-                server.id, server_sha256, op.command, op.timeout_secs, source
+                "{}\0{}\0{}\0{}\0{}\0{}",
+                server.id, server_sha256, op.command, op.timeout_secs, source, revision_value
             )
             .as_bytes(),
         );
@@ -205,6 +208,7 @@ impl ApprovalQueue {
             command_bytes: op.command.len(),
             command_sha256: sha256_hex(op.command.as_bytes()),
             server_sha256,
+            revision_value,
             timeout_secs: op.timeout_secs,
             created_at: chrono::Utc::now().to_rfc3339(),
             expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
@@ -291,6 +295,7 @@ mod tests {
                     &assessment(),
                     "mcp",
                     5,
+                    0,
                 )
                 .await
         });
@@ -335,6 +340,7 @@ mod tests {
                     &assessment(),
                     "mcp",
                     30,
+                    0,
                 )
                 .await
         });

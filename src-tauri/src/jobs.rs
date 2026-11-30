@@ -69,6 +69,9 @@ pub(crate) struct Data {
     pub(crate) error: Option<String>,
     pub(crate) finished: Option<Instant>,
     pub(crate) retained: bool,
+    /// Foreground commands are registered before execution but stay hidden
+    /// from the external job list until they are promoted to a background job.
+    pub(crate) hidden: bool,
     pub(crate) close: bool,
     pub(crate) decided: bool,
 }
@@ -82,6 +85,7 @@ impl Default for Data {
             error: None,
             finished: None,
             retained: false,
+            hidden: false,
             close: false,
             decided: false,
         }
@@ -198,7 +202,11 @@ impl JobManager {
     pub fn list(&self) -> Vec<Value> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
-        let mut items: Vec<_> = jobs.values().map(|j| j.info()).collect();
+        let mut items: Vec<_> = jobs
+            .values()
+            .filter(|job| !job.data.lock().unwrap().hidden)
+            .map(|j| j.info())
+            .collect();
         items.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
         items
     }
@@ -211,12 +219,26 @@ impl JobManager {
                 .is_none_or(|t| t.elapsed() < RETENTION)
         });
     }
+    /// Registers a task before the command starts. Hidden tasks are not
+    /// exposed through `job list`; only promoted tasks count against the
+    /// background job quota.
+    pub(crate) fn register(&self, job: &Arc<Job>) {
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), job.clone());
+    }
+
     pub(crate) fn retain(&self, job: &Arc<Job>) -> Result<()> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
         let active = jobs
             .values()
-            .filter(|j| j.server_id == job.server_id && j.data.lock().unwrap().status == "running")
+            .filter(|j| {
+                j.server_id == job.server_id
+                    && j.data.lock().unwrap().retained
+                    && j.data.lock().unwrap().status == "running"
+            })
             .count();
         if active >= 4 && job.data.lock().unwrap().status == "running" {
             return Err(error(
@@ -224,7 +246,10 @@ impl JobManager {
                 "Cannot retain session: server already has 4 active jobs",
             ));
         }
-        job.data.lock().unwrap().retained = true;
+        let mut data = job.data.lock().unwrap();
+        data.retained = true;
+        data.hidden = false;
+        drop(data);
         jobs.insert(job.id.clone(), job.clone());
         Ok(())
     }
@@ -359,6 +384,17 @@ pub(crate) fn send_progress(progress: &Progress, job: &Job, out: u64, err: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_jobs_are_hidden_until_promoted_to_background() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        job.data.lock().unwrap().hidden = true;
+        manager.register(&job);
+        assert!(manager.list().is_empty());
+        manager.retain(&job).unwrap();
+        assert_eq!(manager.list().len(), 1);
+    }
 
     #[test]
     fn desktop_list_exposes_metadata_and_reads_bounded_pages_without_replaying_output() {
