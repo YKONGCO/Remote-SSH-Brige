@@ -68,16 +68,15 @@ fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
 
 fn acquire_channel(
     state: &Arc<AppState>,
-    server: &Server,
     settings: &RuntimeSettings,
+    route: &ConnectionRoute,
 ) -> Result<(crate::ssh::pool::SessionLease, ssh2::Channel)> {
     let mut attempts = 0;
     loop {
-        let route = state.route(&server.id)?;
         let mut lease =
             state
                 .sessions
-                .acquire(&route, settings, crate::ssh::pool::Purpose::Command)?;
+                .acquire(route, settings, crate::ssh::pool::Purpose::Command)?;
         match lease.session().channel_session() {
             Ok(channel) => return Ok((lease, channel)),
             Err(error) => {
@@ -98,17 +97,47 @@ fn acquire_channel(
 
 pub fn execute(
     state: &Arc<AppState>,
-    server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
     source: &'static str,
     progress: &Progress,
     approval: Option<&ApprovalView>,
+    route: &ConnectionRoute,
 ) -> Result<Value> {
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
-    let (mut lease, mut channel) = acquire_channel(state, server, settings)?;
+    let server = route.target();
+    let (mut lease, mut channel) = acquire_channel(state, settings, route)?;
     let reused = lease.reused();
     let handoff = lease.handle();
+    let mut execution = Job::new(&server.id);
+    execution.server_name = server.name.clone();
+    execution.command = op.command.clone();
+    execution.source = source.into();
+    let job = Arc::new(execution);
+    // Register before the command is submitted so security revocation and
+    // status queries observe the same task object during the whole lifetime.
+    // Hidden jobs are not listed and do not consume the background quota.
+    job.data.lock().unwrap().hidden = true;
+    state.jobs.register(&job);
+
+    struct Foreground(Arc<Job>, Arc<AppState>);
+    impl Drop for Foreground {
+        fn drop(&mut self) {
+            let mut data = self.0.data.lock().unwrap();
+            data.decided = true;
+            let retained = data.retained;
+            if !retained {
+                data.close = true;
+            }
+            self.0.changed.notify_all();
+            drop(data);
+            if !retained {
+                self.1.jobs.remove(&self.0.id);
+            }
+        }
+    }
+    let _foreground = Foreground(job.clone(), state.clone());
+
     channel
         .exec(&command_with_login_path(server, &op.command))
         .map_err(|error| {
@@ -120,41 +149,15 @@ pub fn execute(
             )
         })?;
     lease.session().set_blocking(false);
-    let connection = {
-        let mut value = json!({
-            "reused": reused,
-            "command_sent": true,
-            "session": if reused { "reused" } else { "created" },
-        });
-        if let Some(approval) = approval {
-            value["approval_id"] = json!(approval.id);
-        }
-        value
-    };
-    let mut execution = Job::new(&server.id);
-    execution.server_name = server.name.clone();
-    execution.command = op.command.clone();
-    execution.source = source.into();
-    let job = Arc::new(execution);
-    job.set_connection(connection);
-    // Register before the worker starts so cancellation, server changes and
-    // status queries all observe the same task object. Hidden jobs are not
-    // listed and do not consume the background job quota until promoted.
-    job.data.lock().unwrap().hidden = true;
-    state.jobs.register(&job);
-
-    struct Foreground(Arc<Job>);
-    impl Drop for Foreground {
-        fn drop(&mut self) {
-            let mut data = self.0.data.lock().unwrap();
-            data.decided = true;
-            if !data.retained {
-                data.close = true;
-            }
-            self.0.changed.notify_all();
-        }
+    let mut connection = json!({
+        "reused": reused,
+        "command_sent": true,
+        "session": if reused { "reused" } else { "created" },
+    });
+    if let Some(approval) = approval {
+        connection["approval_id"] = json!(approval.id);
     }
-    let _foreground = Foreground(job.clone());
+    job.set_connection(connection);
     let worker_job = job.clone();
     let weak = Arc::downgrade(state);
     let worker_server = server.clone();
@@ -295,12 +298,25 @@ pub fn execute(
                     "Command timed out; missing job permission prevents retention",
                 ))
             } else {
-                state.jobs.retain(&job).err().map(|_| {
-                    (
+                // Retention and lease role transition are one operation. If
+                // either fails, roll back so status and pool accounting agree.
+                match state.jobs.retain(&job) {
+                    Err(_) => Some((
                         "JOB_LIMIT",
                         "Cannot retain session: server already has 4 active jobs",
-                    )
-                })
+                    )),
+                    Ok(()) => {
+                        if handoff.promote_to_job() {
+                            None
+                        } else {
+                            state.jobs.rollback_retain(&job);
+                            Some((
+                                "SOURCE_CHANGED",
+                                "Server configuration changed before job handoff; the command was not retained",
+                            ))
+                        }
+                    }
+                }
             };
             if let Some((code, reason)) = failure {
                 let close_confirmed = job.close();
@@ -311,7 +327,6 @@ pub fn execute(
                 return Err(error_with_details(code, reason, value));
             }
 
-            handoff.promote_to_job();
             let status = job.data.lock().unwrap().status;
             let value = json!({
                 "job_id": job.id,

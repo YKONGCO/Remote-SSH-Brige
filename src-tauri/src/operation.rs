@@ -142,6 +142,13 @@ async fn execute_exec(
         Ok(settings) => settings,
         Err(error) => return exec_failure(&state, &server, &op, source, start, error),
     };
+    // Capture the target path once. Approval validation and command execution
+    // must use the same snapshot; re-resolving later could run an approved
+    // command against a different host or jump chain.
+    let route = match state.route(&server.id) {
+        Ok(route) => route,
+        Err(error) => return exec_failure(&state, &server, &op, source, start, error),
+    };
     let assessment = crate::security::policy::assess(&op.command, &settings);
     let mut approval = None;
     match assessment.decision {
@@ -212,10 +219,7 @@ async fn execute_exec(
                 );
             }
 
-            let revision_value = match state.route(&server.id) {
-                Ok(route) => route.revision_value(),
-                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-            };
+            let revision_value = route.revision_value();
             let view = match state
                 .approvals
                 .request(
@@ -249,13 +253,9 @@ async fn execute_exec(
                     ),
                 );
             }
-            let current_revision = match state.route(&live.id) {
-                Ok(route) => route.revision_value(),
-                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-            };
             if view.command != op.command
                 || view.server_id != live.id
-                || view.revision_value != current_revision
+                || view.revision_value != route.revision_value()
             {
                 return exec_failure(
                     &state,
@@ -295,27 +295,29 @@ async fn execute_exec(
     tokio::task::spawn_blocking(move || {
         let result = crate::execution::execute(
             &state,
-            &server,
             &op,
             &settings,
             source,
             &progress,
             approval.as_ref(),
+            &route,
         );
         let handed_off = result
             .as_ref()
             .ok()
             .is_some_and(|value| value.get("job_id").is_some());
         if source == "mcp" && !handed_off {
-            state
-                .log(
-                    &server,
-                    source,
-                    &op,
-                    &result,
-                    start.elapsed().as_millis() as u64,
-                )
-                .context("Operation processed, but audit write failed; check the data directory")?;
+            // The remote operation already happened. Never turn a successful
+            // execution into an error just because audit persistence failed.
+            if let Err(error) = state.log(
+                &server,
+                source,
+                &op,
+                &result,
+                start.elapsed().as_millis() as u64,
+            ) {
+                eprintln!("Audit write failed after execution: {error:#}");
+            }
         }
         result
     })
@@ -332,15 +334,15 @@ fn exec_failure(
 ) -> Result<Value> {
     let result: Result<Value> = Err(error);
     if source == "mcp" {
-        state
-            .log(
-                server,
-                source,
-                op,
-                &result,
-                start.elapsed().as_millis() as u64,
-            )
-            .context("Operation processed, but audit write failed; check the data directory")?;
+        if let Err(audit_error) = state.log(
+            server,
+            source,
+            op,
+            &result,
+            start.elapsed().as_millis() as u64,
+        ) {
+            eprintln!("Audit write failed after failed execution: {audit_error:#}");
+        }
     }
     result
 }

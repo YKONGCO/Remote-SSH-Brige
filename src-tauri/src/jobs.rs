@@ -253,6 +253,23 @@ impl JobManager {
         jobs.insert(job.id.clone(), job.clone());
         Ok(())
     }
+
+    /// Rolls back a failed handoff: the task stays hidden and returns to the
+    /// foreground accounting so the worker can finish it normally.
+    pub(crate) fn rollback_retain(&self, job: &Arc<Job>) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.remove(&job.id);
+        let mut data = job.data.lock().unwrap();
+        data.retained = false;
+        data.hidden = true;
+    }
+
+    /// Foreground commands are removed as soon as their result is returned;
+    /// only promoted jobs keep output buffers for the retention window.
+    pub(crate) fn remove(&self, id: &str) {
+        self.jobs.lock().unwrap().remove(id);
+    }
+
     fn get(&self, server: &str, id: &str) -> Result<Arc<Job>> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
@@ -384,6 +401,17 @@ pub(crate) fn send_progress(progress: &Progress, job: &Job, out: u64, err: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_jobs_are_removed_when_no_longer_needed() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        job.data.lock().unwrap().hidden = true;
+        manager.register(&job);
+        assert_eq!(manager.jobs.lock().unwrap().len(), 1);
+        manager.remove(&job.id);
+        assert!(manager.jobs.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn foreground_jobs_are_hidden_until_promoted_to_background() {

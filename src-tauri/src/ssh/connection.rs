@@ -116,6 +116,67 @@ fn acquire_global_connect(
     }
 }
 
+/// Cap on physically live SSH sessions across the whole process. Unlike the
+/// handshake cap above, this permit is held for the whole lifetime of a
+/// session (including pooled idle sessions and direct port-forward sessions).
+const MAX_ACTIVE_CONNECTIONS: usize = 128;
+
+#[derive(Default)]
+struct ActiveConnectionLimiter {
+    active: usize,
+}
+
+static ACTIVE_CONNECTION_LIMITER: OnceLock<(Mutex<ActiveConnectionLimiter>, Condvar)> =
+    OnceLock::new();
+
+pub(crate) struct ActiveConnectionPermit;
+
+impl Drop for ActiveConnectionPermit {
+    fn drop(&mut self) {
+        let (state, changed) = ACTIVE_CONNECTION_LIMITER
+            .get()
+            .expect("active connection limiter is initialized");
+        let mut limiter = state.lock().unwrap();
+        limiter.active = limiter.active.saturating_sub(1);
+        changed.notify_all();
+    }
+}
+
+pub(crate) fn acquire_active_connection(deadline: Instant) -> Result<ActiveConnectionPermit> {
+    let (state, changed) = ACTIVE_CONNECTION_LIMITER.get_or_init(|| {
+        (
+            Mutex::new(ActiveConnectionLimiter::default()),
+            Condvar::new(),
+        )
+    });
+    let mut limiter = state.lock().unwrap();
+    loop {
+        if limiter.active < MAX_ACTIVE_CONNECTIONS {
+            limiter.active += 1;
+            return Ok(ActiveConnectionPermit);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::error::error_with_details(
+                "SSH_SESSION_BUSY",
+                "Too many live SSH sessions; close an idle session or a port forward",
+                json!({"active": limiter.active, "max_active_connections": MAX_ACTIVE_CONNECTIONS}),
+            ));
+        }
+        let (next, timeout) = changed
+            .wait_timeout(limiter, remaining.min(Duration::from_millis(250)))
+            .unwrap();
+        limiter = next;
+        if timeout.timed_out() && Instant::now() >= deadline {
+            return Err(crate::error::error_with_details(
+                "SSH_SESSION_BUSY",
+                "Too many live SSH sessions; close an idle session or a port forward",
+                json!({"active": limiter.active, "max_active_connections": MAX_ACTIVE_CONNECTIONS}),
+            ));
+        }
+    }
+}
+
 struct ConnectThrottle {
     state: Mutex<HashMap<String, usize>>,
     changed: Condvar,
@@ -590,19 +651,20 @@ pub(crate) fn connect_route(
     )
 }
 
-/// Variant used by cancellable terminal creation; the cancellation signal is
-/// also observed while waiting for jump-server permits and handshake slots.
-pub(crate) fn connect_route_cancellable(
+/// Connection attempts that retry share the original deadline so a retry
+/// cannot restart the full connect/IO budget.
+pub(crate) fn connect_route_with_deadline(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+    deadline: Instant,
 ) -> Result<(Session, ConnectionStats)> {
     connect_route_inner(
         route,
         settings,
         TargetMode::Authenticated,
-        Some(cancelled),
-        route_deadline(settings),
+        cancelled,
+        deadline,
     )
 }
 

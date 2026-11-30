@@ -198,16 +198,39 @@ pub fn save_with_login_path(
 
     // Credentials are written only after the whole configuration passed
     // validation, so a rejected path change cannot replace a password.
-    if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
-        keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
-            .set_password(&secret)
+    let new_secret = secret.filter(|secret| !secret.is_empty());
+    let mut previous_secret = None;
+    if let Some(ref secret) = new_secret {
+        let entry = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?;
+        previous_secret = match entry.get_password() {
+            Ok(password) => Some(password),
+            Err(keyring::Error::NoEntry) => None,
+            Err(error) => return Err(error.into()),
+        };
+        entry
+            .set_password(secret)
             .context("Cannot save system credentials")?;
     }
 
     // Publish config first: validation, credentials and SQLite have all
     // succeeded by this point. Bumping afterwards avoids invalidating live
     // connections for a save that ultimately failed.
-    state.database.lock().unwrap().save_server(&server)?;
+    if let Err(error) = state.database.lock().unwrap().save_server(&server) {
+        // Keyring and SQLite cannot share a transaction. Restore the old
+        // credential so the stored secret always matches the stored config.
+        if new_secret.is_some() {
+            if let Ok(entry) = keyring::Entry::new("dev.remotedesk.ssh", &server.id) {
+                let restored = match &previous_secret {
+                    Some(password) => entry.set_password(password),
+                    None => entry.delete_credential(),
+                };
+                if let Err(restore_error) = restored {
+                    eprintln!("Cannot restore previous credential: {restore_error:#}");
+                }
+            }
+        }
+        return Err(error);
+    }
     if connection_changed || security_revoked || terminal_revoked {
         // Path and security changes invalidate the whole affected chain. A
         // terminal-only permission change stays local: downstream job and
@@ -231,18 +254,22 @@ pub fn save_with_login_path(
     // Never hold the global config lock while doing so. A terminal
     // permission change only closes this server's terminals: downstream
     // jobs and transfers must keep running.
-    let mut stop_connections = Vec::new();
+    let mut tunnel_ids = Vec::new();
+    let mut terminal_ids = Vec::new();
     if connection_changed || security_revoked {
-        stop_connections.extend(affected.iter().cloned());
+        tunnel_ids.extend(affected.iter().cloned());
+        terminal_ids.extend(affected.iter().cloned());
     } else if terminal_revoked {
-        stop_connections.push(server.id.clone());
+        // Terminal permission is unrelated to port forwarding and to jobs on
+        // dependent servers; only this server's terminals are closed.
+        terminal_ids.push(server.id.clone());
     }
     let security_ids: Vec<String> = if security_revoked {
         affected.clone()
     } else {
         Vec::new()
     };
-    state.invalidate_connections(&stop_connections, &security_ids);
+    state.invalidate_connections(&tunnel_ids, &terminal_ids, &security_ids);
     // Changing the upstream path changes which host `host:port` reaches.
     // The fingerprint must be re-verified explicitly by the user; obtaining
     // a candidate fingerprint and trusting it stay separate operations.

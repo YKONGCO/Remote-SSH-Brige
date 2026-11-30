@@ -316,8 +316,21 @@ fn run_listener(
                     ));
                     continue;
                 }
+                // Port-forward sessions bypass the pool, so they must hold a
+                // global physical-connection permit for their whole lifetime.
+                let permit = match crate::ssh::acquire_active_connection(
+                    Instant::now() + Duration::from_secs(5),
+                ) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        tunnel.info.lock().unwrap().error =
+                            Some(crate::error::error_message(&error));
+                        continue;
+                    }
+                };
                 let id = uuid::Uuid::new_v4().to_string();
                 let Ok(control) = socket.try_clone() else {
+                    drop(permit);
                     continue;
                 };
                 tunnel.sockets.lock().unwrap().insert(id.clone(), control);
@@ -328,6 +341,7 @@ fn run_listener(
                 match std::thread::Builder::new()
                     .name("ssh-forward-client".into())
                     .spawn(move || {
+                        let _permit = permit;
                         let result = forward(socket, &t, &s, &settings);
                         t.sockets.lock().unwrap().remove(&id);
                         let mut info = t.info.lock().unwrap();

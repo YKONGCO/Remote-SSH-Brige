@@ -110,9 +110,16 @@ impl AppState {
     /// Applies the config-change rules to live work. Pool invalidation is
     /// driven solely by the connection revision, so this function only deals
     /// with tasks that must be stopped or closed.
-    pub(crate) fn invalidate_connections(&self, stop_ids: &[String], security_ids: &[String]) {
-        for id in stop_ids {
+    pub(crate) fn invalidate_connections(
+        &self,
+        tunnel_ids: &[String],
+        terminal_ids: &[String],
+        security_ids: &[String],
+    ) {
+        for id in tunnel_ids {
             self.tunnels.stop_server(id);
+        }
+        for id in terminal_ids {
             crate::terminal::close_server(&self.terminals, id);
         }
         for id in security_ids {

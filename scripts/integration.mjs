@@ -41,6 +41,7 @@ const clients = new Set();
 const jobsEnabled = process.env.REMOTE_SSH_TEST_JOBS === "1";
 const executionCounts = new Map();
 const heldExecutions = new Map();
+let openedSessions = 0;
 const fixture = {
   rejectCommit: false,
   dropCommitResponse: false,
@@ -105,7 +106,9 @@ const ssh = new Server(
         ctx.accept();
       else ctx.reject();
     });
-    client.on("ready", () =>
+    client.on("ready", () => {
+      // 'ready' fires once per TCP connection; 'session' fires per channel.
+      openedSessions += 1;
       client.on("session", (accept) => {
         const session = accept();
         session.on("pty", (accept) => accept?.());
@@ -117,6 +120,12 @@ const ssh = new Server(
             (executionCounts.get(info.command) || 0) + 1,
           );
           stream.on("error", () => {});
+          if (info.command === "fixture:session-count") {
+            stream.write(String(openedSessions) + "\n");
+            stream.exit(0);
+            stream.end();
+            return;
+          }
           if (info.command.startsWith("fixture:job")) {
             heldExecutions.set(info.command, { stream, client });
             stream.write("before ✓\n");
@@ -386,8 +395,8 @@ const ssh = new Server(
             } else fail(id, STATUS.OP_UNSUPPORTED);
           });
         });
-      }),
-    );
+      });
+    });
   },
 );
 await new Promise((r) => ssh.listen(0, "127.0.0.1", r));
@@ -723,6 +732,10 @@ try {
       return { error: true, value: String(error) };
     }
   };
+  const sessionCount = async () =>
+    Number(
+      (await value("exec", { command: "fixture:session-count" })).output.trim(),
+    );
   const value = async (name, args) => {
     const r = await call(name, args);
     assert.ok(!r.error, r.value);
@@ -1052,6 +1065,21 @@ try {
   check(
     "Repeated execs reuse a healthy SSH session",
     (await value("exec", { command: "pwd" })).output.length > 0,
+  );
+  const beforeAlternating = await sessionCount();
+  for (let i = 0; i < 2; i++) {
+    await value("exec", { command: "pwd" });
+    await value("read_file", { path: "/workspace/hello.txt" });
+  }
+  const afterAlternating = await sessionCount();
+  check(
+    "Alternating exec and file reads reuse both connection partitions",
+    afterAlternating - beforeAlternating === 1,
+    { beforeAlternating, afterAlternating },
+  );
+  check(
+    "Foreground commands are removed from the job list after completion",
+    (await value("job", { action: "list" })).jobs.length === 0,
   );
   const text = await value("read_file", { path: "/workspace/hello.txt" });
   check("Read remote UTF-8 file", text.content === "hello SSH\n");
@@ -1548,6 +1576,15 @@ try {
         final.stdout_cursor === undefined &&
         executionCounts.get("fixture:job-incremental") === 1,
       final,
+    );
+    const beforeJobReuse = await sessionCount();
+    await value("exec", { command: "pwd" });
+    await value("exec", { command: "pwd" });
+    const afterJobReuse = await sessionCount();
+    check(
+      "Completed job session is reused by later foreground commands",
+      afterJobReuse === beforeJobReuse,
+      { beforeJobReuse, afterJobReuse },
     );
     check(
       "Original exec progress stops at handoff",
