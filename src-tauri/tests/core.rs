@@ -1715,8 +1715,6 @@ fn jump_path_change_requires_explicit_fingerprint_confirmation() {
     assert_eq!(revision(&target.id), before_target + 1);
     assert_eq!(revision(&unrelated.id), before_unrelated);
 
-    // Changing an upstream hop invalidates the hop and every dependent target
-    // through the same per-server revision, without touching other servers.
     let target_before = revision(&target.id);
     let mut gateway_edit = state.server(&gateway.id).unwrap();
     gateway_edit.username = "jumpuser".into();

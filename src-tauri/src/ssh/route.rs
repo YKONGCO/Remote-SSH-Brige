@@ -9,12 +9,6 @@ use std::{
     },
 };
 
-/// Process-local version of one server's complete connection path.
-///
-/// The configuration owns one shared token per server. Route snapshots keep a
-/// clone and their captured value, so any pool can decide on its own whether a
-/// cached connection is still reusable. Nothing here is persisted: sessions
-/// are released when the app exits.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionRevision {
     value: Arc<AtomicU64>,
@@ -40,17 +34,12 @@ impl ConnectionRevision {
     }
 }
 
-/// A resolved SSH connection path, ordered by actual connection sequence.
-/// The first element is the server reached from the local machine; the last
-/// element is the requested target server. A direct connection has one element.
 #[derive(Clone, Debug)]
 pub struct ConnectionRoute {
     servers: Vec<Server>,
-    /// Shared version of the target's full connection path. Only the target's
-    /// version matters: when an upstream hop changes, the config layer bumps
-    /// every dependent target together with that hop.
+
     revision: ConnectionRevision,
-    /// Version captured together with the server configs under one lock.
+
     revision_value: u64,
 }
 
@@ -64,8 +53,6 @@ impl ConnectionRoute {
         }
     }
 
-    /// Attaches the target's shared connection version from the same
-    /// configuration snapshot the servers came from.
     pub fn with_config(mut self, revisions: &HashMap<String, ConnectionRevision>) -> Self {
         if let Some(revision) = revisions.get(&self.target().id) {
             self.revision_value = revision.value();
@@ -82,26 +69,20 @@ impl ConnectionRoute {
         self.revision_value
     }
 
-    /// Whether no connection-affecting configuration changed since this route
-    /// was resolved.
     pub fn is_current(&self) -> bool {
         self.revision.is_current(self.revision_value)
     }
 
-    /// Identity used by connection pools to reuse only sessions established
-    /// for the same target and connection version.
     pub fn signature(&self) -> String {
         format!("{}:{}", self.target().id, self.revision_value)
     }
 
-    /// The server the caller actually wants to reach.
     pub fn target(&self) -> &Server {
         self.servers
             .last()
             .expect("connection route always has a target")
     }
 
-    /// All upstream jump servers, in connection order (excluding the target).
     pub fn hops(&self) -> &[Server] {
         &self.servers[..self.servers.len() - 1]
     }
@@ -118,7 +99,6 @@ impl ConnectionRoute {
         self.servers.len() - 1
     }
 
-    /// Human-readable path used by diagnostics and the UI.
     pub fn display_path(&self) -> Vec<String> {
         let mut path = Vec::with_capacity(self.servers.len() + 1);
         path.push("本地设备".to_owned());
@@ -133,7 +113,6 @@ impl ConnectionRoute {
     }
 }
 
-/// Creates a jump-related error with consistent node, hop and stage details.
 pub(crate) fn jump_error(
     code: &'static str,
     message: &'static str,
@@ -156,8 +135,6 @@ pub(crate) fn jump_error(
     crate::error::error_with_details(code, message, details)
 }
 
-/// Resolves the full connection path for `target_id` using a snapshot of all
-/// server configurations. No locks or network operations are performed here.
 pub fn resolve_route(servers: &[Server], target_id: &str) -> Result<ConnectionRoute> {
     let mut chain: Vec<Server> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -217,9 +194,6 @@ pub fn resolve_route(servers: &[Server], target_id: &str) -> Result<ConnectionRo
     Ok(ConnectionRoute::new(chain))
 }
 
-/// Validates every server route in a configuration snapshot. Called before
-/// persisting a change so that the new configuration cannot make any server's
-/// path invalid (self reference, cycle, missing jump server or excessive depth).
 pub fn validate_config(servers: &[Server]) -> Result<()> {
     for server in servers {
         resolve_route(servers, &server.id)
@@ -228,9 +202,6 @@ pub fn validate_config(servers: &[Server]) -> Result<()> {
     Ok(())
 }
 
-/// Returns the ids of every server whose path traverses `upstream_id`,
-/// excluding the upstream server itself. Direct and indirect dependencies are
-/// both included.
 pub fn dependents(servers: &[Server], upstream_id: &str) -> Vec<String> {
     servers
         .iter()
@@ -243,9 +214,14 @@ pub fn dependents(servers: &[Server], upstream_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Configuration fingerprint of a whole connection path. It carries no
-/// version information: the config layer compares it before and after a save
-/// only to decide whether a new connection revision is required.
+/// Whether two servers share the same SSH connection-relevant configuration.
+/// Display-only fields (name, group, color, remarks) and permission/state
+/// fields do not affect an existing connection.
+pub fn connection_unchanged(left: &Server, right: &Server) -> bool {
+    connection_identity(&ConnectionRoute::new(vec![left.clone()]))
+        == connection_identity(&ConnectionRoute::new(vec![right.clone()]))
+}
+
 pub fn connection_identity(route: &ConnectionRoute) -> String {
     let mut identity = format!("v1\0{}\0", route.servers.len());
     for server in route.servers() {
@@ -409,8 +385,6 @@ mod tests {
         assert!(through_a.is_current());
         assert!(independent.is_current());
 
-        // Mirrors the config layer: the upstream hop and all its dependents
-        // are bumped together, while unrelated servers keep their revision.
         for id in std::iter::once("a").chain(dependents(&servers, "a").iter().map(String::as_str)) {
             revisions[id].bump();
         }

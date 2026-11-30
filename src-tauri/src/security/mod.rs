@@ -84,7 +84,7 @@ pub struct ApprovalView {
     pub command_bytes: usize,
     pub command_sha256: String,
     pub server_sha256: String,
-    /// Connection path version captured when the approval was requested.
+
     pub revision_value: u64,
     pub timeout_secs: u64,
     pub created_at: String,

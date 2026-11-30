@@ -19,9 +19,6 @@ pub const IDLE_TTL: Duration = Duration::from_secs(60);
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FILE_OPERATION_LIMIT: usize = 2;
 
-/// Physical connections are partitioned by server and purpose. Command and
-/// job leases share one partition; normal file operations and bulk transfers
-/// use separate sessions so a long transfer cannot starve a short file read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Command,
@@ -64,8 +61,7 @@ struct IdleSession {
     since: Instant,
     signature: String,
     io_timeout_secs: u64,
-    /// Idle sessions are keyed by purpose only: a job's session is just as
-    /// reusable by a foreground command as one released by a foreground task.
+
     purpose: Purpose,
     permit: Option<ActiveConnectionPermit>,
 }
@@ -132,7 +128,9 @@ impl SessionHandle {
             return false;
         }
         let mut state = self.core.pool.state.lock().unwrap();
-        if state.foreground == 0 {
+        // The background-job limit cannot be bypassed by connection reuse:
+        // refuse the conversion without mutating any resource counts.
+        if state.foreground == 0 || state.jobs >= MAX_JOBS {
             return false;
         }
         state.foreground -= 1;
@@ -201,9 +199,7 @@ impl SessionLease {
             LeaseRole::File => state.file_active = state.file_active.saturating_sub(1),
             LeaseRole::Transfer => state.transfers = state.transfers.saturating_sub(1),
         }
-        // A lease from an older configuration must not touch the idle list:
-        // pruning by its stale signature would evict sessions established
-        // after the change. Idle entries are pruned when acquiring instead.
+
         if self.core.revision.is_current(self.core.revision_value)
             && healthy
             && role != LeaseRole::Terminal
@@ -243,6 +239,61 @@ pub struct SessionPool {
 }
 
 impl SessionPool {
+    /// Acquire a global live-connection permit. When global capacity is
+    /// insufficient, reclaim the least-recently-used idle connection first;
+    /// connections currently in use are never affected.
+    pub(crate) fn acquire_permit(
+        &self,
+        deadline: Instant,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<ActiveConnectionPermit> {
+        if crate::ssh::active_connection_count() >= crate::ssh::max_active_connections() {
+            while crate::ssh::active_connection_count() >= crate::ssh::max_active_connections() {
+                if !self.evict_lru_idle() {
+                    break;
+                }
+            }
+        }
+        crate::ssh::acquire_active_connection(deadline, cancelled)
+    }
+
+    /// Evict the single least-recently-used idle connection (by `since`),
+    /// returning whether one was reclaimed. Only idle connections are touched.
+    fn evict_lru_idle(&self) -> bool {
+        let pools: Vec<_> = self.pools.lock().unwrap().values().cloned().collect();
+        let mut chosen: Option<Arc<Pool>> = None;
+        let mut chosen_since: Option<Instant> = None;
+        for pool in pools {
+            let state = pool.state.lock().unwrap();
+            let oldest = state.idle.iter().map(|idle| idle.since).min();
+            if let Some(since) = oldest {
+                if chosen_since.is_none_or(|current| since < current) {
+                    chosen_since = Some(since);
+                    chosen = Some(pool.clone());
+                }
+            }
+        }
+        let Some(pool) = chosen else {
+            return false;
+        };
+        let mut state = pool.state.lock().unwrap();
+        let Some(index) = state
+            .idle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, idle)| idle.since)
+            .map(|(index, _)| index)
+        else {
+            return false;
+        };
+        let idle = state.idle.remove(index);
+        state.counters.discarded += 1;
+        drop(state);
+        drop(idle);
+        pool.changed.notify_all();
+        true
+    }
+
     fn pool(&self, server_id: &str) -> Arc<Pool> {
         let mut pools = self.pools.lock().unwrap();
         pools
@@ -256,8 +307,6 @@ impl SessionPool {
             .clone()
     }
 
-    /// Clears idle sessions for the given servers. The pool objects stay
-    /// stable across configuration changes; version checks handle old leases.
     pub fn invalidate(&self, server_ids: &[String]) {
         for id in server_ids {
             let pool = self.pools.lock().unwrap().get(id).cloned();
@@ -295,7 +344,7 @@ impl SessionPool {
         self.acquire_with_cancel(route, settings, Purpose::Terminal, Some(cancelled))
     }
 
-    fn acquire_with_cancel(
+    pub fn acquire_with_cancel(
         &self,
         route: &ConnectionRoute,
         settings: &RuntimeSettings,
@@ -329,56 +378,28 @@ impl SessionPool {
                 let mut state = pool.state.lock().unwrap();
                 prune_idle(&mut state, &signature, purpose, io_timeout_secs);
                 let role = role_for(purpose);
-                // A healthy idle session of this partition is always preferred;
-                // physical limits only apply when a new connection is needed.
-                if let Some((session, permit)) =
+
+                // Concurrency order (must not be bypassed by connection reuse):
+                //   1. reject when the active-task concurrency limit is reached,
+                //   2. otherwise reuse a matching idle connection,
+                //   3. otherwise create a new connection only if capacity allows.
+                if active_over_limit(&state, purpose, settings) {
+                    Step::Wait
+                } else if let Some((session, permit)) =
                     pop_idle(&mut state, &signature, purpose, io_timeout_secs)
                 {
                     increment(&mut state, role);
                     Step::Reuse { session, permit }
+                } else if !creation_allowed(&state, purpose, settings) {
+                    Step::Wait
                 } else {
-                    let over_limit = match purpose {
-                        Purpose::Command => {
-                            state.foreground + state.connecting >= MAX_FOREGROUND
-                                || idle_count(&state, Purpose::Command)
-                                    + state.foreground
-                                    + state.jobs
-                                    + state.connecting
-                                    >= MAX_CONNECTIONS
-                        }
-                        Purpose::Terminal => {
-                            state.terminals + state.terminal_connecting
-                                >= settings.max_terminals.max(1)
-                        }
-                        Purpose::File => {
-                            idle_count(&state, Purpose::File)
-                                + state.file_active
-                                + state.file_connecting
-                                >= FILE_OPERATION_LIMIT
-                        }
-                        Purpose::Transfer => {
-                            let limit = settings
-                                .transfers
-                                .per_server_concurrent
-                                .saturating_add(2)
-                                .clamp(2, 10);
-                            idle_count(&state, Purpose::Transfer)
-                                + state.transfers
-                                + state.transfer_connecting
-                                >= limit
-                        }
-                    };
-                    if over_limit {
-                        Step::Wait
-                    } else {
-                        match purpose {
-                            Purpose::Command => state.connecting += 1,
-                            Purpose::Terminal => state.terminal_connecting += 1,
-                            Purpose::File => state.file_connecting += 1,
-                            Purpose::Transfer => state.transfer_connecting += 1,
-                        }
-                        Step::Connect
+                    match purpose {
+                        Purpose::Command => state.connecting += 1,
+                        Purpose::Terminal => state.terminal_connecting += 1,
+                        Purpose::File => state.file_connecting += 1,
+                        Purpose::Transfer => state.transfer_connecting += 1,
                     }
+                    Step::Connect
                 }
             };
             let role = role_for(purpose);
@@ -431,17 +452,13 @@ impl SessionPool {
                     }
                 }
                 Step::Connect => {
-                    // Commands and terminals retry a transient connect failure;
-                    // file and transfer leases keep the original single attempt
-                    // so a failing file operation reports immediately.
                     let retries = if matches!(purpose, Purpose::File | Purpose::Transfer) {
                         0
                     } else {
                         2
                     };
-                    // The permit stays with the session until it is finally
-                    // discarded, including while it sits idle in the pool.
-                    let permit = match crate::ssh::acquire_active_connection(deadline) {
+
+                    let permit = match self.acquire_permit(deadline, cancelled) {
                         Ok(permit) => permit,
                         Err(error) => {
                             let mut state = pool.state.lock().unwrap();
@@ -600,8 +617,6 @@ impl SessionPool {
         }
     }
 
-    /// Used only when a server is deleted; configuration changes keep the
-    /// pool and invalidate it through its connection revision.
     pub fn remove(&self, server_id: &str) {
         let pool = self.pools.lock().unwrap().remove(server_id);
         if let Some(pool) = pool {
@@ -627,6 +642,9 @@ impl SessionPool {
             "transfers": state.transfers,
             "connecting": state.connecting + state.file_connecting + state.transfer_connecting,
             "terminal_connecting": state.terminal_connecting,
+            "total_connections": total_connections(&state),
+            "global_active_connections": crate::ssh::active_connection_count(),
+            "max_active_connections": crate::ssh::max_active_connections(),
             "created": state.counters.created,
             "reused": state.counters.reused,
             "failed": state.counters.failed,
@@ -650,6 +668,9 @@ fn empty_diagnostics() -> Value {
     json!({
         "idle": 0, "foreground": 0, "jobs": 0, "terminals": 0, "active": 0, "transfers": 0,
         "connecting": 0, "terminal_connecting": 0,
+        "total_connections": 0,
+        "global_active_connections": crate::ssh::active_connection_count(),
+        "max_active_connections": crate::ssh::max_active_connections(),
         "created": 0, "reused": 0, "failed": 0, "discarded": 0, "timed_out": 0,
         "last_error": null,
         "jump": crate::ssh::transport::diagnostics(),
@@ -706,12 +727,69 @@ fn decrement_connecting(state: &mut PoolState, purpose: Purpose) {
     }
 }
 
+fn total_connections(state: &PoolState) -> usize {
+    state.idle.len()
+        + state.foreground
+        + state.jobs
+        + state.terminals
+        + state.file_active
+        + state.transfers
+        + state.connecting
+        + state.terminal_connecting
+        + state.file_connecting
+        + state.transfer_connecting
+}
+
 fn idle_count(state: &PoolState, purpose: Purpose) -> usize {
     state
         .idle
         .iter()
         .filter(|idle| idle.purpose == purpose)
         .count()
+}
+
+fn transfer_limit(settings: &RuntimeSettings) -> usize {
+    settings
+        .transfers
+        .per_server_concurrent
+        .saturating_add(2)
+        .clamp(2, 10)
+}
+
+/// Active-task concurrency limit, checked before any connection reuse so it
+/// cannot be bypassed by an idle session. Connection reuse does not consume a
+/// new slot, but it still counts toward the active-task total.
+fn active_over_limit(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
+    match purpose {
+        Purpose::Command => state.foreground + state.connecting >= MAX_FOREGROUND,
+        Purpose::Terminal => {
+            state.terminals + state.terminal_connecting >= settings.max_terminals.max(1)
+        }
+        Purpose::File => state.file_active + state.file_connecting >= FILE_OPERATION_LIMIT,
+        Purpose::Transfer => {
+            state.transfers + state.transfer_connecting >= transfer_limit(settings)
+        }
+    }
+}
+
+/// Whether a brand-new connection may be created. Evaluated only after no
+/// matching idle connection is available.
+fn creation_allowed(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
+    match purpose {
+        Purpose::Command => {
+            idle_count(state, Purpose::Command) + state.foreground + state.jobs + state.connecting
+                < MAX_CONNECTIONS
+        }
+        Purpose::Terminal => true,
+        Purpose::File => {
+            idle_count(state, Purpose::File) + state.file_active + state.file_connecting
+                < FILE_OPERATION_LIMIT
+        }
+        Purpose::Transfer => {
+            idle_count(state, Purpose::Transfer) + state.transfers + state.transfer_connecting
+                < transfer_limit(settings)
+        }
+    }
 }
 
 fn session_healthy(session: &mut Session, role: LeaseRole) -> bool {
@@ -722,15 +800,11 @@ fn session_healthy(session: &mut Session, role: LeaseRole) -> bool {
 }
 
 fn prune_idle(state: &mut PoolState, signature: &str, purpose: Purpose, io_timeout_secs: u64) {
-    // Conditions shared by every partition: expired sessions and sessions from
-    // an older configuration must not be reused.
     let before = state.idle.len();
     state
         .idle
         .retain(|idle| idle.signature == signature && idle.since.elapsed() < IDLE_TTL);
-    // The I/O timeout is only meaningful for the partition being acquired.
-    // Never evict a healthy session just because another purpose uses a
-    // different timeout.
+
     state
         .idle
         .retain(|idle| idle.purpose != purpose || idle.io_timeout_secs == io_timeout_secs);
@@ -770,7 +844,13 @@ fn connect_with_retry(
                 if cancelled.is_some_and(|cancel| cancel()) {
                     return Err(SessionPool::cancelled_error());
                 }
-                if attempt >= retries || !crate::error::retryable(&error) {
+                // Retry is safe only before any remote operation is committed
+                // (this is connection establishment) and only for retryable
+                // errors; the retry shares the same overall time budget.
+                if attempt >= retries
+                    || !crate::error::retryable(&error)
+                    || Instant::now() >= deadline
+                {
                     return Err(error.context("Cannot establish SSH session"));
                 }
                 attempt += 1;
@@ -779,7 +859,19 @@ fn connect_with_retry(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.subsec_nanos() as u64 % 150)
                     .unwrap_or(0);
-                std::thread::sleep(Duration::from_millis(base + jitter));
+                let sleep = Duration::from_millis(base + jitter)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                // Cancellable backoff sharing the overall time budget.
+                let sleep_until = Instant::now() + sleep;
+                while Instant::now() < sleep_until {
+                    if cancelled.is_some_and(|cancel| cancel()) {
+                        return Err(SessionPool::cancelled_error());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if cancelled.is_some_and(|cancel| cancel()) {
+                    return Err(SessionPool::cancelled_error());
+                }
             }
         }
     }
@@ -836,7 +928,6 @@ mod tests {
         assert_eq!(idle_count(&state, Purpose::Transfer), 1);
         assert_eq!(state.counters.discarded, 0);
 
-        // A new configuration invalidates every partition, not just one.
         prune_idle(&mut state, "s1:1", Purpose::Command, 15);
         assert!(state.idle.is_empty());
         assert_eq!(state.counters.discarded, 3);

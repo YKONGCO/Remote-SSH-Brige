@@ -617,8 +617,7 @@ export default function App() {
       loginPathUpdate,
     });
     await refresh();
-    // When the jump path changes, obtain a candidate fingerprint for the user
-    // to confirm. Fetching and trusting it remain separate operations.
+
     if (
       old &&
       (old.jump_server_id ?? null) !== (s.jump_server_id ?? null) &&
@@ -627,9 +626,7 @@ export default function App() {
       try {
         const fingerprint = await api<string>("probe_host", { id: saved.id });
         setTrust({ server: saved, fingerprint });
-      } catch {
-        // Manual verification remains available from the server menu.
-      }
+      } catch {}
     }
     notify("服务器已保存");
   };

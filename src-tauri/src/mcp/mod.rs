@@ -445,13 +445,11 @@ impl RemoteMcp {
             kind: kind.into(),
             ..Default::default()
         };
-        match self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
-            Ok(()) => crate::mcp::response::success(&op, &data),
-            Err(error) => crate::mcp::response::failure(
-                &op,
-                &crate::error::with_stage(error.context("Audit log write failed"), "audit"),
-            ),
+        // Audit write failure must not override the real operation result.
+        if let Err(error) = self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
+            eprintln!("Audit log write failed: {error:#}");
         }
+        crate::mcp::response::success(&op, &data)
     }
 }
 #[tool_handler(router = self.tool_router)]

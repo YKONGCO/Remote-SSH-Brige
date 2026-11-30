@@ -208,14 +208,10 @@ impl Database {
                 bail!("数据库缺少版本信息，无法作为新工作区初始化")
             }
         }
-        // Keep a one-time copy of the pre-v7 database in case the upgraded
-        // schema needs to be inspected or rolled back manually.
+
         if version > 0 && version < 7 {
             let backup = dir.join("remote-desk.sqlite3.pre-v7.bak");
             if !backup.exists() {
-                // VACUUM INTO produces a consistent snapshot including WAL
-                // contents; copying the main database file alone could lose
-                // transactions that have not been checkpointed yet.
                 connection
                     .execute("VACUUM INTO ?1", [backup.to_string_lossy().into_owned()])
                     .context("Cannot back up the database before upgrading to version 7")?;

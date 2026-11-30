@@ -12,6 +12,7 @@ use std::{
 
 pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
+pub(crate) const MAX_JOBS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
 
@@ -69,8 +70,7 @@ pub(crate) struct Data {
     pub(crate) error: Option<String>,
     pub(crate) finished: Option<Instant>,
     pub(crate) retained: bool,
-    /// Foreground commands are registered before execution but stay hidden
-    /// from the external job list until they are promoted to a background job.
+
     pub(crate) hidden: bool,
     pub(crate) close: bool,
     pub(crate) decided: bool,
@@ -219,9 +219,7 @@ impl JobManager {
                 .is_none_or(|t| t.elapsed() < RETENTION)
         });
     }
-    /// Registers a task before the command starts. Hidden tasks are not
-    /// exposed through `job list`; only promoted tasks count against the
-    /// background job quota.
+
     pub(crate) fn register(&self, job: &Arc<Job>) {
         self.jobs
             .lock()
@@ -229,7 +227,16 @@ impl JobManager {
             .insert(job.id.clone(), job.clone());
     }
 
+    #[cfg(test)]
     pub(crate) fn retain(&self, job: &Arc<Job>) -> Result<()> {
+        self.reserve_slot(job)?;
+        self.publish(job);
+        Ok(())
+    }
+
+    /// Reserve a background-job slot (slot acquisition) without exposing the
+    /// job publicly yet. Conversion failure rolls back via `rollback_retain`.
+    pub(crate) fn reserve_slot(&self, job: &Arc<Job>) -> Result<()> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
         let active = jobs
@@ -240,7 +247,7 @@ impl JobManager {
                     && j.data.lock().unwrap().status == "running"
             })
             .count();
-        if active >= 4 && job.data.lock().unwrap().status == "running" {
+        if active >= MAX_JOBS && job.data.lock().unwrap().status == "running" {
             return Err(error(
                 "JOB_LIMIT",
                 "Cannot retain session: server already has 4 active jobs",
@@ -248,24 +255,25 @@ impl JobManager {
         }
         let mut data = job.data.lock().unwrap();
         data.retained = true;
-        data.hidden = false;
         drop(data);
         jobs.insert(job.id.clone(), job.clone());
         Ok(())
     }
 
-    /// Rolls back a failed handoff: the task stays hidden and returns to the
-    /// foreground accounting so the worker can finish it normally.
+    /// Expose the job publicly. Only called after slot acquisition, connection
+    /// role conversion and task-state update have all succeeded.
+    pub(crate) fn publish(&self, job: &Arc<Job>) {
+        job.data.lock().unwrap().hidden = false;
+    }
+
+    /// Roll back a failed conversion: restore resource counts/flags but keep
+    /// the job tracked internally while it is still unfinished.
     pub(crate) fn rollback_retain(&self, job: &Arc<Job>) {
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.remove(&job.id);
         let mut data = job.data.lock().unwrap();
         data.retained = false;
         data.hidden = true;
     }
 
-    /// Foreground commands are removed as soon as their result is returned;
-    /// only promoted jobs keep output buffers for the retention window.
     pub(crate) fn remove(&self, id: &str) {
         self.jobs.lock().unwrap().remove(id);
     }
@@ -348,9 +356,6 @@ impl JobManager {
         }
     }
 
-    /// Requests cancellation of every running job on a server. The final
-    /// remote outcome stays unknown; callers must not claim the remote process
-    /// was terminated just because its SSH session was closed.
     pub fn close_server(&self, server_id: &str) {
         for job in self.jobs.lock().unwrap().values() {
             if job.server_id == server_id {

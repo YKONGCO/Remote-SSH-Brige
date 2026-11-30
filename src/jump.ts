@@ -6,17 +6,11 @@ export type PathProblem =
   "missing" | "cycle" | "disabled" | "untrusted" | "depth";
 
 export interface PathCheck {
-  /** Ordered path from the first hop to `target`, or null when invalid. */
   path: Server[] | null;
   problem: PathProblem | null;
   nodeId?: string;
 }
 
-/**
- * Resolve and validate a connection path from a snapshot of all servers.
- * Unlike a simple walk, a dangling `jump_server_id` is treated as an error
- * instead of silently truncating the path.
- */
 export function checkJumpPath(servers: Server[], target: Server): PathCheck {
   const byId = new Map(servers.map((server) => [server.id, server]));
   const path: Server[] = [];
@@ -38,9 +32,7 @@ export function checkJumpPath(servers: Server[], target: Server): PathCheck {
   if (path.length > MAX_JUMP_HOPS + 1) {
     return { path: null, problem: "depth", nodeId: path[path.length - 1]?.id };
   }
-  // `path` is still in target-first order. Every upstream node must be usable:
-  // disabled or untrusted hops would fail at connect time even if the selected
-  // jump itself looks fine.
+
   const resolved = path.slice().reverse();
   for (const node of resolved.slice(0, -1)) {
     if (!node.enabled) {
@@ -53,7 +45,6 @@ export function checkJumpPath(servers: Server[], target: Server): PathCheck {
   return { path: resolved, problem: null };
 }
 
-/** Resolve a connection path from the first hop to the target server. */
 export function resolveJumpPath(
   servers: Server[],
   target: Server,
@@ -69,7 +60,6 @@ const problemText: Record<PathProblem, string> = {
   depth: "超过最大跳板层数",
 };
 
-/** Check whether a server can be selected as the upstream jump for `editingId`. */
 export function canUseAsJump(
   servers: Server[],
   candidate: Server,

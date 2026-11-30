@@ -11,7 +11,6 @@ pub const MAX_COMMAND_RULES: usize = 4096;
 
 pub const SETTINGS_VERSION: u32 = 4;
 
-/// Maximum number of jump servers allowed in a single connection route.
 pub const MAX_JUMP_HOPS: usize = 3;
 
 pub const LEGACY_DIAGNOSTIC_COMMANDS: &[&str] = &[
@@ -418,7 +417,7 @@ pub struct Server {
     pub root: String,
     pub login_path: Option<String>,
     pub login_path_synced_at: Option<String>,
-    /// Optional upstream jump server. `None` means a direct connection.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_server_id: Option<String>,
 }
@@ -501,14 +500,11 @@ impl Server {
             .collect()
     }
 }
-/// In-memory configuration. Connection revisions are deliberately not
-/// serialized: they describe the lifetime of sessions in this process only.
+
 #[derive(Clone, Default)]
 pub struct Config {
     pub servers: Vec<Server>,
-    /// Version of each server's full connection path. A change to an upstream
-    /// hop bumps the hop and every dependent target, so every route that uses
-    /// it becomes stale in one step.
+
     pub revisions: std::collections::HashMap<String, ConnectionRevision>,
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]

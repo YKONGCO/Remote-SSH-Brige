@@ -35,10 +35,7 @@ impl AppState {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
         let database = Database::open(&dir)?;
         let servers = database.servers()?;
-        // Every server needs a shared version token from the start: routes
-        // created before the first config change must become stale together
-        // with routes created later, otherwise an old lease could re-enter a
-        // pool with a signature the config no longer accepts.
+
         let config = Config {
             revisions: servers
                 .iter()
@@ -95,21 +92,21 @@ impl AppState {
         crate::config::server(self, id)
     }
 
-    /// Resolves a server's full connection path from a configuration snapshot.
-    /// The configuration lock is released before this returns, so callers can
-    /// safely perform network operations with the resulting route.
     pub fn route(&self, server_id: &str) -> Result<crate::ssh::ConnectionRoute> {
         crate::config::route(self, server_id)
     }
 
-    /// Counts active tasks that would be affected by a connection change.
+    pub fn route_and_server(
+        &self,
+        server_id: &str,
+    ) -> Result<(crate::model::Server, crate::ssh::ConnectionRoute)> {
+        crate::config::route_and_server(self, server_id)
+    }
+
     pub fn route_impact(&self, server_id: &str) -> serde_json::Value {
         crate::config::route_impact(self, server_id)
     }
 
-    /// Applies the config-change rules to live work. Pool invalidation is
-    /// driven solely by the connection revision, so this function only deals
-    /// with tasks that must be stopped or closed.
     pub(crate) fn invalidate_connections(
         &self,
         tunnel_ids: &[String],
@@ -123,9 +120,6 @@ impl AppState {
             crate::terminal::close_server(&self.terminals, id);
         }
         for id in security_ids {
-            // Closing SSH does not necessarily stop a remote process; mark the
-            // job outcome as cancelled/unknown and keep transfer checkpoints so
-            // the user can resume deliberately.
             self.jobs.close_server(id);
             self.transfers.pause_server(id);
         }

@@ -71,12 +71,15 @@ fn acquire_channel(
     settings: &RuntimeSettings,
     route: &ConnectionRoute,
 ) -> Result<(crate::ssh::pool::SessionLease, ssh2::Channel)> {
+    let cancelled = || crate::operation::cancelled(state);
     let mut attempts = 0;
     loop {
-        let mut lease =
-            state
-                .sessions
-                .acquire(route, settings, crate::ssh::pool::Purpose::Command)?;
+        let mut lease = state.sessions.acquire_with_cancel(
+            route,
+            settings,
+            crate::ssh::pool::Purpose::Command,
+            Some(&cancelled),
+        )?;
         match lease.session().channel_session() {
             Ok(channel) => return Ok((lease, channel)),
             Err(error) => {
@@ -107,6 +110,13 @@ pub fn execute(
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
     let server = route.target();
     let (mut lease, mut channel) = acquire_channel(state, settings, route)?;
+    // Synchronization boundary: re-confirm server state, connection version,
+    // operation permission, security policy and cancellation immediately before
+    // committing the remote operation.
+    if let Err(error) = crate::operation::revalidate_commit(state, op, source, route) {
+        lease.release(false);
+        return Err(error);
+    }
     let reused = lease.reused();
     let handoff = lease.handle();
     let mut execution = Job::new(&server.id);
@@ -114,9 +124,7 @@ pub fn execute(
     execution.command = op.command.clone();
     execution.source = source.into();
     let job = Arc::new(execution);
-    // Register before the command is submitted so security revocation and
-    // status queries observe the same task object during the whole lifetime.
-    // Hidden jobs are not listed and do not consume the background quota.
+
     job.data.lock().unwrap().hidden = true;
     state.jobs.register(&job);
 
@@ -298,15 +306,20 @@ pub fn execute(
                     "Command timed out; missing job permission prevents retention",
                 ))
             } else {
-                // Retention and lease role transition are one operation. If
-                // either fails, roll back so status and pool accounting agree.
-                match state.jobs.retain(&job) {
+                // Ordering (must all succeed before the job is exposed):
+                //   1. acquire the background slot,
+                //   2. convert the connection role,
+                //   3. update task state,
+                //   4. publish. Conversion failure rolls back counts and keeps
+                //      the unfinished task tracked internally.
+                match state.jobs.reserve_slot(&job) {
                     Err(_) => Some((
                         "JOB_LIMIT",
                         "Cannot retain session: server already has 4 active jobs",
                     )),
                     Ok(()) => {
                         if handoff.promote_to_job() {
+                            state.jobs.publish(&job);
                             None
                         } else {
                             state.jobs.rollback_retain(&job);

@@ -1,6 +1,3 @@
-//! Server configuration ownership: validation, persistence, route resolution
-//! and connection-version publication.
-
 use crate::{
     model::{LoginPathUpdate, Server, MCP_OPERATIONS},
     state::AppState,
@@ -30,6 +27,29 @@ pub fn route(state: &AppState, server_id: &str) -> Result<crate::ssh::Connection
     let config = state.config.lock().unwrap();
     let route = crate::ssh::resolve_route(&config.servers, server_id)?;
     Ok(route.with_config(&config.revisions))
+}
+
+/// Read the target server and resolve its route from one consistent config
+/// snapshot so permission checks and SSH path resolution cannot diverge.
+pub fn route_and_server(
+    state: &AppState,
+    server_id: &str,
+) -> Result<(Server, crate::ssh::ConnectionRoute)> {
+    let config = state.config.lock().unwrap();
+    let server = config
+        .servers
+        .iter()
+        .find(|s| s.id == server_id)
+        .cloned()
+        .ok_or_else(|| {
+            crate::error::error_with_details(
+                "SERVER_NOT_FOUND",
+                "Server not found; use a server_id from list_servers",
+                json!({"field":"server_id","server_id":server_id}),
+            )
+        })?;
+    let route = crate::ssh::resolve_route(&config.servers, server_id)?;
+    Ok((server, route.with_config(&config.revisions)))
 }
 
 pub fn route_impact(state: &AppState, server_id: &str) -> Value {
@@ -144,8 +164,7 @@ pub fn save_with_login_path(
         if old.host != server.host || old.port != server.port {
             server.fingerprint.clear();
         }
-        // A different upstream path may reach a different host behind the
-        // same address; the user must re-verify the target fingerprint.
+
         if old.jump_server_id != server.jump_server_id {
             server.fingerprint.clear();
             server.login_path = None;
@@ -168,21 +187,22 @@ pub fn save_with_login_path(
     } else {
         next.servers.push(server.clone());
     }
-    // Every server needs a shared version token from the moment it is added.
-    // Without this, routes resolved for a new server would hold a private
-    // revision that later saves or deletion could not invalidate.
+
     next.revisions.entry(server.id.clone()).or_default();
-    // Validate the whole snapshot before persisting: the new jump path must
-    // not leave this or any dependent server with an invalid route.
+
     crate::ssh::validate_config(&next.servers)?;
     let affected = {
         let mut ids = vec![server.id.clone()];
         ids.extend(crate::ssh::dependents(&config.servers, &server.id));
         ids
     };
-    // The edited server's own connection attributes decide whether paths
-    // change. Every dependent target shares this outcome and is bumped
-    // together below; no need to rebuild each full path twice.
+
+    // Only SSH connection-relevant fields affect existing connections.
+    // Display fields (name, group, color, remarks), permissions, and operational
+    // state do not; connection changes are scoped to SSH-only invalidation.
+    let fingerprint_changed = previous
+        .as_ref()
+        .is_some_and(|old| old.fingerprint != server.fingerprint);
     let security_revoked = previous.as_ref().is_some_and(|old| {
         (old.enabled && !server.enabled)
             || (!old.fingerprint.is_empty() && server.fingerprint.is_empty())
@@ -191,13 +211,12 @@ pub fn save_with_login_path(
         .as_ref()
         .is_some_and(|old| old.allow_terminal && !server.allow_terminal);
     let connection_changed = identity_changed
+        || fingerprint_changed
         || secret.as_deref().is_some_and(|secret| !secret.is_empty())
         || previous
             .as_ref()
             .is_some_and(|old| old.auth != server.auth || old.key_path != server.key_path);
 
-    // Credentials are written only after the whole configuration passed
-    // validation, so a rejected path change cannot replace a password.
     let new_secret = secret.filter(|secret| !secret.is_empty());
     let mut previous_secret = None;
     if let Some(ref secret) = new_secret {
@@ -212,56 +231,48 @@ pub fn save_with_login_path(
             .context("Cannot save system credentials")?;
     }
 
-    // Publish config first: validation, credentials and SQLite have all
-    // succeeded by this point. Bumping afterwards avoids invalidating live
-    // connections for a save that ultimately failed.
     if let Err(error) = state.database.lock().unwrap().save_server(&server) {
-        // Keyring and SQLite cannot share a transaction. Restore the old
-        // credential so the stored secret always matches the stored config.
-        if new_secret.is_some() {
-            if let Ok(entry) = keyring::Entry::new("dev.remotedesk.ssh", &server.id) {
-                let restored = match &previous_secret {
-                    Some(password) => entry.set_password(password),
-                    None => entry.delete_credential(),
-                };
-                if let Err(restore_error) = restored {
-                    eprintln!("Cannot restore previous credential: {restore_error:#}");
-                }
-            }
-        }
-        return Err(error);
-    }
-    if connection_changed || security_revoked || terminal_revoked {
-        // Path and security changes invalidate the whole affected chain. A
-        // terminal-only permission change stays local: downstream job and
-        // transfer sessions must not be forced to reconnect.
-        let invalidated: &[String] = if connection_changed || security_revoked {
-            &affected
+        // Keyring + SQLite compensation rollback: undo the credential change if
+        // persisting the server failed. A restoration failure is surfaced to
+        // the user, not only logged.
+        let restore_error = if new_secret.is_some() {
+            restore_credentials(&server.id, previous_secret.as_deref())
         } else {
-            std::slice::from_ref(&server.id)
+            None
         };
-        for id in invalidated {
-            next.revisions.entry(id.clone()).or_default().bump();
-        }
-        // Idle eviction is cheap and stays under the config lock: no new
-        // route can be resolved with the new version until the lock is
-        // released, so a fresh idle session cannot be evicted here.
-        state.sessions.invalidate(invalidated);
+        return Err(match restore_error {
+            Some(restore_error) => error.context(format!(
+                "Saving server failed; additionally restoring previous credentials failed: {restore_error}"
+            )),
+            None => error,
+        });
+    }
+    // Decide invalidation per field. Connection revision updates, idle-pool
+    // invalidation, tunnel/terminal teardown and job pausing only apply to
+    // SSH-affecting changes; terminal-permission changes are scoped to terminal.
+    let invalidate_ssh = connection_changed || security_revoked;
+    let revision_targets: &[String] = if invalidate_ssh {
+        &affected
+    } else if terminal_revoked {
+        std::slice::from_ref(&server.id)
+    } else {
+        &[]
+    };
+    for id in revision_targets {
+        next.revisions.entry(id.clone()).or_default().bump();
+    }
+    if invalidate_ssh {
+        state.sessions.invalidate(&affected);
     }
     *config = next;
     drop(config);
-    // Stopping tunnels/terminals/jobs/transfers may wait for task exit.
-    // Never hold the global config lock while doing so. A terminal
-    // permission change only closes this server's terminals: downstream
-    // jobs and transfers must keep running.
+
     let mut tunnel_ids = Vec::new();
     let mut terminal_ids = Vec::new();
-    if connection_changed || security_revoked {
+    if invalidate_ssh {
         tunnel_ids.extend(affected.iter().cloned());
         terminal_ids.extend(affected.iter().cloned());
     } else if terminal_revoked {
-        // Terminal permission is unrelated to port forwarding and to jobs on
-        // dependent servers; only this server's terminals are closed.
         terminal_ids.push(server.id.clone());
     }
     let security_ids: Vec<String> = if security_revoked {
@@ -270,9 +281,7 @@ pub fn save_with_login_path(
         Vec::new()
     };
     state.invalidate_connections(&tunnel_ids, &terminal_ids, &security_ids);
-    // Changing the upstream path changes which host `host:port` reaches.
-    // The fingerprint must be re-verified explicitly by the user; obtaining
-    // a candidate fingerprint and trusting it stay separate operations.
+
     Ok(server)
 }
 
@@ -334,9 +343,7 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     }
     let mut next = config.clone();
     next.servers.retain(|s| s.id != id);
-    // Routes resolved earlier still hold a clone of this revision. Bump it
-    // before removing the config entry so those routes become stale and a
-    // late lease return cannot re-enter a pool for a deleted server.
+
     if let Some(revision) = next.revisions.get(id) {
         revision.bump();
     }
@@ -439,5 +446,36 @@ mod tests {
         changed.enabled = false;
         guard.state.save_server(changed, None).unwrap();
         assert!(!target_route.is_current());
+    }
+}
+
+/// Compensation rollback for credential saving: restore the previous keyring
+/// secret (or remove the newly written one) after a persistence failure.
+/// Returns a description of any restoration error; it is logged internally and
+/// surfaced to the caller. No cross-storage transaction is attempted.
+fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
+    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            return Some(message);
+        }
+    };
+    let restored = match previous_secret {
+        Some(password) => entry.set_password(password),
+        None => match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    match restored {
+        Ok(()) => None,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            Some(message)
+        }
     }
 }

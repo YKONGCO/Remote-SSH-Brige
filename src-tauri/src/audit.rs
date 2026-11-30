@@ -1,5 +1,3 @@
-//! Audit parameter redaction, record generation and result classification.
-
 use crate::{
     model::{
         Audit, AuditEventKind, AuditInput, AuditOutcome, AuditResponse, FileRequest, Operation,

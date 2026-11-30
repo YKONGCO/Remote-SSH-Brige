@@ -1167,7 +1167,10 @@ pub async fn start(state: Arc<AppState>, mut op: Operation, source: &'static str
                 .as_ref()
                 .map(|s| s.remote_path.clone())
                 .unwrap_or_default();
-            state.log(&server, source, &op, &result, 0)?;
+            // Audit write failure must not override the real operation result.
+            if let Err(error) = state.log(&server, source, &op, &result, 0) {
+                eprintln!("Audit write failed for transfer start: {error:#}");
+            }
         }
     }
     result

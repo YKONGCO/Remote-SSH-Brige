@@ -2,12 +2,12 @@ use crate::{clients, state::AppState};
 use anyhow::Result;
 use std::sync::Arc;
 
-#[allow(dead_code)] // used by the desktop app entry point and by tests
+#[allow(dead_code)]
 pub async fn run(state: Arc<AppState>) {
     run_with_targets(state, clients::targets).await;
 }
 
-#[allow(dead_code)] // exercised by tests in headless builds
+#[allow(dead_code)]
 async fn run_with_targets(
     state: Arc<AppState>,
     targets: impl FnOnce() -> Result<Vec<clients::ClientTarget>> + Send + 'static,

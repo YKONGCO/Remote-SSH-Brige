@@ -23,9 +23,6 @@ use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket, RawSocket};
 
-/// Transport used for one hop of a connection route. A direct hop owns a TCP
-/// stream; a jump hop owns the internal socket whose relay carries the SSH
-/// session through the upstream jump server's channel.
 enum Transport {
     Direct(TcpStream),
     Jump(JumpSocket),
@@ -54,9 +51,6 @@ impl AsRawSocket for Transport {
     }
 }
 
-/// Safety cap on simultaneous new SSH connection attempts across all servers.
-/// Live session counts are owned by the pool; this bounds local thread and
-/// socket growth when many servers start connecting at once.
 const MAX_GLOBAL_CONNECTS: usize = 64;
 
 #[derive(Default)]
@@ -116,10 +110,7 @@ fn acquire_global_connect(
     }
 }
 
-/// Cap on physically live SSH sessions across the whole process. Unlike the
-/// handshake cap above, this permit is held for the whole lifetime of a
-/// session (including pooled idle sessions and direct port-forward sessions).
-const MAX_ACTIVE_CONNECTIONS: usize = 128;
+pub(crate) const MAX_ACTIVE_CONNECTIONS: usize = 128;
 
 #[derive(Default)]
 struct ActiveConnectionLimiter {
@@ -129,50 +120,74 @@ struct ActiveConnectionLimiter {
 static ACTIVE_CONNECTION_LIMITER: OnceLock<(Mutex<ActiveConnectionLimiter>, Condvar)> =
     OnceLock::new();
 
+fn active_limiter() -> &'static (Mutex<ActiveConnectionLimiter>, Condvar) {
+    ACTIVE_CONNECTION_LIMITER.get_or_init(|| {
+        (
+            Mutex::new(ActiveConnectionLimiter::default()),
+            Condvar::new(),
+        )
+    })
+}
+
 pub(crate) struct ActiveConnectionPermit;
 
 impl Drop for ActiveConnectionPermit {
     fn drop(&mut self) {
-        let (state, changed) = ACTIVE_CONNECTION_LIMITER
-            .get()
-            .expect("active connection limiter is initialized");
+        let (state, changed) = active_limiter();
         let mut limiter = state.lock().unwrap();
         limiter.active = limiter.active.saturating_sub(1);
         changed.notify_all();
     }
 }
 
-pub(crate) fn acquire_active_connection(deadline: Instant) -> Result<ActiveConnectionPermit> {
-    let (state, changed) = ACTIVE_CONNECTION_LIMITER.get_or_init(|| {
-        (
-            Mutex::new(ActiveConnectionLimiter::default()),
-            Condvar::new(),
-        )
-    });
+/// Number of live SSH connections currently holding an `ActiveConnectionPermit`.
+pub(crate) fn active_connection_count() -> usize {
+    active_limiter().0.lock().unwrap().active
+}
+
+/// Global cap on live SSH connections.
+pub(crate) fn max_active_connections() -> usize {
+    MAX_ACTIVE_CONNECTIONS
+}
+
+fn active_full_error(limiter: &ActiveConnectionLimiter) -> anyhow::Error {
+    crate::error::error_with_details(
+        "SSH_SESSION_BUSY",
+        "Too many live SSH sessions; close an idle session or a port forward",
+        json!({"active": limiter.active, "max_active_connections": MAX_ACTIVE_CONNECTIONS}),
+    )
+}
+
+/// Acquire a global live-connection permit. The wait shares `deadline` with the
+/// rest of connection establishment and honours the existing `cancelled`
+/// mechanism; connections in use are never disturbed.
+pub(crate) fn acquire_active_connection(
+    deadline: Instant,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<ActiveConnectionPermit> {
+    let (state, changed) = active_limiter();
     let mut limiter = state.lock().unwrap();
     loop {
+        if cancelled.is_some_and(|cancel| cancel()) {
+            bail!("Connection attempt was cancelled");
+        }
         if limiter.active < MAX_ACTIVE_CONNECTIONS {
             limiter.active += 1;
             return Ok(ActiveConnectionPermit);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(crate::error::error_with_details(
-                "SSH_SESSION_BUSY",
-                "Too many live SSH sessions; close an idle session or a port forward",
-                json!({"active": limiter.active, "max_active_connections": MAX_ACTIVE_CONNECTIONS}),
-            ));
+            return Err(active_full_error(&limiter));
         }
         let (next, timeout) = changed
             .wait_timeout(limiter, remaining.min(Duration::from_millis(250)))
             .unwrap();
         limiter = next;
+        if cancelled.is_some_and(|cancel| cancel()) {
+            bail!("Connection attempt was cancelled");
+        }
         if timeout.timed_out() && Instant::now() >= deadline {
-            return Err(crate::error::error_with_details(
-                "SSH_SESSION_BUSY",
-                "Too many live SSH sessions; close an idle session or a port forward",
-                json!({"active": limiter.active, "max_active_connections": MAX_ACTIVE_CONNECTIONS}),
-            ));
+            return Err(active_full_error(&limiter));
         }
     }
 }
@@ -309,9 +324,6 @@ fn route_deadline(settings: &RuntimeSettings) -> Instant {
         )
 }
 
-/// Authentication and forwarding-channel setup share the connection deadline
-/// instead of restarting with a full I/O timeout. Once the target session is
-/// delivered, callers restore the configured data-plane timeout.
 fn setup_connect_timeout(
     session: &Session,
     stream: &TcpStream,
@@ -327,7 +339,6 @@ fn setup_connect_timeout(
     Ok(())
 }
 
-/// Opens the first transport hop with local DNS resolution and TCP connect.
 fn connect_direct_transport(
     server: &Server,
     settings: &RuntimeSettings,
@@ -373,7 +384,6 @@ fn connect_direct_transport(
     Ok(tcp)
 }
 
-/// Completes an SSH handshake over an already established transport.
 fn handshake_over_transport(
     transport: Transport,
     settings: &RuntimeSettings,
@@ -552,9 +562,7 @@ fn connect_route_inner(
         return Err(stale_route_error());
     }
     let mut stats = ConnectionStats::default();
-    // Acquire in a fixed order: global safety cap, whole jump chain, then
-    // per-server handshake slots. All are RAII and share one deadline, so a
-    // partial holder cannot wait forever for a later permit.
+
     let _global = acquire_global_connect(deadline, cancelled)?;
     let permits = transport::acquire_jump_permits_with(route, cancelled, deadline)
         .map_err(|error| crate::error::with_stage(error, "connection"))?;
@@ -596,9 +604,6 @@ fn connect_route_inner(
             authenticate_session(&session, server, is_jump, hop, &mut stats)?;
         }
         if !is_jump {
-            // The path can change while DNS, TCP, the handshake and
-            // authentication are in progress. Never deliver a session built
-            // from a route that is no longer valid.
             if !route.is_current() {
                 return Err(stale_route_error());
             }
@@ -631,13 +636,14 @@ fn connect_route_inner(
             Duration::from_secs(settings.io_timeout_secs),
             server.id.clone(),
             hop,
+            deadline,
+            cancelled,
         )?;
         transport = Some(Transport::Jump(socket));
     }
     unreachable!("a connection route always contains a target server")
 }
 
-/// Establishes a fully authenticated session to the target over its route.
 pub(crate) fn connect_route(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
@@ -651,8 +657,6 @@ pub(crate) fn connect_route(
     )
 }
 
-/// Connection attempts that retry share the original deadline so a retry
-/// cannot restart the full connect/IO budget.
 pub(crate) fn connect_route_with_deadline(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
@@ -668,9 +672,6 @@ pub(crate) fn connect_route_with_deadline(
     )
 }
 
-/// Handshakes the target without trusting/authenticating it; every upstream
-/// jump server is still fully verified and authenticated. Used for the initial
-/// host fingerprint probe.
 pub(crate) fn handshake_route(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,

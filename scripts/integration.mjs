@@ -107,7 +107,6 @@ const ssh = new Server(
       else ctx.reject();
     });
     client.on("ready", () => {
-      // 'ready' fires once per TCP connection; 'session' fires per channel.
       openedSessions += 1;
       client.on("session", (accept) => {
         const session = accept();
@@ -443,7 +442,7 @@ const gateway = {
   id: "jump-gateway",
   name: "Jump gateway",
   mcp_permissions: [],
-  // Hops do not need to be discoverable; only the target is addressed by MCP.
+
   mcp_enabled: false,
 };
 const configServers = [
@@ -472,7 +471,7 @@ const configServers = [
     name: "Wrong fingerprint",
     fingerprint: "SHA256:wrong",
   },
-  // One hop: secondary -> gateway. Two hops: target -> secondary -> gateway.
+
   gateway,
   {
     ...configServer,
@@ -1513,8 +1512,7 @@ try {
       { onprogress: (p) => notifications.push(p) },
     );
     check("Timeout handoff is a successful tool result", !result.isError);
-    // Foreground exec handoff intentionally returns a text-only result with
-    // the retained job id; output and cursors are read through job.read.
+
     const handoffText = result.content[0].text;
     const jobId = handoffText.match(
       /Command still running: (job_[^\s.]+)/,
@@ -1889,9 +1887,6 @@ try {
   }
   check("MCP SDK rejects unauthorized connection", denied);
 
-  // Real SSH sessions through one and two upstream hops. The fixture forwards
-  // direct-tcpip channels to itself, so every hop is authenticated and its
-  // host key verified exactly like a direct connection.
   const singleHop = await call("read_file", {
     server_id: "jump-secondary",
     path: "/workspace/hello.txt",

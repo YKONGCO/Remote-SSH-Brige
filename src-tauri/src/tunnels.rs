@@ -271,10 +271,13 @@ pub fn operate(
 }
 
 fn still_allowed(state: &AppState, server: &Server, source: &str) -> bool {
+    // Only SSH-affecting changes invalidate an existing tunnel. Display fields
+    // (name, group, color, remarks) and unrelated settings/permission changes
+    // must not tear it down; terminal permissions only affect terminal.
     !state.settings.lock().unwrap().remote_read_only
         && state.server(&server.id).is_ok_and(|current| {
             current.enabled
-                && serde_json::to_value(&current).ok() == serde_json::to_value(server).ok()
+                && crate::ssh::connection_unchanged(&current, server)
                 && (source != "mcp" || current.permits_mcp("port_forward_open"))
         })
 }
@@ -296,9 +299,9 @@ fn run_listener(
             break;
         }
         let settings = state.settings.lock().unwrap().clone();
-        // Resolve a fresh path for every accepted connection: a captured route
-        // may have been invalidated by a configuration change.
+
         let fresh_route = state.route(&server.id);
+        let session_pool = state.clone();
         drop(state);
         let route = match fresh_route {
             Ok(route) => route,
@@ -316,10 +319,10 @@ fn run_listener(
                     ));
                     continue;
                 }
-                // Port-forward sessions bypass the pool, so they must hold a
-                // global physical-connection permit for their whole lifetime.
-                let permit = match crate::ssh::acquire_active_connection(
+
+                let permit = match session_pool.sessions.acquire_permit(
                     Instant::now() + Duration::from_secs(5),
+                    Some(&|| tunnel.cancel.load(Ordering::SeqCst)),
                 ) {
                     Ok(permit) => permit,
                     Err(error) => {

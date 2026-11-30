@@ -104,8 +104,7 @@ impl TransferManager {
             }
         }
     }
-    /// Pauses every active transfer of one server, keeping checkpoint and
-    /// verification state so the user can resume after reconfiguration.
+
     pub fn pause_server(&self, server_id: &str) {
         for h in self.items.lock().unwrap().values() {
             if h.snapshot().server_id != server_id {

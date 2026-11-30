@@ -1,10 +1,8 @@
-//! Unified operation entry point shared by MCP and Tauri.
-
 use crate::{
     model::{Operation, RuntimeSettings, Server},
     state::AppState,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -29,21 +27,30 @@ pub async fn execute_with_progress(
         let start = std::time::Instant::now();
         let result = state.transfers.operate(&state, &op, source).await;
         if source == "mcp" {
-            state.log(
-                &state.server(&op.server_id)?,
-                source,
-                &op,
-                &result,
-                start.elapsed().as_millis() as u64,
-            )?;
+            // Audit is recorded separately; an audit write failure must not
+            // override the real operation result.
+            let server = state.server(&op.server_id);
+            let audit_result = match &server {
+                Ok(server) => state.log(
+                    server,
+                    source,
+                    &op,
+                    &result,
+                    start.elapsed().as_millis() as u64,
+                ),
+                Err(error) => Err(anyhow::anyhow!(error.to_string())),
+            };
+            if let Err(error) = audit_result {
+                eprintln!("Audit write failed for transfer: {error:#}");
+            }
         }
         return result;
     }
     let start = std::time::Instant::now();
-    let server = state.server(&op.server_id)?;
     if op.kind == "exec" {
-        return execute_exec(state, server, op, source, progress, start).await;
+        return execute_exec(state, op, source, progress, start).await;
     }
+    let server = state.server(&op.server_id)?;
     tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<Value> {
             let file_lock = if crate::files::mutates(&op.kind) {
@@ -74,9 +81,18 @@ pub async fn execute_with_progress(
                 let mut attempts = 0;
                 loop {
                     let route = state.route(&live.id)?;
+                    // Synchronization boundary: re-confirm server state,
+                    // connection version, permission, policy and cancellation
+                    // before committing the remote file operation.
+                    revalidate_commit(&state, &op, source, &route)?;
                     let mut lease = state
                         .sessions
-                        .acquire(&route, &settings, crate::ssh::pool::Purpose::File)
+                        .acquire_with_cancel(
+                            &route,
+                            &settings,
+                            crate::ssh::pool::Purpose::File,
+                            Some(&|| cancelled(&state)),
+                        )
                         .map_err(|error| crate::error::with_stage(error, "connection"))?;
                     let result = crate::files::operate_with_session(
                         &live,
@@ -111,19 +127,22 @@ pub async fn execute_with_progress(
                 }
             } else {
                 let route = state.route(&live.id)?;
+                revalidate_commit(&state, &op, source, &route)?;
                 crate::files::operate_with_route(&route, &op, &settings)
             }
         })();
         if source == "mcp" {
-            state
-                .log(
-                    &server,
-                    source,
-                    &op,
-                    &result,
-                    start.elapsed().as_millis() as u64,
-                )
-                .context("Operation processed, but audit write failed; check the data directory")?;
+            // Audit is recorded separately; an audit write failure must not
+            // override the real operation result.
+            if let Err(error) = state.log(
+                &server,
+                source,
+                &op,
+                &result,
+                start.elapsed().as_millis() as u64,
+            ) {
+                eprintln!("Audit write failed after operation: {error:#}");
+            }
         }
         result
     })
@@ -132,21 +151,22 @@ pub async fn execute_with_progress(
 
 async fn execute_exec(
     state: Arc<AppState>,
-    server: Server,
     op: Operation,
     source: &'static str,
     progress: crate::jobs::Progress,
     start: std::time::Instant,
 ) -> Result<Value> {
+    // Permission checks and SSH path resolution use one consistent server
+    // snapshot.
+    let (server, route) = match state.route_and_server(&op.server_id) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let server = state.server(&op.server_id).unwrap_or_default();
+            return exec_failure(&state, &server, &op, source, start, error);
+        }
+    };
     let mut settings = match validate_operation(&state, &server, &op, source) {
         Ok(settings) => settings,
-        Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-    };
-    // Capture the target path once. Approval validation and command execution
-    // must use the same snapshot; re-resolving later could run an approved
-    // command against a different host or jump chain.
-    let route = match state.route(&server.id) {
-        Ok(route) => route,
         Err(error) => return exec_failure(&state, &server, &op, source, start, error),
     };
     let assessment = crate::security::policy::assess(&op.command, &settings);
@@ -307,8 +327,6 @@ async fn execute_exec(
             .ok()
             .is_some_and(|value| value.get("job_id").is_some());
         if source == "mcp" && !handed_off {
-            // The remote operation already happened. Never turn a successful
-            // execution into an error just because audit persistence failed.
             if let Err(error) = state.log(
                 &server,
                 source,
@@ -347,7 +365,7 @@ fn exec_failure(
     result
 }
 
-fn validate_operation(
+pub(crate) fn validate_operation(
     state: &AppState,
     server: &Server,
     op: &Operation,
@@ -447,4 +465,54 @@ fn validate_operation(
     crate::security::check(&settings, op, source)
         .map_err(|e| crate::error::with_stage(e, "policy"))?;
     Ok(settings)
+}
+
+/// Whether the operation is cancelled (existing cancellation mechanism).
+pub(crate) fn cancelled(state: &AppState) -> bool {
+    state
+        .cancel
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+}
+
+/// Synchronization boundary before committing a remote operation.
+///
+/// Re-confirm, against the live configuration, that the server still exists and
+/// is enabled, that the connection version is unchanged (`route` is current and
+/// its connection identity matches), that the operation permission is still
+/// granted, that security policy still allows it, and that cancellation is not
+/// requested. Permission changes acquire the `config` lock and bump the
+/// connection revision under the same lock before releasing it; this re-check
+/// runs afterwards, so any permission change ordered before this point is
+/// observed here. A permission change ordered after this point wins, and the
+/// connection-time `route.is_current()` re-check in the pool rejects it.
+pub(crate) fn revalidate_commit(
+    state: &AppState,
+    op: &Operation,
+    source: &str,
+    route: &crate::ssh::ConnectionRoute,
+) -> Result<()> {
+    let live = state.server(&op.server_id)?;
+    anyhow::ensure!(
+        route.is_current(),
+        crate::error::error(
+            "SOURCE_CHANGED",
+            "Server configuration changed before committing the operation"
+        )
+    );
+    anyhow::ensure!(
+        crate::ssh::connection_unchanged(route.target(), &live),
+        crate::error::error(
+            "SOURCE_CHANGED",
+            "SSH connection configuration changed before committing the operation"
+        )
+    );
+    validate_operation(state, &live, op, source)?;
+    anyhow::ensure!(
+        !cancelled(state),
+        crate::error::error("SSH_SESSION_BUSY", "Operation was cancelled before commit")
+    );
+    Ok(())
 }

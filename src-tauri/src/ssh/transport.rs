@@ -1,12 +1,5 @@
-// Shared relay primitives and jump-server transport for SSH sessions.
-
-//! Shared bidirectional copy primitives used by user port forwards and by the
-//! internal jump-server transport. The buffered pump handles non-blocking
-//! reads, partial writes, backpressure and EOF on both directions.
-
 use std::io::{self, Read, Write};
 
-/// Maximum bytes held in one direction before the writer catches up.
 pub const RELAY_BUFFER: usize = 32 * 1024;
 
 pub(crate) fn is_retryable(error: &io::Error) -> bool {
@@ -24,8 +17,6 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Reads at most [`RELAY_BUFFER`] bytes from `from` and writes as much of
-    /// the buffered data as `to` accepts. Returns the number of bytes written.
     pub fn pump(&mut self, from: &mut impl Read, to: &mut impl Write) -> io::Result<u64> {
         if self.offset == self.bytes.len() {
             self.bytes.clear();
@@ -63,9 +54,6 @@ impl Pending {
     }
 }
 
-/// One bidirectional relay between two streams (typically a TCP socket and an
-/// SSH channel). Each direction is pumped independently so a blocked writer in
-/// one direction cannot stall the other.
 #[derive(Default)]
 pub struct Relay {
     pub up: Pending,
@@ -150,8 +138,6 @@ use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket, RawSocket};
 
-/// Maximum number of concurrently established upstream sessions per jump
-/// server. This is an internal default; no user-facing setting is added.
 const MAX_JUMP_SESSIONS: usize = 16;
 #[cfg(test)]
 const PERMIT_WAIT: Duration = Duration::from_secs(30);
@@ -166,8 +152,6 @@ struct JumpLimiter {
 
 static JUMP_LIMITER: OnceLock<JumpLimiter> = OnceLock::new();
 
-/// All resource permits needed by one connection route, acquired together in a
-/// stable order so multi-hop connections cannot deadlock each other.
 #[derive(Debug)]
 pub(crate) struct JumpPermits {
     keys: Vec<String>,
@@ -222,8 +206,7 @@ pub(crate) fn acquire_jump_permits_with(
                 serde_json::json!({"max_jump_sessions": MAX_JUMP_SESSIONS}),
             ));
         }
-        // Check every hop before taking any slot: either the whole chain fits
-        // or nothing is reserved.
+
         if keys
             .iter()
             .all(|key| state.get(key).copied().unwrap_or(0) < MAX_JUMP_SESSIONS)
@@ -253,10 +236,10 @@ pub(crate) fn acquire_jump_permits_with(
 struct RelayState {
     cancel: AtomicBool,
     broken: AtomicBool,
-    /// Duplicate of the relay-side socket, used to unblock the worker on close.
+
     relay_socket: TcpStream,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Keeps the global jump-server permits alive with the whole chain.
+
     _permits: Arc<JumpPermits>,
     server_id: String,
     hop: usize,
@@ -290,8 +273,6 @@ impl Drop for RelayGuard {
         if worker.is_finished() {
             let _ = worker.join();
         } else {
-            // Never wait for a worker while the caller may still hold a pool
-            // lock: reap it on a detached thread instead.
             let _ = std::thread::Builder::new()
                 .name("jump-relay-reaper".into())
                 .spawn(move || {
@@ -301,8 +282,6 @@ impl Drop for RelayGuard {
     }
 }
 
-/// The socket handed to `ssh2::Session::set_tcp_stream`. It owns the relay
-/// guard, so dropping the target session tears down the whole upstream chain.
 pub(crate) struct JumpSocket {
     stream: TcpStream,
     _guard: RelayGuard,
@@ -328,9 +307,7 @@ impl AsRawSocket for JumpSocket {
     }
 }
 
-/// Creates a local connected socket pair and relays one end to `channel` on
-/// `upstream_session`. The returned socket is the other end, used by the next
-/// SSH session in the chain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn relay_channel(
     upstream_session: Session,
     mut channel: Channel,
@@ -338,6 +315,8 @@ pub(crate) fn relay_channel(
     io_timeout: Duration,
     server_id: String,
     hop: usize,
+    deadline: Instant,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<JumpSocket> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .context("Cannot create internal jump transport listener")?;
@@ -346,8 +325,12 @@ pub(crate) fn relay_channel(
         TcpStream::connect(address).context("Cannot connect to internal jump transport")?;
     let expected_peer = relay_socket.local_addr()?;
     listener.set_nonblocking(true)?;
-    let accept_deadline = Instant::now() + Duration::from_secs(5);
+    // Share the overall connection time budget; honour cancellation.
+    let accept_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
     let (session_socket, _) = loop {
+        if cancelled.is_some_and(|cancel| cancel()) {
+            return Err(anyhow::anyhow!("Connection attempt was cancelled"));
+        }
         match listener.accept() {
             Ok(pair) if pair.1 == expected_peer => break pair,
             Ok((unexpected, _)) => {
@@ -364,7 +347,7 @@ pub(crate) fn relay_channel(
             Err(error) => return Err(error.into()),
         }
     };
-    // Only the established sockets remain; the listener is closed immediately.
+
     drop(listener);
     relay_socket.set_nodelay(true)?;
     session_socket.set_nodelay(true)?;
@@ -430,8 +413,7 @@ fn run_relay(
         if relay.up_done() && !sent_eof {
             match channel.send_eof() {
                 Ok(()) => sent_eof = true,
-                // Session(-37) is libssh2's EAGAIN: retry on the next tick
-                // instead of pretending the EOF was delivered.
+
                 Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
                 Err(error) => {
                     state.record_error(error.to_string());
@@ -447,8 +429,6 @@ fn run_relay(
             break;
         }
         if keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            // A non-blocking keepalive can fail transiently (EAGAIN); the pump
-            // below still detects a real disconnect through EOF or I/O errors.
             let _ = session.keepalive_send();
             keepalive = Instant::now();
         }
@@ -472,13 +452,10 @@ fn run_relay(
             }
         }
     }
-    // Dropping `session` here releases the upstream jump session and, through
-    // its own transport, any further upstream chain.
+
     drop(session);
 }
 
-/// Ensures a jump server is usable before it is used as a transport: it must be
-/// enabled and must already have a trusted host fingerprint configured.
 pub(crate) fn validate_jump_server(server: &crate::model::Server, hop: usize) -> Result<()> {
     if !server.enabled {
         return Err(crate::ssh::jump_error(
@@ -503,7 +480,6 @@ pub(crate) fn validate_jump_server(server: &crate::model::Server, hop: usize) ->
     Ok(())
 }
 
-/// Snapshot of jump-server resource usage for connection diagnostics.
 pub(crate) fn diagnostics() -> serde_json::Value {
     let active = JUMP_LIMITER
         .get()

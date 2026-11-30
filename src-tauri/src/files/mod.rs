@@ -685,8 +685,6 @@ pub fn prepare_operation(op: &Operation, settings: &RuntimeSettings) -> Result<O
     }
 }
 
-/// Direct-only entry point. Callers that hold a server with a jump path must
-/// resolve the full route through `AppState::route` instead of bypassing it.
 pub fn operate_with_settings(
     server: &Server,
     op: &Operation,
