@@ -153,7 +153,7 @@ pub(crate) fn jump_error(
             object.insert(key.clone(), value.clone());
         }
     }
-    crate::operation_error::error_with_details(code, message, details)
+    crate::error::error_with_details(code, message, details)
 }
 
 /// Resolves the full connection path for `target_id` using a snapshot of all
@@ -181,7 +181,7 @@ pub fn resolve_route(servers: &[Server], target_id: &str) -> Result<ConnectionRo
         }
         let Some(server) = servers.iter().find(|s| s.id == id).cloned() else {
             if chain.is_empty() {
-                return Err(crate::operation_error::error_with_details(
+                return Err(crate::error::error_with_details(
                     "SERVER_NOT_FOUND",
                     "Server not found; use a server_id from list_servers",
                     json!({"field":"server_id","server_id":id}),
@@ -223,7 +223,7 @@ pub fn resolve_route(servers: &[Server], target_id: &str) -> Result<ConnectionRo
 pub fn validate_config(servers: &[Server]) -> Result<()> {
     for server in servers {
         resolve_route(servers, &server.id)
-            .map_err(|error| crate::operation_error::with_stage(error, "validation"))?;
+            .map_err(|error| crate::error::with_stage(error, "validation"))?;
     }
     Ok(())
 }
@@ -310,12 +310,9 @@ mod tests {
     fn missing_jump_server_is_rejected() {
         let servers = vec![server("target", Some("missing"))];
         let error = resolve_route(&servers, "target").unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "SSH_JUMP_NOT_FOUND"
-        );
+        assert_eq!(crate::error::error_code(&error), "SSH_JUMP_NOT_FOUND");
         let details = error
-            .downcast_ref::<crate::operation_error::OperationError>()
+            .downcast_ref::<crate::error::OperationError>()
             .unwrap()
             .details
             .as_ref()
@@ -331,11 +328,11 @@ mod tests {
             server("c", Some("b")),
         ];
         assert_eq!(
-            crate::operation_error::error_code(&resolve_route(&servers, "a").unwrap_err()),
+            crate::error::error_code(&resolve_route(&servers, "a").unwrap_err()),
             "SSH_JUMP_CYCLE"
         );
         assert_eq!(
-            crate::operation_error::error_code(&resolve_route(&servers, "b").unwrap_err()),
+            crate::error::error_code(&resolve_route(&servers, "b").unwrap_err()),
             "SSH_JUMP_CYCLE"
         );
     }
@@ -350,10 +347,7 @@ mod tests {
             server("target", Some("d")),
         ];
         let error = resolve_route(&servers, "target").unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "SSH_JUMP_DEPTH_EXCEEDED"
-        );
+        assert_eq!(crate::error::error_code(&error), "SSH_JUMP_DEPTH_EXCEEDED");
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub fn server(state: &AppState, id: &str) -> Result<Server> {
         .find(|s| s.id == id)
         .cloned()
         .ok_or_else(|| {
-            crate::operation_error::error_with_details(
+            crate::error::error_with_details(
                 "SERVER_NOT_FOUND",
                 "Server not found; use a server_id from list_servers",
                 json!({"field":"server_id","server_id":id}),

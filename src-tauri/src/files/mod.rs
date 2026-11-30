@@ -16,7 +16,7 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-pub use crate::operation_error::{
+pub use crate::error::{
     error, error_code, error_message, error_response, error_with_details, with_stage, ErrorStage,
     OperationError as FileError,
 };
@@ -520,7 +520,7 @@ pub(crate) fn remote_path(
         || value.contains('\\')
         || value.split('/').any(|p| p == "..")
     {
-        return Err(crate::operation_error::error_with_details(
+        return Err(crate::error::error_with_details(
             "INVALID_ARGUMENT",
             "path must be an absolute POSIX path without NUL, .. or backslashes",
             json!({"field":"path","path":value}),
@@ -540,7 +540,7 @@ pub(crate) fn remote_path(
             sftp.realpath(path.parent().context("Invalid path")?)
                 .map_err(|e| {
                     if e.code() == ssh2::ErrorCode::SFTP(2) {
-                        crate::operation_error::error(
+                        crate::error::error(
                             "PARENT_NOT_FOUND",
                             "Parent directory does not exist; use write_file with create_parents=true or create it first",
                         )
@@ -553,7 +553,7 @@ pub(crate) fn remote_path(
         Err(e) => return Err(e.into()),
     };
     if resolved != root && !resolved.starts_with(&root) {
-        return Err(crate::operation_error::error_with_details(
+        return Err(crate::error::error_with_details(
             "PATH_OUTSIDE_ROOT",
             "Path is outside the allowed file root",
             json!({"field":"path","path":value,"resolved_path":resolved,"allowed_root":root}),
@@ -568,7 +568,7 @@ pub(crate) fn create_parent_directories(sftp: &Sftp, server: &Server, value: &st
         || value.split('/').any(|p| p == "..")
         || value.ends_with('/')
     {
-        return Err(crate::operation_error::error_with_details(
+        return Err(crate::error::error_with_details(
             "INVALID_ARGUMENT",
             "path must be an absolute file path without .., NUL or backslashes",
             json!({"field":"path","path":value}),
@@ -596,7 +596,7 @@ pub(crate) fn create_parent_directories(sftp: &Sftp, server: &Server, value: &st
     }
     let resolved = remote_path(sftp, server, &ancestor.to_string_lossy(), false)?;
     if !sftp.stat(&resolved)?.is_dir() {
-        return Err(crate::operation_error::error_with_details(
+        return Err(crate::error::error_with_details(
             "NOT_A_DIRECTORY",
             "A parent path is not a directory",
             json!({"path":ancestor}),
@@ -761,7 +761,7 @@ pub fn operate_with_session(
         let p = remote_path(&sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
         if !file.stat()?.is_file() {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "UNSUPPORTED_TEXT",
                 "Path is not a regular file",
             ));
@@ -780,7 +780,7 @@ pub fn operate_with_session(
         let p = remote_path(&sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
         if !file.stat()?.is_file() {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "UNSUPPORTED_TEXT",
                 "Path is not a regular file",
             ));
@@ -790,14 +790,13 @@ pub fn operate_with_session(
             .take(settings.transfer_limit("read_file") + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > settings.transfer_limit("read_file") {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "PAYLOAD_TOO_LARGE",
                 "Original file exceeds download limit",
             ));
         }
-        let original = std::str::from_utf8(&bytes).map_err(|_| {
-            crate::operation_error::error("UNSUPPORTED_TEXT", "Cannot edit non-UTF-8 text")
-        })?;
+        let original = std::str::from_utf8(&bytes)
+            .map_err(|_| crate::error::error("UNSUPPORTED_TEXT", "Cannot edit non-UTF-8 text"))?;
         let mut edit =
             crate::files::edit_text(original, edits, settings.transfer_limit("write_file"))?;
         atomic_write(
@@ -822,7 +821,7 @@ pub fn operate_with_session(
                             continue;
                         }
                         if scanned.len() >= crate::files::DIRECTORY_SCAN_LIMIT {
-                            return Err(crate::operation_error::error(
+                            return Err(crate::error::error(
                                 "DIRECTORY_SCAN_LIMIT",
                                 "Directory exceeds 10000 entries; choose a smaller directory",
                             ));
@@ -902,7 +901,7 @@ pub fn operate_with_session(
             if mode == WriteMode::Create {
                 match sftp.lstat(Path::new(&op.path)) {
                     Ok(_) => {
-                        return Err(crate::operation_error::error(
+                        return Err(crate::error::error(
                             "ALREADY_EXISTS",
                             "Create mode refuses existing targets, including symlinks",
                         ))
@@ -955,7 +954,7 @@ pub fn operate_with_session(
                             continue
                         }
                         Ok(_) => {
-                            return Err(crate::operation_error::error(
+                            return Err(crate::error::error(
                                 "DIRECTORY_NOT_EMPTY",
                                 "Only empty directories can be removed",
                             ))
@@ -976,7 +975,7 @@ pub fn operate_with_session(
             let p = destructive_path(&sftp, server, &op.path)?;
             let target = remote_path(&sftp, server, &op.target, true)?;
             if sftp.lstat(&target).is_ok() {
-                return Err(crate::operation_error::error(
+                return Err(crate::error::error(
                     "ALREADY_EXISTS",
                     "Rename target already exists",
                 ));
@@ -1007,7 +1006,7 @@ impl crate::files::remove::FileSystem for SftpRemoval<'_> {
         } else if st.is_file() {
             crate::files::remove::Kind::File
         } else {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "UNSUPPORTED_FILE_TYPE",
                 "Safe deletion supports regular files, directories, and symlinks only",
             ));
@@ -1028,7 +1027,7 @@ impl crate::files::remove::FileSystem for SftpRemoval<'_> {
                         continue;
                     }
                     if names.len() >= limit {
-                        return Err(crate::operation_error::error(
+                        return Err(crate::error::error(
                             "REMOVE_LIMIT",
                             "Directory exceeds the deletion entry budget; no entries were deleted",
                         ));
@@ -1058,12 +1057,10 @@ impl crate::files::remove::FileSystem for SftpRemoval<'_> {
 
 fn mutation_result(result: std::result::Result<(), ssh2::Error>) -> Result<()> {
     result.map_err(|e| match e.code() {
-        ssh2::ErrorCode::Session(_) | ssh2::ErrorCode::SFTP(6 | 7) => {
-            crate::operation_error::error(
-                "COMMIT_STATUS_UNKNOWN",
-                "Connection failed during mutation; inspect the path before retrying",
-            )
-        }
+        ssh2::ErrorCode::Session(_) | ssh2::ErrorCode::SFTP(6 | 7) => crate::error::error(
+            "COMMIT_STATUS_UNKNOWN",
+            "Connection failed during mutation; inspect the path before retrying",
+        ),
         _ => e.into(),
     })
 }
@@ -1121,13 +1118,13 @@ pub(crate) fn commit_extension(
         receive(&mut channel)
     })()
     .map_err(|_| {
-        crate::operation_error::error(
+        crate::error::error(
             "COMMIT_STATUS_UNKNOWN",
             "Connection failed during commit; read back before retrying",
         )
     })?;
     if response.len() < 9 || response[0] != 101 || response[1..5] != [0, 0, 0, 1] {
-        return Err(crate::operation_error::error(
+        return Err(crate::error::error(
             "COMMIT_STATUS_UNKNOWN",
             "Invalid commit response; read back before retrying",
         ));
@@ -1137,7 +1134,7 @@ pub(crate) fn commit_extension(
         return Ok(());
     }
     if status == 8 {
-        return Err(crate::operation_error::error(
+        return Err(crate::error::error(
             if extension.starts_with("hardlink") {
                 "ATOMIC_CREATE_UNSUPPORTED"
             } else {
@@ -1147,12 +1144,12 @@ pub(crate) fn commit_extension(
         ));
     }
     if status == 11 {
-        return Err(crate::operation_error::error(
+        return Err(crate::error::error(
             "ALREADY_EXISTS",
             "Destination already exists",
         ));
     }
-    Err(crate::operation_error::error(
+    Err(crate::error::error(
         "COMMIT_FAILED",
         "SFTP server rejected atomic commit; destination was not replaced",
     ))
@@ -1189,13 +1186,13 @@ fn atomic_write_using(
     let existing = match sftp.stat(path) {
         Ok(st) => {
             if !st.is_file() {
-                return Err(crate::operation_error::error(
+                return Err(crate::error::error(
                     "INVALID_ARGUMENT",
                     "Destination must be a regular file",
                 ));
             }
             if mode == WriteMode::Create {
-                return Err(crate::operation_error::error(
+                return Err(crate::error::error(
                     "ALREADY_EXISTS",
                     "Destination already exists",
                 ));
@@ -1247,10 +1244,10 @@ fn atomic_write_using(
     let _ = sftp.unlink(&temp);
     if let Err(error) = result {
         if mode == WriteMode::Create
-            && crate::operation_error::error_code(&error) == "COMMIT_FAILED"
+            && crate::error::error_code(&error) == "COMMIT_FAILED"
             && sftp.lstat(path).is_ok()
         {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "ALREADY_EXISTS",
                 "Destination was concurrently created; it was not replaced",
             ));

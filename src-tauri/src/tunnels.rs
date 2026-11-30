@@ -303,8 +303,7 @@ fn run_listener(
         let route = match fresh_route {
             Ok(route) => route,
             Err(error) => {
-                tunnel.info.lock().unwrap().error =
-                    Some(crate::operation_error::error_message(&error));
+                tunnel.info.lock().unwrap().error = Some(crate::error::error_message(&error));
                 break;
             }
         };
@@ -335,7 +334,7 @@ fn run_listener(
                         info.connections -= 1;
                         if let Err(e) = result {
                             if !t.cancel.load(Ordering::SeqCst) {
-                                info.error = Some(crate::operation_error::error_message(&e));
+                                info.error = Some(crate::error::error_message(&e));
                             }
                         }
                     }) {
@@ -344,7 +343,7 @@ fn run_listener(
                         tunnel.sockets.lock().unwrap().remove(&cleanup_id);
                         let mut info = tunnel.info.lock().unwrap();
                         info.connections -= 1;
-                        info.error = Some(crate::operation_error::error_message(&e.into()));
+                        info.error = Some(crate::error::error_message(&e.into()));
                     }
                 }
             }
@@ -352,8 +351,7 @@ fn run_listener(
                 std::thread::sleep(Duration::from_millis(25))
             }
             Err(e) => {
-                tunnel.info.lock().unwrap().error =
-                    Some(crate::operation_error::error_message(&e.into()));
+                tunnel.info.lock().unwrap().error = Some(crate::error::error_message(&e.into()));
                 break;
             }
         }

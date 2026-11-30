@@ -255,7 +255,7 @@ impl SessionPool {
     }
 
     fn stale_error() -> anyhow::Error {
-        crate::operation_error::error(
+        crate::error::error(
             "SOURCE_CHANGED",
             "Server configuration changed before the connection was ready",
         )
@@ -434,7 +434,7 @@ impl SessionPool {
                     drop(state);
                     channel_failures += 1;
                     if channel_failures > 2 || Instant::now() >= deadline {
-                        return Err(crate::operation_error::error(
+                        return Err(crate::error::error(
                             "SSH_CHANNEL_FAILED",
                             "No healthy SSH session could be reused",
                         ));
@@ -498,7 +498,7 @@ impl SessionPool {
                         }
                         Err(error) => {
                             state.counters.failed += 1;
-                            state.last_error = Some(crate::operation_error::error_message(&error));
+                            state.last_error = Some(crate::error::error_message(&error));
                             pool.changed.notify_all();
                             return Err(if cancelled.is_some_and(|cancel| cancel()) {
                                 Self::cancelled_error()
@@ -529,23 +529,23 @@ impl SessionPool {
     }
 
     fn cancelled_error() -> anyhow::Error {
-        crate::operation_error::error("TERMINAL_CANCELLED", "Terminal creation was cancelled")
+        crate::error::error("TERMINAL_CANCELLED", "Terminal creation was cancelled")
     }
 
     fn busy_error(purpose: Purpose, state: &PoolState) -> anyhow::Error {
         match purpose {
             Purpose::Terminal if state.terminals + state.terminal_connecting >= 1 => {
-                crate::operation_error::error(
+                crate::error::error(
                     "TERMINAL_LIMIT",
                     "Terminal connection limit reached; close an unused session",
                 )
             }
-            Purpose::File => crate::operation_error::error_with_details(
+            Purpose::File => crate::error::error_with_details(
                 "SSH_SESSION_BUSY",
                 "Too many concurrent file operations; retry later",
                 json!({"active": state.file_active, "limit": FILE_OPERATION_LIMIT}),
             ),
-            _ => crate::operation_error::error_with_details(
+            _ => crate::error::error_with_details(
                 "SSH_SESSION_BUSY",
                 "No SSH session became available; retry after a running command finishes",
                 json!({
@@ -738,7 +738,7 @@ fn connect_with_retry(
                 if cancelled.is_some_and(|cancel| cancel()) {
                     return Err(SessionPool::cancelled_error());
                 }
-                if attempt >= retries || !crate::operation_error::retryable(&error) {
+                if attempt >= retries || !crate::error::retryable(&error) {
                     return Err(error.context("Cannot establish SSH session"));
                 }
                 attempt += 1;

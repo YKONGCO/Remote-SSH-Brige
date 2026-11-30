@@ -6,8 +6,8 @@ mod task;
 
 use crate::transfer::scheduler::{RunPermit, TransferScheduler};
 use crate::{
+    error::error,
     model::{Operation, RuntimeSettings, Server},
-    operation_error::error,
     state::AppState,
 };
 use anyhow::{Context, Result};
@@ -225,9 +225,9 @@ impl Handle {
         }
     }
     pub(crate) fn failure(&self, error: &anyhow::Error) {
-        let code = crate::operation_error::error_code(error);
+        let code = crate::error::error_code(error);
         let category = failure_category(code);
-        let stage = crate::operation_error::error_response(error, &Operation::default())["stage"]
+        let stage = crate::error::error_response(error, &Operation::default())["stage"]
             .as_str()
             .unwrap_or("execution")
             .to_string();
@@ -354,9 +354,9 @@ fn terminal(status: &str) -> bool {
 }
 
 pub(crate) fn transfer_error_response(error: &anyhow::Error, op: &Operation) -> Value {
-    let mut response = crate::operation_error::error_response(error, op);
+    let mut response = crate::error::error_response(error, op);
     let code = response["code"].as_str().unwrap_or("").to_string();
-    response["retryable"] = json!(crate::operation_error::retryable(error));
+    response["retryable"] = json!(crate::error::retryable(error));
     response["reconnect_required"] =
         json!(matches!(failure_category(&code), "connection" | "network"));
     response["recovery"] = json!(match failure_category(&code) {
@@ -1000,7 +1000,7 @@ impl TransferManager {
                         Err(error) => failed.push(json!({
                             "transfer_id":handle.snapshot().transfer_id,
                             "remote_path":handle.snapshot().remote_path,
-                            "error":crate::operation_error::error_response(&error, op),
+                            "error":crate::error::error_response(&error, op),
                         })),
                     }
                 }
@@ -1052,7 +1052,7 @@ fn authorize(server: &Server, op: &Operation, source: &str) -> Result<()> {
             required.push("transfer");
         }
         crate::files::require_mcp_permissions(server, &required)
-            .map_err(|e| crate::operation_error::with_stage(e, "authorization"))?;
+            .map_err(|e| crate::error::with_stage(e, "authorization"))?;
     }
     Ok(())
 }
@@ -1623,10 +1623,7 @@ mod tests {
         let mut output = CountWriter::default();
         let error =
             copy_file(&mut std::io::repeat(0).take(10), &mut output, 10, 10, &h).unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "TRANSFER_CANCELLED"
-        );
+        assert_eq!(crate::error::error_code(&error), "TRANSFER_CANCELLED");
         assert_eq!(output.count, 0);
         assert!(h.begin_commit().is_err());
         h.complete(&Err(anyhow::anyhow!("network error after cancellation")));

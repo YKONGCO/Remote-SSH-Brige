@@ -388,7 +388,7 @@ async fn start_inner(
                 results.push(json!({"transfer_id":task["transfer_id"],"status":task["status"],"remote_path":task["remote_path"]}))
             }
             Err(error) => {
-                results.push(json!({"remote_path":remote_path,"error":crate::operation_error::error_response(&error,&op)}));
+                results.push(json!({"remote_path":remote_path,"error":crate::error::error_response(&error,&op)}));
                 if options.on_error == BatchErrorPolicy::FailFast {
                     stopped = true;
                 }

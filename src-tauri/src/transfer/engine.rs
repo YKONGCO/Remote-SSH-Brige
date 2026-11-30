@@ -1,6 +1,6 @@
 use crate::{
+    error::{error, error_code},
     model::{Operation, RuntimeSettings, Server},
-    operation_error::{error, error_code},
     state::AppState,
     transfer::checkpoint::{
         block_hash, digest_reader, hash_local, local_identity, source_identity, verify_prefix,
@@ -338,7 +338,7 @@ pub(crate) fn transfer(
     let mut lease = state
         .sessions
         .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)
-        .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
+        .map_err(|error| crate::error::with_stage(error, "connection"))?;
     h.session_reused(lease.reused());
     let outcome = transfer_with_session(
         state,
@@ -775,7 +775,7 @@ mod tests {
     fn permanent_failures_are_never_retried() {
         let full: anyhow::Error = std::io::Error::from(std::io::ErrorKind::StorageFull).into();
         assert_eq!(error_code(&full), "NO_SPACE");
-        assert!(!crate::operation_error::retryable(&full));
+        assert!(!crate::error::retryable(&full));
         for code in [
             "SOURCE_CHANGED",
             "NO_SPACE",
@@ -784,15 +784,9 @@ mod tests {
             "SSH_HOST_KEY_CHANGED",
             "TRANSFER_CANCELLED",
         ] {
-            assert!(!crate::operation_error::retryable(&error(
-                code,
-                "permanent"
-            )));
+            assert!(!crate::error::retryable(&error(code, "permanent")));
         }
-        assert!(crate::operation_error::retryable(&error(
-            "IO_TIMEOUT",
-            "temporary"
-        )));
+        assert!(crate::error::retryable(&error("IO_TIMEOUT", "temporary")));
     }
 }
 

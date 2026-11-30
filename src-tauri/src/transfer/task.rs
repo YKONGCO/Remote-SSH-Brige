@@ -426,7 +426,7 @@ async fn run_task(state: Arc<AppState>, h: Arc<Handle>, source: &'static str) ->
             Ok(value) => return Ok(value),
             Err(error) => {
                 let current = state.settings.lock().unwrap().transfers.clone();
-                if !crate::operation_error::retryable(&error)
+                if !crate::error::retryable(&error)
                     || attempt >= current.max_retries
                     || h.control.load(Ordering::Acquire) != 0
                 {
@@ -435,7 +435,7 @@ async fn run_task(state: Arc<AppState>, h: Arc<Handle>, source: &'static str) ->
                 }
                 attempt += 1;
                 if matches!(
-                    failure_category(crate::operation_error::error_code(&error)),
+                    failure_category(crate::error::error_code(&error)),
                     "network" | "connection"
                 ) {
                     h.window.lock().unwrap().failure(true);

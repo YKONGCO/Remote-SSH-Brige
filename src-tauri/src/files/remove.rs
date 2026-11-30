@@ -1,4 +1,4 @@
-use crate::operation_error::{error, error_code, error_with_details};
+use crate::error::{error, error_code, error_with_details};
 use anyhow::Result;
 use serde_json::{json, Value};
 
@@ -242,7 +242,7 @@ pub fn remove(
                 return Err(error_with_details(
                     code,
                     "Deletion stopped; inspect the failed path before retrying",
-                    json!({"failed_path":entry.path,"removed_entries":removed,"partial":removed>0 || code=="COMMIT_STATUS_UNKNOWN","outcome_unknown":code=="COMMIT_STATUS_UNKNOWN","reason":crate::operation_error::error_message(&e)}),
+                    json!({"failed_path":entry.path,"removed_entries":removed,"partial":removed>0 || code=="COMMIT_STATUS_UNKNOWN","outcome_unknown":code=="COMMIT_STATUS_UNKNOWN","reason":crate::error::error_message(&e)}),
                 ));
             }
         }

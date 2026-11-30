@@ -1,6 +1,6 @@
-mod audit_input;
+pub mod audit;
 pub mod clients;
-pub mod command_policy;
+
 pub mod config;
 
 pub mod database;
@@ -9,11 +9,12 @@ pub mod files;
 
 pub mod jobs;
 
+pub mod error;
 pub mod mcp;
 mod mcp_args;
 mod mcp_response;
 pub mod model;
-pub mod operation_error;
+pub mod operation;
 
 pub mod security;
 pub mod ssh;
@@ -429,7 +430,7 @@ mod desktop {
     }
     #[tauri::command]
     fn protected_rules() -> serde_json::Value {
-        serde_json::json!({"builtin": command_policy::builtin_rules()})
+        serde_json::json!({"builtin": security::policy::builtin_rules()})
     }
     #[tauri::command]
     fn list_jobs(state: Shared<'_>) -> serde_json::Value {

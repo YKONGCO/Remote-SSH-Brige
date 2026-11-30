@@ -242,7 +242,7 @@ impl TerminalHandle {
                 state => {
                     let reason = buffer.error.clone();
                     drop(buffer);
-                    return Err(crate::operation_error::error_with_details(
+                    return Err(crate::error::error_with_details(
                         "TERMINAL_OPEN_FAILED",
                         "Terminal failed to start",
                         json!({"state":state,"reason":reason}),
@@ -252,7 +252,7 @@ impl TerminalHandle {
             let now = Instant::now();
             if now >= deadline {
                 drop(buffer);
-                return Err(crate::operation_error::error_with_details(
+                return Err(crate::error::error_with_details(
                     "SSH_TIMEOUT",
                     "Terminal did not become ready in time",
                     json!({"state":TerminalState::Connecting}),
@@ -460,7 +460,7 @@ fn run_worker(
     let mut lease = match lease {
         Ok(lease) => lease,
         Err(error) => {
-            let message = crate::operation_error::error_message(&error);
+            let message = crate::error::error_message(&error);
             let final_state = handle.finish(
                 if cancelled() {
                     TerminalState::Closed
@@ -627,7 +627,7 @@ fn run_worker(
     let (outcome, error) = match (&result, running, was_cancelled) {
         (Err(_), _, true) => (TerminalState::Closed, None),
         (Err(error), true, false) => {
-            let message = crate::operation_error::error_message(error);
+            let message = crate::error::error_message(error);
             append(
                 &buffer,
                 &wake,
@@ -637,7 +637,7 @@ fn run_worker(
         }
         (Err(error), false, false) => (
             TerminalState::Failed,
-            Some(crate::operation_error::error_message(error)),
+            Some(crate::error::error_message(error)),
         ),
         (Ok(()), _, _) => (TerminalState::Closed, None),
     };

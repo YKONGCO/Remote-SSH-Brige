@@ -90,7 +90,7 @@ pub(crate) fn verify_prefix(
         if fast {
             source.read_exact(&mut other[..count])?;
             if block_hash(&other[..count]) != *hash {
-                return Err(crate::operation_error::error(
+                return Err(crate::error::error(
                     "SOURCE_CHANGED",
                     "Upload source content changed",
                 ));
@@ -173,7 +173,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(crate::operation_error::error_code(&error), "SOURCE_CHANGED");
+        assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
     }
 
     #[test]
@@ -209,7 +209,7 @@ mod tests {
             Some(CHUNK_BYTES as u64),
         )
         .unwrap_err();
-        assert_eq!(crate::operation_error::error_code(&error), "SOURCE_CHANGED");
+        assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
     }
 
     #[test]

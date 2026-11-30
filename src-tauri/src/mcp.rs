@@ -445,10 +445,7 @@ impl RemoteMcp {
             Ok(()) => crate::mcp_response::success(&op, &data),
             Err(error) => crate::mcp_response::failure(
                 &op,
-                &crate::operation_error::with_stage(
-                    error.context("Audit log write failed"),
-                    "audit",
-                ),
+                &crate::error::with_stage(error.context("Audit log write failed"), "audit"),
             ),
         }
     }

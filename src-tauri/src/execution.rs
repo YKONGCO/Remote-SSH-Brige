@@ -1,7 +1,7 @@
 use crate::{
+    error::error_with_details,
     jobs::{Job, Progress},
     model::{Operation, RuntimeSettings, Server},
-    operation_error::error_with_details,
     security::ApprovalView,
     ssh::{connect_route, ConnectionRoute},
     state::AppState,
@@ -255,7 +255,7 @@ pub fn execute(
                     false,
                     "disconnected",
                     None,
-                    Some(crate::operation_error::error_message(&error)),
+                    Some(crate::error::error_message(&error)),
                 ),
                 Err(_) => (
                     false,

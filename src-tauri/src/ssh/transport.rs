@@ -216,7 +216,7 @@ pub(crate) fn acquire_jump_permits_with(
             anyhow::bail!("Jump connection attempt was cancelled");
         }
         if Instant::now() >= deadline {
-            return Err(crate::operation_error::error_with_details(
+            return Err(crate::error::error_with_details(
                 "SSH_JUMP_RESOURCE_LIMIT",
                 "Timed out waiting for a jump server connection slot",
                 serde_json::json!({"max_jump_sessions": MAX_JUMP_SESSIONS}),
@@ -235,7 +235,7 @@ pub(crate) fn acquire_jump_permits_with(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(crate::operation_error::error_with_details(
+            return Err(crate::error::error_with_details(
                 "SSH_JUMP_RESOURCE_LIMIT",
                 "Too many connections are using a jump server; retry later",
                 serde_json::json!({"max_jump_sessions": MAX_JUMP_SESSIONS}),
@@ -567,10 +567,7 @@ mod jump_tests {
             held.push(acquire_jump_permits(&route).unwrap());
         }
         let error = acquire_jump_permits(&route).unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "SSH_JUMP_RESOURCE_LIMIT"
-        );
+        assert_eq!(crate::error::error_code(&error), "SSH_JUMP_RESOURCE_LIMIT");
         drop(held);
         assert!(acquire_jump_permits(&route).is_ok());
     }

@@ -96,7 +96,7 @@ fn acquire_global_connect(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(crate::operation_error::error_with_details(
+            return Err(crate::error::error_with_details(
                 "SSH_SESSION_BUSY",
                 "Too many SSH connections are being established; retry shortly",
                 json!({"active": limiter.active, "max_global_connects": MAX_GLOBAL_CONNECTS}),
@@ -107,7 +107,7 @@ fn acquire_global_connect(
             .unwrap();
         limiter = next;
         if timeout.timed_out() && Instant::now() >= deadline {
-            return Err(crate::operation_error::error_with_details(
+            return Err(crate::error::error_with_details(
                 "SSH_SESSION_BUSY",
                 "Too many SSH connections are being established; retry shortly",
                 json!({"active": limiter.active, "max_global_connects": MAX_GLOBAL_CONNECTS}),
@@ -164,7 +164,7 @@ pub(crate) fn connect_slot(server: &Server, deadline: Instant) -> Result<Connect
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "SSH_SESSION_BUSY",
                 "Too many concurrent SSH handshakes for this server",
             ));
@@ -175,7 +175,7 @@ pub(crate) fn connect_slot(server: &Server, deadline: Instant) -> Result<Connect
             .unwrap();
         state = next;
         if timeout.timed_out() && Instant::now() >= deadline {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "SSH_SESSION_BUSY",
                 "Too many concurrent SSH handshakes for this server",
             ));
@@ -267,7 +267,7 @@ fn connect_direct_transport(
     }
     stats.tcp_connect_ms = connect_start.elapsed().as_millis() as u64;
     let tcp = connection.ok_or_else(|| {
-        crate::operation_error::error_with_details(
+        crate::error::error_with_details(
             "SSH_CONNECT_FAILED",
             "Cannot connect to SSH server",
             json!({"host":server.host,"port":server.port,"attempts":failures}),
@@ -316,7 +316,7 @@ fn verify_host_key(session: &Session, server: &Server, is_jump: bool, hop: usize
                 json!({"actual_fingerprint": actual}),
             )
         } else {
-            crate::operation_error::error_with_details(
+            crate::error::error_with_details(
                 "SSH_HOST_UNTRUSTED",
                 "SSH host is not trusted; verify its fingerprint",
                 json!({"actual_fingerprint": actual}),
@@ -334,7 +334,7 @@ fn verify_host_key(session: &Session, server: &Server, is_jump: bool, hop: usize
                 json!({"actual_fingerprint": actual, "expected_fingerprint": server.fingerprint}),
             )
         } else {
-            crate::operation_error::error_with_details(
+            crate::error::error_with_details(
                 "SSH_HOST_KEY_MISMATCH",
                 "SSH host fingerprint mismatch; connection aborted",
                 json!({"actual_fingerprint": actual, "expected_fingerprint": server.fingerprint}),
@@ -390,7 +390,7 @@ fn authenticate_session(
                 server,
                 hop,
                 "authentication",
-                json!({"reason": crate::operation_error::error_message(&error)}),
+                json!({"reason": crate::error::error_message(&error)}),
             )
         } else {
             error
@@ -420,7 +420,7 @@ fn hop_connect_error(
     hop: usize,
 ) -> anyhow::Error {
     if !is_jump {
-        return crate::operation_error::with_stage(error, "connection");
+        return crate::error::with_stage(error, "connection");
     }
     jump_error(
         "SSH_JUMP_CONNECT_FAILED",
@@ -428,7 +428,7 @@ fn hop_connect_error(
         server,
         hop,
         "connection",
-        json!({"reason": crate::operation_error::error_message(&error)}),
+        json!({"reason": crate::error::error_message(&error)}),
     )
 }
 
@@ -439,7 +439,7 @@ enum TargetMode {
 }
 
 fn stale_route_error() -> anyhow::Error {
-    crate::operation_error::error(
+    crate::error::error(
         "SOURCE_CHANGED",
         "Server configuration changed before the connection was ready",
     )
@@ -461,7 +461,7 @@ fn connect_route_inner(
     // partial holder cannot wait forever for a later permit.
     let _global = acquire_global_connect(deadline, cancelled)?;
     let permits = transport::acquire_jump_permits_with(route, cancelled, deadline)
-        .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
+        .map_err(|error| crate::error::with_stage(error, "connection"))?;
     let servers = route.servers();
     let mut transport: Option<Transport> = None;
 
@@ -475,7 +475,7 @@ fn connect_route_inner(
         }
         let slot_start = Instant::now();
         let _slot = connect_slot(server, deadline)
-            .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
+            .map_err(|error| crate::error::with_stage(error, "connection"))?;
         stats.slot_wait_ms += slot_start.elapsed().as_millis() as u64;
 
         let mut handshake_stats = HandshakeStats::default();

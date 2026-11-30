@@ -1,6 +1,6 @@
 use crate::{
+    error::{error, error_with_details},
     model::Operation,
-    operation_error::{error, error_with_details},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
