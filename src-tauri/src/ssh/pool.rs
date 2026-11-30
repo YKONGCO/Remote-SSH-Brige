@@ -815,6 +815,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_foreground_lease_cannot_be_promoted_to_a_job() {
+        let pool = pool();
+        pool.state.lock().unwrap().foreground = 1;
+        let revision = ConnectionRevision::new();
+        revision.bump();
+        let lease = SessionLease {
+            core: Arc::new(LeaseCore {
+                pool: pool.clone(),
+                signature: "s1:0".into(),
+                revision,
+                revision_value: 0,
+                role: Mutex::new(LeaseRole::Foreground),
+                reused: false,
+                io_timeout_secs: 15,
+                stats: crate::ssh::ConnectionStats::default(),
+            }),
+            session: Some(Session::new().unwrap()),
+            released: false,
+        };
+        assert!(!lease.handle().promote_to_job());
+        let state = pool.state.lock().unwrap();
+        assert_eq!(state.foreground, 1);
+        assert_eq!(state.jobs, 0);
+    }
+
+    #[test]
     fn stale_route_is_rejected_before_connecting() {
         let manager = SessionPool::default();
         let revision = ConnectionRevision::new();

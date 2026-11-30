@@ -183,6 +183,30 @@ pub(crate) fn connect_slot(server: &Server, deadline: Instant) -> Result<Connect
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::Server,
+        ssh::{route::ConnectionRevision, ConnectionRoute},
+    };
+
+    #[test]
+    fn stale_route_is_rejected_before_connecting() {
+        let revision = ConnectionRevision::new();
+        let route = ConnectionRoute::new(vec![Server {
+            id: "stale".into(),
+            ..Default::default()
+        }])
+        .with_config(&HashMap::from([("stale".to_owned(), revision.clone())]));
+        revision.bump();
+        let error = connect_route(&route, &RuntimeSettings::default())
+            .err()
+            .expect("a stale route must be rejected");
+        assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ConnectionStats {
     pub slot_wait_ms: u64,

@@ -169,6 +169,12 @@ pub fn save_with_login_path(
     } else {
         next.servers.push(server.clone());
     }
+    // Every server needs a shared version token from the moment it is added.
+    // Without this, routes resolved for a new server would hold a private
+    // revision that later saves or deletion could not invalidate.
+    next.revisions
+        .entry(server.id.clone())
+        .or_insert_with(ConnectionRevision::new);
     // Validate the whole snapshot before persisting: the new jump path must
     // not leave this or any dependent server with an invalid route.
     crate::ssh::validate_config(&next.servers)?;
@@ -320,5 +326,33 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_a_server_invalidates_routes_resolved_before_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path().join("data")).unwrap();
+        let server = state
+            .save_server(
+                Server {
+                    name: "fixture".into(),
+                    host: "127.0.0.1".into(),
+                    username: "root".into(),
+                    auth: "agent".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let snapshot_route = route(&state, &server.id).unwrap();
+        assert!(snapshot_route.is_current());
+        remove(&state, &server.id).unwrap();
+        assert!(!snapshot_route.is_current());
+        assert!(route(&state, &server.id).is_err());
     }
 }
