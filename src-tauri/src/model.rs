@@ -44,7 +44,7 @@ pub struct RuntimeSettings {
     pub exec_timeout_to_job: bool,
     pub max_terminals: usize,
     pub advanced_mcp_tools: AdvancedMcpTools,
-    pub transfers: crate::transfers::TransferSettings,
+    pub transfers: crate::transfer::TransferSettings,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -94,7 +94,7 @@ impl Default for RuntimeSettings {
             exec_timeout_to_job: false,
             max_terminals: 32,
             advanced_mcp_tools: AdvancedMcpTools::default(),
-            transfers: crate::transfers::TransferSettings::default(),
+            transfers: crate::transfer::TransferSettings::default(),
         }
     }
 }
@@ -646,7 +646,7 @@ pub struct Operation {
     pub wait_secs: u64,
 
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub transfer_request: Option<crate::transfers::TransferSpec>,
+    pub transfer_request: Option<crate::transfer::TransferSpec>,
     pub transfer_id: String,
     pub transfer_action: String,
     pub priority: Option<i32>,

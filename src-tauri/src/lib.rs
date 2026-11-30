@@ -20,12 +20,8 @@ pub mod startup;
 pub mod state;
 
 pub mod terminal;
-pub(crate) mod transfer_checkpoint;
-pub(crate) mod transfer_engine;
-pub mod transfer_planner;
-pub(crate) mod transfer_scheduler;
-pub(crate) mod transfer_verifier;
-pub mod transfers;
+pub mod transfer;
+
 pub mod tunnels;
 
 #[cfg(feature = "desktop")]
@@ -163,7 +159,7 @@ mod desktop {
         let Some(destination) = save_destination(window, name).await? else {
             return Ok(None);
         };
-        let spec = transfers::TransferSpec {
+        let spec = transfer::TransferSpec {
             local_path: destination.to_string_lossy().into_owned(),
             remote_path: path,
             overwrite: true,
@@ -173,7 +169,7 @@ mod desktop {
             skip_existing: false,
             directory: false,
         };
-        transfers::start(
+        transfer::start(
             state.inner().clone(),
             model::Operation {
                 kind: "download_file".into(),
@@ -217,7 +213,7 @@ mod desktop {
         if name.contains(['/', '\\', '\0']) {
             return Err("Invalid file name".into());
         }
-        let spec = transfers::TransferSpec {
+        let spec = transfer::TransferSpec {
             local_path: local.to_string_lossy().into_owned(),
             remote_path: format!("{}/{}", remote_dir.trim_end_matches('/'), name),
             overwrite: false,
@@ -227,7 +223,7 @@ mod desktop {
             skip_existing: false,
             directory: false,
         };
-        transfers::start(
+        transfer::start(
             state.inner().clone(),
             model::Operation {
                 kind: "upload_file".into(),
@@ -256,19 +252,19 @@ mod desktop {
         paths: Vec<String>,
     ) -> Result<serde_json::Value, String> {
         let items =
-            transfer_planner::upload_items(&remote_dir, paths).map_err(|e| format!("{e:#}"))?;
-        let request = transfer_planner::TransferRequest {
+            transfer::planner::upload_items(&remote_dir, paths).map_err(|e| format!("{e:#}"))?;
+        let request = transfer::planner::TransferRequest {
             server_id,
             items,
             recursive: true,
             overwrite: false,
             skip_existing: true,
         };
-        let result = transfer_planner::start(
+        let result = transfer::planner::start(
             state.inner().clone(),
-            transfer_planner::Direction::Upload,
+            transfer::planner::Direction::Upload,
             request,
-            transfer_planner::StartOptions::default(),
+            transfer::planner::StartOptions::default(),
             "desktop",
         )
         .await
@@ -358,7 +354,7 @@ mod desktop {
             if name.contains(['\\', '/', '\0']) {
                 return Err("Invalid filename".into());
             }
-            items.push(transfer_planner::TransferItem {
+            items.push(transfer::planner::TransferItem {
                 local_path: if upload {
                     path.to_string_lossy().into_owned()
                 } else {
@@ -371,22 +367,22 @@ mod desktop {
                 },
             });
         }
-        let request = transfer_planner::TransferRequest {
+        let request = transfer::planner::TransferRequest {
             server_id,
             items,
             recursive: directory,
             overwrite: false,
             skip_existing: true,
         };
-        let result = transfer_planner::start(
+        let result = transfer::planner::start(
             state.inner().clone(),
             if upload {
-                transfer_planner::Direction::Upload
+                transfer::planner::Direction::Upload
             } else {
-                transfer_planner::Direction::Download
+                transfer::planner::Direction::Download
             },
             request,
-            transfer_planner::StartOptions::default(),
+            transfer::planner::StartOptions::default(),
             "desktop",
         )
         .await

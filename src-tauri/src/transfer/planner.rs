@@ -1,7 +1,7 @@
 use crate::{
     model::Operation,
     state::AppState,
-    transfers::{self, TransferSpec},
+    transfer::{self, TransferSpec},
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -197,7 +197,7 @@ fn plan(
                     "INVALID_ARGUMENT: Recursive upload does not follow symlinks"
                 );
                 spec.directory = metadata.is_dir();
-                transfers::local_path(&spec, true, settings, source)?;
+                transfer::local_path(&spec, true, settings, source)?;
                 if spec.directory {
                     directory_item = true;
                     anyhow::ensure!(
@@ -229,7 +229,7 @@ fn plan(
                     "INVALID_ARGUMENT: Recursive download does not follow symlinks"
                 );
                 spec.directory = metadata.is_dir();
-                transfers::local_path(&spec, false, settings, source)?;
+                transfer::local_path(&spec, false, settings, source)?;
                 if spec.directory {
                     directory_item = true;
                     anyhow::ensure!(
@@ -285,7 +285,7 @@ fn plan(
         let healthy = result
             .as_ref()
             .err()
-            .is_none_or(|error| !crate::transfer_engine::session_unhealthy(error));
+            .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
         lease.release(healthy);
     }
     result
@@ -360,7 +360,7 @@ async fn start_inner(
             transfer_request: Some(spec),
             ..Default::default()
         };
-        return transfers::start(state, op, source).await;
+        return transfer::start(state, op, source).await;
     }
     let group = uuid::Uuid::new_v4().to_string();
     state.transfers.register_group(&group, options.on_error);
@@ -383,7 +383,7 @@ async fn start_inner(
             transfer_request: Some(spec),
             ..Default::default()
         };
-        match transfers::start(state.clone(), op.clone(), source).await {
+        match transfer::start(state.clone(), op.clone(), source).await {
             Ok(task) => {
                 results.push(json!({"transfer_id":task["transfer_id"],"status":task["status"],"remote_path":task["remote_path"]}))
             }

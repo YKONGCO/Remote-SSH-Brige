@@ -1,3 +1,4 @@
+use super::*;
 
 impl Handle {
     pub(crate) fn validate_server(&self, server: &Server) -> Result<()> {
@@ -264,7 +265,7 @@ impl TransferManager {
         Ok(())
     }
 
-    async fn control_task(
+    pub(crate) async fn control_task(
         &self,
         state: &Arc<AppState>,
         op: &Operation,
@@ -318,7 +319,7 @@ impl TransferManager {
                         && (terminal(&h.snapshot().status) || h.snapshot().status == "paused"),
                     "Stop the transfer before cleanup"
                 );
-                crate::transfer_engine::cleanup(state, h, source).await?;
+                crate::transfer::engine::cleanup(state, h, source).await?;
                 let id = h.snapshot().transfer_id;
                 self.scheduler.cancel(&id);
                 state.database.lock().unwrap().delete_transfer(&id)?;
@@ -330,7 +331,7 @@ impl TransferManager {
     }
 }
 
-fn destination_key(server: Option<&Server>, op: &Operation) -> String {
+pub(crate) fn destination_key(server: Option<&Server>, op: &Operation) -> String {
     if op.kind == "upload_file" {
         let identity = server
             .map(|s| format!("{}:{}:{}", s.host, s.port, s.username))
@@ -348,7 +349,7 @@ fn destination_key(server: Option<&Server>, op: &Operation) -> String {
     }
 }
 
-fn spawn_worker(state: Arc<AppState>, h: Arc<Handle>) {
+pub(crate) fn spawn_worker(state: Arc<AppState>, h: Arc<Handle>) {
     tokio::spawn(async move {
         let op = h.operation.lock().unwrap().clone();
         let source = if *h.origin.lock().unwrap() == "mcp" {
@@ -360,9 +361,7 @@ fn spawn_worker(state: Arc<AppState>, h: Arc<Handle>) {
         h.complete(&result);
         h.worker_active.store(false, Ordering::Release);
         if let Some(group) = h.snapshot().group_id {
-            state
-                .transfers
-                .group_terminal(&group, &h.snapshot().status);
+            state.transfers.group_terminal(&group, &h.snapshot().status);
         }
         if let Ok(server) = state.server(&op.server_id) {
             let value = serde_json::to_value(h.snapshot()).unwrap_or_default();
@@ -450,7 +449,7 @@ async fn run_task(state: Arc<AppState>, h: Arc<Handle>, source: &'static str) ->
                     s.status = "retrying".into();
                     s.phase = "retry_wait".into();
                     s.retry_count = attempt;
-                    s.error = Some(crate::transfers::transfer_error_response(&error, &op));
+                    s.error = Some(crate::transfer::transfer_error_response(&error, &op));
                     s.next_retry_at = Some(
                         (chrono::Utc::now()
                             + chrono::Duration::milliseconds(delay.as_millis() as i64))
@@ -479,12 +478,7 @@ async fn attempt_transfer(
     resolved: std::path::PathBuf,
     source: &'static str,
 ) -> Result<Value> {
-    let idle = state
-        .settings
-        .lock()
-        .unwrap()
-        .transfers
-        .idle_timeout_secs;
+    let idle = state.settings.lock().unwrap().transfers.idle_timeout_secs;
     let watchdog_handle = h.clone();
     let watchdog = tokio::spawn(async move {
         loop {
@@ -492,13 +486,7 @@ async fn attempt_transfer(
             if watchdog_handle.control.load(Ordering::Acquire) != 0 {
                 break;
             }
-            if watchdog_handle
-                .last_progress
-                .lock()
-                .unwrap()
-                .elapsed()
-                > Duration::from_secs(idle)
-            {
+            if watchdog_handle.last_progress.lock().unwrap().elapsed() > Duration::from_secs(idle) {
                 watchdog_handle.phase("stalled");
             }
         }
@@ -523,7 +511,7 @@ async fn attempt_transfer(
             s.next_retry_at = None;
         });
         h.phase("connecting");
-        crate::transfer_engine::transfer(&state, &live, &op, &settings, source, &resolved, &h)
+        crate::transfer::engine::transfer(&state, &live, &op, &settings, source, &resolved, &h)
     })
     .await;
     watchdog.abort();

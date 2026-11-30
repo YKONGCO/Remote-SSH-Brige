@@ -1,4 +1,10 @@
-use crate::transfer_scheduler::{RunPermit, TransferScheduler};
+pub(crate) mod checkpoint;
+pub(crate) mod engine;
+pub mod planner;
+pub(crate) mod scheduler;
+mod task;
+
+use crate::transfer::scheduler::{RunPermit, TransferScheduler};
 use crate::{
     model::{Operation, RuntimeSettings, Server},
     operation_error::error,
@@ -19,6 +25,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use task::{destination_key, spawn_worker};
 use tokio_util::sync::CancellationToken;
 
 pub const CHUNK_BYTES: usize = 1024 * 1024;
@@ -163,12 +170,12 @@ pub struct Handle {
     state: Mutex<Weak<AppState>>,
     pub(crate) operation: Mutex<Operation>,
     origin: Mutex<String>,
-    pub(crate) checkpoint: Mutex<crate::transfer_engine::Checkpoint>,
+    pub(crate) checkpoint: Mutex<crate::transfer::engine::Checkpoint>,
     worker_active: std::sync::atomic::AtomicBool,
     server_identity: Mutex<Option<Server>>,
     journal_lock: Mutex<()>,
     lifecycle: tokio::sync::Mutex<()>,
-    pub(crate) window: Mutex<crate::transfer_engine::AdaptiveWindow>,
+    pub(crate) window: Mutex<crate::transfer::engine::AdaptiveWindow>,
     pub(crate) last_progress: Mutex<Instant>,
     phase_started: Mutex<Option<(String, Instant)>>,
     queued_recorded: std::sync::atomic::AtomicBool,
@@ -364,10 +371,10 @@ pub(crate) fn transfer_error_response(error: &anyhow::Error, op: &Operation) -> 
     response
 }
 
-fn batch_policy_name(policy: crate::transfer_planner::BatchErrorPolicy) -> &'static str {
+fn batch_policy_name(policy: crate::transfer::planner::BatchErrorPolicy) -> &'static str {
     match policy {
-        crate::transfer_planner::BatchErrorPolicy::Continue => "continue_on_error",
-        crate::transfer_planner::BatchErrorPolicy::FailFast => "fail_fast",
+        crate::transfer::planner::BatchErrorPolicy::Continue => "continue_on_error",
+        crate::transfer::planner::BatchErrorPolicy::FailFast => "fail_fast",
     }
 }
 
@@ -391,12 +398,10 @@ fn failure_category(code: &str) -> &'static str {
     }
 }
 
-include!("transfer_tasks.rs");
-
 pub struct TransferManager {
     items: Mutex<HashMap<String, Arc<Handle>>>,
     scheduler: Arc<TransferScheduler>,
-    group_policies: Mutex<HashMap<String, crate::transfer_planner::BatchErrorPolicy>>,
+    group_policies: Mutex<HashMap<String, crate::transfer::planner::BatchErrorPolicy>>,
     state: Mutex<Weak<AppState>>,
 }
 
@@ -490,7 +495,7 @@ impl TransferManager {
     pub(crate) fn register_group(
         &self,
         group: &str,
-        policy: crate::transfer_planner::BatchErrorPolicy,
+        policy: crate::transfer::planner::BatchErrorPolicy,
     ) {
         let name = batch_policy_name(policy);
         {
@@ -509,7 +514,7 @@ impl TransferManager {
             return;
         }
         let policy = self.group_policies.lock().unwrap().get(group).copied();
-        if policy != Some(crate::transfer_planner::BatchErrorPolicy::FailFast) {
+        if policy != Some(crate::transfer::planner::BatchErrorPolicy::FailFast) {
             return;
         }
         let handles: Vec<_> = self
@@ -1953,7 +1958,10 @@ mod tests {
         let first = manager.insert(&server, &operation("/a")).unwrap();
         let second = manager.insert(&server, &operation("/b")).unwrap();
         let third = manager.insert(&server, &operation("/c")).unwrap();
-        manager.register_group("group", crate::transfer_planner::BatchErrorPolicy::FailFast);
+        manager.register_group(
+            "group",
+            crate::transfer::planner::BatchErrorPolicy::FailFast,
+        );
         assert_eq!(first.snapshot().batch_policy.as_deref(), Some("fail_fast"));
         assert_eq!(manager.group_summary("s", "group")["queued"], 3);
         first.complete(&Err(error("IO_TIMEOUT", "network")));

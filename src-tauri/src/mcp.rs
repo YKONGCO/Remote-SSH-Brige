@@ -1,5 +1,5 @@
 use crate::mcp_args::*;
-use crate::transfer_planner::{Direction, StartOptions, TransferRequest};
+use crate::transfer::planner::{Direction, StartOptions, TransferRequest};
 use crate::{model::*, state::AppState};
 use anyhow::Result;
 use axum::{
@@ -313,7 +313,7 @@ impl RemoteMcp {
         };
         crate::mcp_response::from_outcome(
             &op,
-            crate::transfer_planner::start(
+            crate::transfer::planner::start(
                 self.state.clone(),
                 Direction::Upload,
                 a,
@@ -334,7 +334,7 @@ impl RemoteMcp {
         };
         crate::mcp_response::from_outcome(
             &op,
-            crate::transfer_planner::start(
+            crate::transfer::planner::start(
                 self.state.clone(),
                 Direction::Download,
                 a,

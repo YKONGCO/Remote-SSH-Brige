@@ -2,9 +2,10 @@ use crate::{
     model::{Operation, RuntimeSettings, Server},
     operation_error::{error, error_code},
     state::AppState,
-    transfer_checkpoint::{block_hash, local_identity, source_identity, verify_prefix},
-    transfer_verifier::{digest_reader, hash_local},
-    transfers::{Handle, CHUNK_BYTES},
+    transfer::checkpoint::{
+        block_hash, digest_reader, hash_local, local_identity, source_identity, verify_prefix,
+    },
+    transfer::{Handle, CHUNK_BYTES},
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) use crate::transfer_checkpoint::Checkpoint;
+pub(crate) use crate::transfer::checkpoint::Checkpoint;
 
 const MIN_WINDOW: usize = 64 * 1024;
 const MAX_WINDOW: usize = 1024 * 1024;
@@ -378,7 +379,7 @@ fn transfer_with_session(
     }
     let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local)?;
         if upload {
             match sftp.lstat(&remote) {
                 Ok(metadata) => {
@@ -402,7 +403,7 @@ fn transfer_with_session(
                 "SOURCE_CHANGED: Remote source is not a directory"
             );
             std::fs::create_dir_all(local)?;
-            crate::transfers::validate_commit(state, server, op, source, local)?;
+            crate::transfer::validate_commit(state, server, op, source, local)?;
         }
         h.resumed(0);
         h.verified(0);
@@ -410,7 +411,7 @@ fn transfer_with_session(
     }
     if !upload && spec.create_parents {
         std::fs::create_dir_all(local.parent().context("Invalid local parent")?)?;
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local)?;
     }
     let id = &op.transfer_id;
     let temp = if upload {
@@ -468,7 +469,7 @@ fn transfer_with_session(
                     )?;
                 }
                 anyhow::ensure!(
-                    crate::transfers::local_path(&path_check, upload, &settings, source)? == local,
+                    crate::transfer::local_path(&path_check, upload, &settings, source)? == local,
                     "Local path changed during reconciliation"
                 );
                 if upload {
@@ -600,7 +601,7 @@ fn transfer_with_session(
                 Err(_) => anyhow::bail!("File lock poisoned"),
             }
         };
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local)?;
         anyhow::ensure!(
             crate::files::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
             "Remote path changed"
@@ -689,7 +690,7 @@ fn transfer_with_session(
             }
         }
         h.verified(total);
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local)?;
         anyhow::ensure!(
             crate::files::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
             "Remote source path changed"
@@ -716,7 +717,7 @@ fn transfer_with_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::testing_handle;
+    use crate::transfer::testing_handle;
     use std::io::Cursor;
 
     #[test]
@@ -830,12 +831,12 @@ pub(crate) async fn cleanup(
         .await?;
     } else {
         let settings = state.settings.lock().unwrap().clone();
-        let temp_spec = crate::transfers::TransferSpec {
+        let temp_spec = crate::transfer::TransferSpec {
             local_path: checkpoint.temp.clone(),
             overwrite: true,
             ..spec.clone()
         };
-        let path = crate::transfers::local_path(&temp_spec, false, &settings, source)?;
+        let path = crate::transfer::local_path(&temp_spec, false, &settings, source)?;
         anyhow::ensure!(
             path.file_name().and_then(|name| name.to_str())
                 == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),

@@ -1,4 +1,4 @@
-use crate::transfers::{Handle, CHUNK_BYTES};
+use crate::transfer::{Handle, CHUNK_BYTES};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -131,7 +132,7 @@ pub(crate) fn verify_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::testing_handle;
+    use crate::transfer::testing_handle;
     use std::io::Cursor;
 
     #[test]
@@ -222,4 +223,22 @@ mod tests {
             5u64 * 1024 * 1024 * 1024 + 17
         );
     }
+}
+
+pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0; CHUNK_BYTES];
+    loop {
+        h.check_cancelled()?;
+        let count = reader.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&bytes[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn hash_local(path: &Path, h: &Handle) -> Result<String> {
+    digest_reader(&mut File::open(path)?, h)
 }

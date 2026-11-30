@@ -19,7 +19,7 @@ pub struct AppState {
     pub jobs: crate::jobs::JobManager,
     pub sessions: crate::ssh::pool::SessionPool,
     pub tunnels: crate::tunnels::TunnelManager,
-    pub transfers: crate::transfers::TransferManager,
+    pub transfers: crate::transfer::TransferManager,
     pub approvals: crate::security::ApprovalQueue,
     pub audit: Mutex<Vec<Audit>>,
     pub terminals: Mutex<HashMap<String, Arc<TerminalHandle>>>,
@@ -65,7 +65,7 @@ impl AppState {
             jobs: crate::jobs::JobManager::default(),
             sessions: crate::ssh::pool::SessionPool::default(),
             tunnels: crate::tunnels::TunnelManager::default(),
-            transfers: crate::transfers::TransferManager::default(),
+            transfers: crate::transfer::TransferManager::default(),
             approvals: crate::security::ApprovalQueue::default(),
             audit: Mutex::new(audit),
             terminals: Mutex::new(HashMap::new()),
@@ -909,7 +909,7 @@ pub async fn execute_with_progress(
         op.target = format!("{}:{}", op.remote_host, op.remote_port);
     }
     if matches!(op.kind.as_str(), "upload_file" | "download_file") {
-        return crate::transfers::start(state, op, source).await;
+        return crate::transfer::start(state, op, source).await;
     }
     if op.kind == "transfer" {
         let start = std::time::Instant::now();
@@ -974,7 +974,7 @@ pub async fn execute_with_progress(
                     let healthy = result
                         .as_ref()
                         .err()
-                        .is_none_or(|error| !crate::transfer_engine::session_unhealthy(error));
+                        .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
                     lease.release(healthy);
                     let safe = matches!(
                         op.kind.as_str(),
