@@ -1,4 +1,8 @@
-use crate::mcp_args::*;
+pub(crate) mod args;
+pub(crate) mod response;
+pub(crate) mod startup;
+
+use crate::mcp::args::*;
 use crate::transfer::planner::{Direction, StartOptions, TransferRequest};
 use crate::{model::*, state::AppState};
 use anyhow::Result;
@@ -133,7 +137,7 @@ impl RemoteMcp {
                 result = &mut execution => break result,
                 Some(chunk) = rx.recv(), if token.is_some() => {
                     if let (Some(ctx), Some(token)) = (&ctx, &token) {
-                        if let Some(message) = crate::mcp_response::progress(&chunk) {
+                        if let Some(message) = crate::mcp::response::progress(&chunk) {
                             count += 1;
                             let notification = ProgressNotificationParam::new(ProgressToken(token.clone()), count as f64).with_message(message);
                             let _ = tokio::time::timeout(std::time::Duration::from_millis(100), ctx.peer.notify_progress(notification)).await;
@@ -142,7 +146,7 @@ impl RemoteMcp {
                 }
             }
         };
-        crate::mcp_response::from_outcome(&op, outcome)
+        crate::mcp::response::from_outcome(&op, outcome)
     }
     #[tool(description = "List available servers: id, name, host and file root.")]
     async fn list_servers(&self, Parameters(_a): Parameters<EmptyArgs>) -> CallToolResult {
@@ -252,7 +256,7 @@ impl RemoteMcp {
                 }
             })
         })();
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &Operation {
                 kind: "server_info".into(),
                 server_id: a.server_id,
@@ -311,7 +315,7 @@ impl RemoteMcp {
             server_id: a.server_id.clone(),
             ..Default::default()
         };
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &op,
             crate::transfer::planner::start(
                 self.state.clone(),
@@ -332,7 +336,7 @@ impl RemoteMcp {
             server_id: a.server_id.clone(),
             ..Default::default()
         };
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &op,
             crate::transfer::planner::start(
                 self.state.clone(),
@@ -442,8 +446,8 @@ impl RemoteMcp {
             ..Default::default()
         };
         match self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
-            Ok(()) => crate::mcp_response::success(&op, &data),
-            Err(error) => crate::mcp_response::failure(
+            Ok(()) => crate::mcp::response::success(&op, &data),
+            Err(error) => crate::mcp::response::failure(
                 &op,
                 &crate::error::with_stage(error.context("Audit log write failed"), "audit"),
             ),
@@ -492,7 +496,7 @@ impl ServerHandler for RemoteMcp {
             .await
             .map(|response| match response {
                 CallToolResponse::Complete(result) => {
-                    crate::mcp_response::normalize_tool_result(result).into()
+                    crate::mcp::response::normalize_tool_result(result).into()
                 }
                 response => response,
             })
@@ -502,7 +506,7 @@ impl ServerHandler for RemoteMcp {
                 } else {
                     error.message.to_string()
                 };
-                error.message = crate::mcp_response::bounded(&message, 4096).into();
+                error.message = crate::mcp::response::bounded(&message, 4096).into();
                 error.data = None;
                 error
             })
