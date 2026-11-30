@@ -250,6 +250,11 @@ impl Handle {
         }
         Ok(())
     }
+    /// Whether the task is paused or cancelled, for waiters that cannot return
+    /// an error (connection and scheduler waits).
+    pub(crate) fn stopping(&self) -> bool {
+        matches!(self.control.load(Ordering::Acquire), 1 | 4)
+    }
     pub fn begin_commit(&self) -> Result<()> {
         self.control
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)

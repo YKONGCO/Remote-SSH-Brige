@@ -397,7 +397,6 @@ fn open(
     let reservation_ms = started.elapsed().as_millis() as u64;
     let worker_state = Arc::downgrade(state);
     let worker_handle = handle.clone();
-    let worker_server = server.clone();
     let worker_route = route.clone();
     let worker_settings = settings.clone();
     let worker_id = session_id.clone();
@@ -409,7 +408,6 @@ fn open(
             run_worker(
                 worker_state,
                 worker_handle,
-                worker_server,
                 worker_route,
                 worker_settings,
                 worker_id,
@@ -439,7 +437,6 @@ fn open(
 fn run_worker(
     state: Weak<AppState>,
     handle: Arc<TerminalHandle>,
-    server: Server,
     route: crate::ssh::ConnectionRoute,
     settings: RuntimeSettings,
     id: String,
@@ -537,23 +534,6 @@ fn run_worker(
         if cancelled() {
             let _ = channel.close();
             return Ok(());
-        }
-        // Terminals are a continuing capability: an MCP terminal must still be
-        // allowed by the current configuration when it becomes usable, not only
-        // when it was requested.
-        if handle.mcp {
-            let permitted = state.upgrade().is_some_and(|state| {
-                state
-                    .server(&server.id)
-                    .is_ok_and(|live| live.permits_mcp("terminal_open"))
-            });
-            if !permitted {
-                let _ = channel.close();
-                return Err(crate::error::error(
-                    "PERMISSION_DENIED",
-                    "Terminal permission was revoked before the session became ready",
-                ));
-            }
         }
         session.set_blocking(false);
         if !handle.begin_running() {

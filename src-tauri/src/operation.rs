@@ -106,7 +106,7 @@ pub async fn execute_with_progress(
             let (live, route) = state.route_and_server(&op.server_id)?;
             let settings = validate_operation(&state, &live, &op, source)?;
             if op.kind.starts_with("port_forward_") {
-                crate::tunnels::operate(&state, &live, &op, source)
+                crate::tunnels::operate(&state, &live, &route, &settings, &op, source, &cancel)
             } else if op.kind.starts_with("terminal_") {
                 let route = (op.kind == "terminal_open").then_some(&route);
                 crate::terminal::operate(&state, &live, route, &op, source)
@@ -114,10 +114,6 @@ pub async fn execute_with_progress(
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
                 let mut attempts = 0;
                 loop {
-                    // Emergency boundary: the admitted task keeps its
-                    // authorization and its SSH path; disabling the server,
-                    // revoking host trust or cancelling still aborts it.
-                    guard_commit(&state, &route, &cancel)?;
                     let mut lease = state
                         .sessions
                         .acquire_with_cancel(
@@ -127,6 +123,12 @@ pub async fn execute_with_progress(
                             Some(&|| cancel.is_cancelled()),
                         )
                         .map_err(|error| crate::error::with_stage(error, "connection"))?;
+                    // Commit boundary: checked on the connection that is about
+                    // to be used, immediately before the file operation runs.
+                    if let Err(error) = guard_commit(&state, &route, &cancel) {
+                        lease.release(false);
+                        return Err(error);
+                    }
                     let result = crate::files::operate_with_session(
                         &live,
                         &op,
@@ -192,7 +194,7 @@ async fn execute_exec(
             return exec_failure(&state, &server, &op, source, start, error);
         }
     };
-    let mut settings = match validate_operation(&state, &server, &op, source) {
+    let settings = match validate_operation(&state, &server, &op, source) {
         Ok(settings) => settings,
         Err(error) => return exec_failure(&state, &server, &op, source, start, error),
     };
@@ -316,10 +318,6 @@ async fn execute_exec(
                     ),
                 );
             }
-            settings = match validate_operation(&state, &live, &op, source) {
-                Ok(settings) => settings,
-                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-            };
             let fresh = crate::security::policy::assess(&op.command, &settings);
             if fresh.decision == crate::security::policy::Decision::Deny {
                 return exec_failure(

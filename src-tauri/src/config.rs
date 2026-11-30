@@ -210,6 +210,9 @@ pub fn save_with_login_path(
     let terminal_revoked = previous
         .as_ref()
         .is_some_and(|old| terminal_access(old) && !terminal_access(&server));
+    let forward_revoked = previous.as_ref().is_some_and(|old| {
+        old.permits_mcp("port_forward_open") && !server.permits_mcp("port_forward_open")
+    });
     let connection_changed = identity_changed
         || fingerprint_changed
         || secret.as_deref().is_some_and(|secret| !secret.is_empty())
@@ -261,20 +264,22 @@ pub fn save_with_login_path(
     *config = next;
     drop(config);
 
-    let mut tunnel_ids = Vec::new();
-    let mut terminal_ids = Vec::new();
-    if invalidate_ssh {
-        tunnel_ids.extend(affected.iter().cloned());
-        terminal_ids.extend(affected.iter().cloned());
-    } else if terminal_revoked {
-        terminal_ids.push(server.id.clone());
-    }
-    let security_ids: Vec<String> = if security_revoked {
-        affected.clone()
+    if security_revoked {
+        // Disabling and trust revocation disconnect the affected servers and
+        // everything that depends on them.
+        for id in &affected {
+            state.disconnect_server(id);
+        }
+    } else if invalidate_ssh {
+        close_capabilities(state, &affected);
     } else {
-        Vec::new()
-    };
-    state.invalidate_connections(&tunnel_ids, &terminal_ids, &security_ids);
+        if terminal_revoked {
+            crate::terminal::close_server(&state.terminals, &server.id);
+        }
+        if forward_revoked {
+            state.tunnels.stop_mcp_server(&server.id);
+        }
+    }
 
     Ok(server)
 }
@@ -345,10 +350,7 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     state.database.lock().unwrap().remove_server(id)?;
     *config = next;
     drop(config);
-    state.sessions.remove(id);
-    state.tunnels.stop_server(id);
-    state.jobs.close_server(id);
-    state.transfers.pause_server(id);
+    state.disconnect_server(id);
     crate::terminal::remove_server(&state.terminals, id);
     match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -363,6 +365,15 @@ fn terminal_access(server: &Server) -> bool {
         .effective_mcp_permissions()
         .iter()
         .any(|kind| kind.starts_with("terminal_") || *kind == "list_terminals")
+}
+
+/// Close the capabilities that are bound to one SSH connection (tunnels and
+/// terminals) after the connection identity changed.
+fn close_capabilities(state: &AppState, server_ids: &[String]) {
+    for id in server_ids {
+        state.tunnels.stop_server(id);
+        crate::terminal::close_server(&state.terminals, id);
+    }
 }
 
 #[cfg(test)]

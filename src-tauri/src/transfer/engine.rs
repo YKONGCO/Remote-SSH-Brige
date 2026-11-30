@@ -335,14 +335,29 @@ pub(crate) fn transfer(
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
     let route = state.route(&server.id)?;
     // The SSH path is part of the task authorization: a changed jump chain or
-    // host must not silently redirect an in-flight or retried transfer.
-    anyhow::ensure!(
-        h.route_identity.is_empty() || crate::ssh::connection_identity(&route) == h.route_identity,
-        "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
-    );
+    // host must not silently redirect an in-flight or retried transfer. A task
+    // without a recorded identity (saved by an older build) may still download,
+    // but never writes to an unconfirmed remote target.
+    if h.route_identity.is_empty() {
+        anyhow::ensure!(
+            op.kind != "upload_file",
+            "SOURCE_CHANGED: original SSH connection identity is unknown; start a new upload"
+        );
+    } else {
+        anyhow::ensure!(
+            crate::ssh::connection_identity(&route) == h.route_identity,
+            "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
+        );
+    }
+    let stopping = || h.stopping();
     let mut lease = state
         .sessions
-        .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)
+        .acquire_with_cancel(
+            &route,
+            &connection,
+            crate::ssh::pool::Purpose::Transfer,
+            Some(&stopping),
+        )
         .map_err(|error| crate::error::with_stage(error, "connection"))?;
     h.session_reused(lease.reused());
     let outcome = transfer_with_session(state, server, op, settings, local, h, lease.session());
@@ -363,6 +378,7 @@ fn transfer_with_session(
     h: &Handle,
     session: &mut ssh2::Session,
 ) -> Result<Value> {
+    h.check_cancelled()?;
     let source = h.origin();
     let source = source.as_str();
     let sftp = session.sftp()?;

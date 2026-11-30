@@ -150,9 +150,11 @@ pub(crate) fn execute(
     let handoff = lease.handle();
 
     {
-        // Commit boundary: `close_server` sets `close` under this same lock, so
-        // an emergency stop lands either entirely before this check or after
-        // the command has been submitted — never in between.
+        // Commit boundary: the close/cancel state is re-read on the live job
+        // immediately before submission. The job state lock is not held across
+        // the blocking SSH call; if an emergency stop lands between this check
+        // and the submission, the worker closes the channel and the command is
+        // reported with an unknown outcome instead of a clean cancellation.
         let data = job.data.lock().unwrap();
         anyhow::ensure!(
             !data.close,
@@ -162,17 +164,17 @@ pub(crate) fn execute(
                 json!({"command_sent":false,"outcome_unknown":false}),
             )
         );
-        channel
-            .exec(&command_with_login_path(server, &op.command))
-            .map_err(|error| {
-                let message = error.to_string();
-                error_with_details(
-                    "SSH_SUBMIT_FAILED",
-                    "Command submission failed; it was not retried and the remote outcome is unknown",
-                    json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
-                )
-            })?;
     }
+    channel
+        .exec(&command_with_login_path(server, &op.command))
+        .map_err(|error| {
+            let message = error.to_string();
+            error_with_details(
+                "SSH_SUBMIT_FAILED",
+                "Command submission failed; it was not retried and the remote outcome is unknown",
+                json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
+            )
+        })?;
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,

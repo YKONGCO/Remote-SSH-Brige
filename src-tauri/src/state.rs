@@ -107,22 +107,18 @@ impl AppState {
         crate::config::route_impact(self, server_id)
     }
 
-    pub(crate) fn invalidate_connections(
-        &self,
-        tunnel_ids: &[String],
-        terminal_ids: &[String],
-        security_ids: &[String],
-    ) {
-        for id in tunnel_ids {
-            self.tunnels.stop_server(id);
-        }
-        for id in terminal_ids {
-            crate::terminal::close_server(&self.terminals, id);
-        }
-        for id in security_ids {
-            self.jobs.close_server(id);
-            self.transfers.pause_server(id);
-        }
+    /// Close every SSH-backed capability of a server: idle connections,
+    /// tunnels, terminals, running jobs and pending transfers.
+    ///
+    /// Used when a server is disabled, deleted or loses host trust. Ordinary
+    /// configuration and permission changes do not call this: admitted tasks
+    /// keep running on the connection they were authorized with.
+    pub(crate) fn disconnect_server(&self, server_id: &str) {
+        self.sessions.remove(server_id);
+        self.tunnels.stop_server(server_id);
+        self.jobs.close_server(server_id);
+        self.transfers.pause_server(server_id);
+        crate::terminal::close_server(&self.terminals, server_id);
     }
 
     pub fn save_settings(&self, mut settings: RuntimeSettings) -> Result<RuntimeSettings> {
