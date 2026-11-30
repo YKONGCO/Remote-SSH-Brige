@@ -145,14 +145,16 @@ impl SessionLease {
         let role = *self.core.role.lock().unwrap();
         let pool = self.core.pool.clone();
         let mut state = pool.state.lock().unwrap();
-        SessionManager::prune_idle(&mut state, &self.core.signature);
         match role {
             LeaseRole::Foreground => state.foreground = state.foreground.saturating_sub(1),
             LeaseRole::Job => state.jobs = state.jobs.saturating_sub(1),
             LeaseRole::Terminal => state.terminals = state.terminals.saturating_sub(1),
         }
-        if healthy
-            && self.core.revision.is_current(self.core.revision_value)
+        // A lease from an older configuration must never touch the idle list:
+        // pruning by its stale signature would evict sessions established
+        // after the change. Idle entries are pruned when acquiring instead.
+        if self.core.revision.is_current(self.core.revision_value)
+            && healthy
             && role != LeaseRole::Terminal
             && session.authenticated()
             && state.idle.len() < MAX_IDLE
@@ -401,7 +403,7 @@ impl SessionManager {
                     let healthy = session.channel_session().is_ok();
                     let mut state = pool.state.lock().unwrap();
                     if !route.is_current() {
-                        state.foreground = state.foreground.saturating_sub(1);
+                        state.terminals = state.terminals.saturating_sub(1);
                         state.counters.discarded += 1;
                         drop(state);
                         drop(session);
@@ -682,6 +684,39 @@ mod tests {
         assert!(manager
             .acquire(&route, &RuntimeSettings::default())
             .is_err());
+    }
+
+    #[test]
+    fn stale_lease_release_does_not_evict_current_idle_sessions() {
+        let pool = Arc::new(Pool {
+            state: Mutex::new(PoolState::default()),
+            changed: Condvar::new(),
+        });
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.idle.push(IdleSession {
+                session: Session::new().unwrap(),
+                since: Instant::now(),
+                signature: "s1:1".into(),
+            });
+        }
+        let revision = ConnectionRevision::new();
+        revision.bump();
+        let lease = SessionLease {
+            core: Arc::new(LeaseCore {
+                pool: pool.clone(),
+                signature: "s1:0".into(),
+                revision,
+                revision_value: 0,
+                role: Mutex::new(LeaseRole::Foreground),
+                reused: false,
+                stats: ConnectionStats::default(),
+            }),
+            session: Some(Session::new().unwrap()),
+            released: false,
+        };
+        lease.release(false);
+        assert_eq!(pool.state.lock().unwrap().idle.len(), 1);
     }
 
     #[test]

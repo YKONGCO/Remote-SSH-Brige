@@ -113,9 +113,10 @@ impl SftpLease {
         let pool = self.core.pool.clone();
         let mut state = pool.state.lock().unwrap();
         state.active = state.active.saturating_sub(1);
-        Self::prune_locked(&mut state, &self.core.signature, self.core.io_timeout_secs);
-        if healthy
-            && self.core.revision.is_current(self.core.revision_value)
+        // A stale lease must not prune idle sessions: its old signature (and
+        // possibly old io timeout) would evict connections of the new version.
+        if self.core.revision.is_current(self.core.revision_value)
+            && healthy
             && session.authenticated()
             && state.idle.len() < MAX_IDLE
         {
@@ -434,6 +435,39 @@ mod tests {
         let diagnostics = manager.diagnostics("missing");
         assert_eq!(diagnostics["created"], 0);
         assert_eq!(diagnostics["active"], 0);
+    }
+
+    #[test]
+    fn stale_lease_release_does_not_evict_current_idle_sessions() {
+        let pool = Arc::new(Pool {
+            state: Mutex::new(PoolState::default()),
+            changed: Condvar::new(),
+        });
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.idle.push(IdleSession {
+                session: Session::new().unwrap(),
+                since: Instant::now(),
+                signature: "s1:1".into(),
+                io_timeout_secs: 15,
+            });
+        }
+        let revision = ConnectionRevision::new();
+        revision.bump();
+        let lease = SftpLease {
+            core: Arc::new(LeaseCore {
+                pool: pool.clone(),
+                signature: "s1:0".into(),
+                revision,
+                revision_value: 0,
+                reused: false,
+                io_timeout_secs: 30,
+            }),
+            session: Some(Session::new().unwrap()),
+            released: false,
+        };
+        lease.release(false);
+        assert_eq!(pool.state.lock().unwrap().idle.len(), 1);
     }
 
     #[test]

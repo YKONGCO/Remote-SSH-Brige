@@ -446,21 +446,26 @@ impl AppState {
         // succeeded by this point. Bumping afterwards avoids invalidating live
         // connections for a save that ultimately failed.
         self.database.lock().unwrap().save_server(&server)?;
-        *config = next;
         if connection_changed {
             // One version per affected server. Upstream hops and every
             // dependent target are bumped together; unrelated servers keep
             // their pools.
             for id in &affected {
-                config
-                    .revisions
+                next.revisions
                     .entry(id.clone())
                     .or_insert_with(ConnectionRevision::new)
                     .bump();
             }
+            // Idle eviction is cheap and stays under the config lock: no new
+            // route can be resolved with the new version until the lock is
+            // released, so a fresh idle session cannot be evicted here.
             self.sessions.invalidate(&affected);
             self.sftp_sessions.invalidate(&affected);
         }
+        *config = next;
+        drop(config);
+        // Stopping tunnels/terminals/jobs/transfers may wait for task exit.
+        // Never hold the global config lock while doing so.
         self.invalidate_connections(&affected, connection_changed, security_changed);
         // Changing the upstream path changes which host `host:port` reaches.
         // The fingerprint must be re-verified explicitly by the user; obtaining
@@ -525,14 +530,21 @@ impl AppState {
         }
         let mut next = config.clone();
         next.servers.retain(|s| s.id != id);
+        // Routes resolved earlier still hold a clone of this revision. Bump it
+        // before removing the config entry so those routes become stale and a
+        // late lease return cannot re-enter a pool for a deleted server.
+        if let Some(revision) = next.revisions.get(id) {
+            revision.bump();
+        }
         next.revisions.remove(id);
         self.database.lock().unwrap().remove_server(id)?;
+        *config = next;
+        drop(config);
         self.sessions.remove(id);
         self.sftp_sessions.remove(id);
         self.tunnels.stop_server(id);
         self.jobs.close_server(id);
         self.transfers.pause_server(id);
-        *config = next;
         crate::terminal::remove_server(&self.terminals, id);
         match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),

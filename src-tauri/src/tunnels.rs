@@ -296,7 +296,18 @@ fn run_listener(
             break;
         }
         let settings = state.settings.lock().unwrap().clone();
+        // Resolve a fresh path for every accepted connection: a captured route
+        // may have been invalidated by a configuration change.
+        let fresh_route = state.route(&server.id);
         drop(state);
+        let route = match fresh_route {
+            Ok(route) => route,
+            Err(error) => {
+                tunnel.info.lock().unwrap().error =
+                    Some(crate::operation_error::error_message(&error));
+                break;
+            }
+        };
         workers.retain(|w| !w.is_finished());
         match listener.accept() {
             Ok((socket, _)) => {

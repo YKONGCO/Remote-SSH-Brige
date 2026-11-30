@@ -449,6 +449,13 @@ enum TargetMode {
     HandshakeOnly,
 }
 
+fn stale_route_error() -> anyhow::Error {
+    crate::operation_error::error(
+        "SOURCE_CHANGED",
+        "Server configuration changed before the connection was ready",
+    )
+}
+
 fn connect_route_inner(
     route: &ConnectionRoute,
     settings: &RuntimeSettings,
@@ -456,6 +463,9 @@ fn connect_route_inner(
     cancelled: Option<&dyn Fn() -> bool>,
     deadline: Instant,
 ) -> Result<(Session, ConnectionStats)> {
+    if !route.is_current() {
+        return Err(stale_route_error());
+    }
     let mut stats = ConnectionStats::default();
     let permits = jump_transport::acquire_jump_permits_with(route, cancelled, deadline)
         .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
@@ -497,6 +507,12 @@ fn connect_route_inner(
             authenticate_session(&session, server, is_jump, hop, &mut stats)?;
         }
         if !is_jump {
+            // The path can change while DNS, TCP, the handshake and
+            // authentication are in progress. Never deliver a session built
+            // from a route that is no longer valid.
+            if !route.is_current() {
+                return Err(stale_route_error());
+            }
             return Ok((session, stats));
         }
 
