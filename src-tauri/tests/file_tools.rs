@@ -1,5 +1,5 @@
 use remote_ssh_brige_lib::{
-    file_tools::{self, edit_text, read_page, MAX_BYTES},
+    files::{self, edit_text, read_page, MAX_BYTES},
     model::{FileEdit, FileRequest, Operation, RuntimeSettings},
     security,
 };
@@ -16,12 +16,12 @@ fn edits(pairs: &[(&str, &str)]) -> Vec<FileEdit> {
         .collect()
 }
 fn code(error: anyhow::Error) -> &'static str {
-    error.downcast_ref::<file_tools::FileError>().unwrap().code
+    error.downcast_ref::<files::FileError>().unwrap().code
 }
 
 #[test]
 fn desktop_preview_supports_twenty_mib_and_bounded_utf8_prefixes() {
-    use file_tools::{read_preview, PREVIEW_BYTES};
+    use files::{read_preview, PREVIEW_BYTES};
     let text = "x".repeat(3 * 1024 * 1024);
     let full = read_preview(Cursor::new(&text), text.len() as u64, PREVIEW_BYTES).unwrap();
     assert_eq!(full["content"], text);
@@ -61,10 +61,10 @@ fn desktop_preview_supports_twenty_mib_and_bounded_utf8_prefixes() {
         file_request: Some(FileRequest::Preview),
         ..Default::default()
     };
-    file_tools::validate(&op, &RuntimeSettings::default()).unwrap();
+    files::validate(&op, &RuntimeSettings::default()).unwrap();
     op.kind = "write_file".into();
     assert_eq!(
-        code(file_tools::validate(&op, &RuntimeSettings::default()).unwrap_err()),
+        code(files::validate(&op, &RuntimeSettings::default()).unwrap_err()),
         "INVALID_ARGUMENT"
     );
 }
@@ -270,18 +270,18 @@ fn edits_enforce_final_size_and_bound_diff_output() {
 #[test]
 fn list_pages_are_bounded_and_cursors_advance() {
     let entries: Vec<_> = (0..10).map(|n| json!({"name":n.to_string()})).collect();
-    let page = file_tools::list_page(entries.clone(), 0, 3).unwrap();
+    let page = files::list_page(entries.clone(), 0, 3).unwrap();
     assert_eq!(page["next_offset"], 3);
     assert_eq!(
-        file_tools::list_page(entries.clone(), 9, 3).unwrap()["has_more"],
+        files::list_page(entries.clone(), 9, 3).unwrap()["has_more"],
         false
     );
     assert_eq!(
-        file_tools::list_page(entries, u64::MAX, 3).unwrap()["entries"],
+        files::list_page(entries, u64::MAX, 3).unwrap()["entries"],
         json!([])
     );
     assert_eq!(
-        code(file_tools::list_page(vec![json!({"name":"x".repeat(MAX_BYTES)})], 0, 1).unwrap_err()),
+        code(files::list_page(vec![json!({"name":"x".repeat(MAX_BYTES)})], 0, 1).unwrap_err()),
         "ENTRY_TOO_LARGE"
     );
 }
@@ -300,7 +300,7 @@ fn edits_are_sensitive_and_payload_validation_happens_before_io() {
     settings.remote_read_only = true;
     assert!(security::check(&settings, &op, "mcp").is_err());
     op.file_request = Some(FileRequest::Edit { edits: vec![] });
-    assert!(file_tools::validate(&op, &settings).is_err());
+    assert!(files::validate(&op, &settings).is_err());
 }
 
 #[test]
@@ -310,11 +310,11 @@ fn permission_diagnostics_name_missing_dependency_and_preserve_short_message() {
         mcp_permissions: Some(vec!["edit_file".into()]),
         ..Default::default()
     };
-    let error = file_tools::with_stage(
-        file_tools::require_mcp_permissions(&server, &["edit_file", "read_file"]).unwrap_err(),
+    let error = files::with_stage(
+        files::require_mcp_permissions(&server, &["edit_file", "read_file"]).unwrap_err(),
         "authorization",
     );
-    let response = file_tools::error_response(
+    let response = files::error_response(
         &error,
         &Operation {
             kind: "edit_file".into(),
@@ -337,7 +337,7 @@ fn permission_diagnostics_name_missing_dependency_and_preserve_short_message() {
 fn remote_errors_preserve_native_code_and_are_execution_failures() {
     let error = anyhow::Error::from(ssh2::Error::from_errno(ssh2::ErrorCode::SFTP(3)))
         .context("cannot open remote file");
-    let response = file_tools::error_response(
+    let response = files::error_response(
         &error,
         &Operation {
             kind: "read_file".into(),

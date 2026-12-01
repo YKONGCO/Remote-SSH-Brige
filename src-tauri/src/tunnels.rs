@@ -1,5 +1,5 @@
 use crate::{
-    model::{Operation, Server},
+    model::{Operation, RuntimeSettings, Server},
     state::AppState,
 };
 use anyhow::{bail, Context, Result};
@@ -7,10 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
@@ -57,7 +56,6 @@ impl Tunnel {
 #[derive(Default)]
 pub struct TunnelManager {
     entries: Mutex<HashMap<String, Arc<Tunnel>>>,
-    mcp_generation: AtomicU64,
 }
 impl Drop for TunnelManager {
     fn drop(&mut self) {
@@ -122,11 +120,26 @@ impl TunnelManager {
     }
     pub fn stop_mcp(&self) {
         let entries = self.entries.lock().unwrap();
-        self.mcp_generation.fetch_add(1, Ordering::SeqCst);
         for t in entries.values() {
             if t.info.lock().unwrap().source == "mcp" {
                 t.stop();
             }
+        }
+    }
+    pub fn stop_mcp_server(&self, id: &str) {
+        let tunnels: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| {
+                let info = t.info.lock().unwrap();
+                info.server_id == id && info.source == "mcp"
+            })
+            .cloned()
+            .collect();
+        for tunnel in tunnels {
+            tunnel.stop();
         }
     }
     pub fn stop_all(&self) {
@@ -161,11 +174,14 @@ pub fn validate(op: &Operation) -> Result<()> {
     Ok(())
 }
 
-pub fn operate(
+pub(crate) fn operate(
     state: &Arc<AppState>,
     server: &Server,
+    route: &crate::ssh::ConnectionRoute,
+    settings: &RuntimeSettings,
     op: &Operation,
     source: &str,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     validate(op)?;
     if op.kind == "port_forward_list" {
@@ -185,10 +201,14 @@ pub fn operate(
         }
         return Ok(json!(tunnel.info.lock().unwrap().clone()));
     }
-    let settings = state.settings.lock().unwrap().clone();
-    let generation = state.tunnels.mcp_generation.load(Ordering::SeqCst);
+    if source == "mcp" {
+        anyhow::ensure!(
+            !cancel.is_cancelled(),
+            "MCP server stopped; recreate the tunnel"
+        );
+    }
 
-    let session = crate::ssh::connect_with_settings(server, &settings)?;
+    let session = crate::ssh::connect_route(route, settings)?;
     drop(session);
     let listener = TcpListener::bind(("127.0.0.1", op.local_port))
         .context("Cannot bind local port; it may already be in use")?;
@@ -215,20 +235,7 @@ pub fn operate(
         sockets: Mutex::new(HashMap::new()),
     });
     let weak = Arc::downgrade(state);
-    let original = server.clone();
     let mut entries = state.tunnels.entries.lock().unwrap();
-    if source == "mcp" {
-        anyhow::ensure!(
-            generation == state.tunnels.mcp_generation.load(Ordering::SeqCst)
-                && state
-                    .cancel
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|c| !c.is_cancelled()),
-            "MCP server stopped; recreate the tunnel"
-        );
-    }
     let active = entries
         .values()
         .filter(|t| {
@@ -252,46 +259,57 @@ pub fn operate(
         });
     }
     let worker = tunnel.clone();
-    state
+    let worker_route = route.clone();
+    let worker_settings = settings.clone();
+    entries.insert(id.clone(), tunnel.clone());
+    // Creation and MCP stop are serialized by this map lock: the stop path
+    // cancels the request token before scanning, so either the scan sees this
+    // tunnel or this check sees the cancellation.
+    if source == "mcp" && cancel.is_cancelled() {
+        entries.remove(&id);
+        drop(entries);
+        return Err(crate::error::error(
+            "OPERATION_CANCELLED",
+            "MCP server stopped; the tunnel was not created",
+        ));
+    }
+    if let Err(error) = state
         .database
         .lock()
         .unwrap()
-        .save_tunnel(&tunnel.info.lock().unwrap())?;
+        .save_tunnel(&tunnel.info.lock().unwrap())
+    {
+        entries.remove(&id);
+        return Err(error);
+    }
     let spawned = std::thread::Builder::new()
         .name("ssh-forward".into())
         .spawn(move || {
-            run_listener(listener, &worker, weak, original);
+            run_listener(listener, &worker, weak, worker_route, worker_settings);
         });
     if let Err(error) = spawned {
+        entries.remove(&id);
         state.database.lock().unwrap().delete_tunnel(&id)?;
         return Err(error.into());
     }
-    entries.insert(id, tunnel.clone());
     let info = tunnel.info.lock().unwrap().clone();
     Ok(json!(info))
 }
 
-fn still_allowed(state: &AppState, server: &Server, source: &str) -> bool {
-    !state.settings.lock().unwrap().remote_read_only
-        && state.server(&server.id).is_ok_and(|current| {
-            current.enabled
-                && serde_json::to_value(&current).ok() == serde_json::to_value(server).ok()
-                && (source != "mcp" || current.permits_mcp("port_forward_open"))
-        })
-}
-
-fn run_listener(listener: TcpListener, tunnel: &Arc<Tunnel>, weak: Weak<AppState>, server: Server) {
+fn run_listener(
+    listener: TcpListener,
+    tunnel: &Arc<Tunnel>,
+    weak: Weak<AppState>,
+    route: crate::ssh::ConnectionRoute,
+    settings: RuntimeSettings,
+) {
+    let server = route.target().clone();
     let source = tunnel.info.lock().unwrap().source.clone();
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     while !tunnel.cancel.load(Ordering::SeqCst) {
-        let Some(state) = weak.upgrade() else { break };
-        if !still_allowed(&state, &server, &source) {
-            tunnel.info.lock().unwrap().error =
-                Some("Server configuration or permissions changed; tunnel stopped".into());
+        if weak.strong_count() == 0 {
             break;
         }
-        let settings = state.settings.lock().unwrap().clone();
-        drop(state);
         workers.retain(|w| !w.is_finished());
         match listener.accept() {
             Ok((socket, _)) => {
@@ -301,25 +319,41 @@ fn run_listener(listener: TcpListener, tunnel: &Arc<Tunnel>, weak: Weak<AppState
                     ));
                     continue;
                 }
+
+                let Some(state) = weak.upgrade() else { break };
+                let permit = match state.sessions.acquire_permit(
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&|| tunnel.cancel.load(Ordering::SeqCst)),
+                ) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        tunnel.info.lock().unwrap().error =
+                            Some(crate::error::error_message(&error));
+                        continue;
+                    }
+                };
                 let id = uuid::Uuid::new_v4().to_string();
                 let Ok(control) = socket.try_clone() else {
+                    drop(permit);
                     continue;
                 };
                 tunnel.sockets.lock().unwrap().insert(id.clone(), control);
                 tunnel.info.lock().unwrap().connections += 1;
                 let t = tunnel.clone();
-                let s = server.clone();
+                let s = route.clone();
+                let connection_settings = settings.clone();
                 let cleanup_id = id.clone();
                 match std::thread::Builder::new()
                     .name("ssh-forward-client".into())
                     .spawn(move || {
-                        let result = forward(socket, &t, &s, &settings);
+                        let _permit = permit;
+                        let result = forward(socket, &t, &s, &connection_settings);
                         t.sockets.lock().unwrap().remove(&id);
                         let mut info = t.info.lock().unwrap();
                         info.connections -= 1;
                         if let Err(e) = result {
                             if !t.cancel.load(Ordering::SeqCst) {
-                                info.error = Some(crate::operation_error::error_message(&e));
+                                info.error = Some(crate::error::error_message(&e));
                             }
                         }
                     }) {
@@ -328,7 +362,7 @@ fn run_listener(listener: TcpListener, tunnel: &Arc<Tunnel>, weak: Weak<AppState
                         tunnel.sockets.lock().unwrap().remove(&cleanup_id);
                         let mut info = tunnel.info.lock().unwrap();
                         info.connections -= 1;
-                        info.error = Some(crate::operation_error::error_message(&e.into()));
+                        info.error = Some(crate::error::error_message(&e.into()));
                     }
                 }
             }
@@ -336,8 +370,7 @@ fn run_listener(listener: TcpListener, tunnel: &Arc<Tunnel>, weak: Weak<AppState
                 std::thread::sleep(Duration::from_millis(25))
             }
             Err(e) => {
-                tunnel.info.lock().unwrap().error =
-                    Some(crate::operation_error::error_message(&e.into()));
+                tunnel.info.lock().unwrap().error = Some(crate::error::error_message(&e.into()));
                 break;
             }
         }
@@ -369,61 +402,16 @@ fn run_listener(listener: TcpListener, tunnel: &Arc<Tunnel>, weak: Weak<AppState
     }
 }
 
-fn retry(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-    )
-}
-
-#[derive(Default)]
-struct Pending {
-    bytes: Vec<u8>,
-    offset: usize,
-    eof: bool,
-}
-impl Pending {
-    fn pump(&mut self, from: &mut impl Read, to: &mut impl Write) -> std::io::Result<u64> {
-        if self.offset == self.bytes.len() {
-            self.bytes.clear();
-            self.offset = 0;
-            if !self.eof {
-                let mut buffer = [0; 32768];
-                match from.read(&mut buffer) {
-                    Ok(0) => self.eof = true,
-                    Ok(n) => self.bytes.extend_from_slice(&buffer[..n]),
-                    Err(e) if retry(&e) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        if self.offset < self.bytes.len() {
-            match to.write(&self.bytes[self.offset..]) {
-                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                Ok(n) => {
-                    self.offset += n;
-                    return Ok(n as u64);
-                }
-                Err(e) if retry(&e) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(0)
-    }
-    fn done(&self) -> bool {
-        self.eof && self.offset == self.bytes.len()
-    }
-}
 fn forward(
     mut socket: TcpStream,
     tunnel: &Tunnel,
-    server: &Server,
+    route: &crate::ssh::ConnectionRoute,
     settings: &crate::model::RuntimeSettings,
 ) -> Result<()> {
     if tunnel.cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let session = crate::ssh::connect_with_settings(server, settings)?;
+    let (session, _) = crate::ssh::connect_route(route, settings)?;
     if tunnel.cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -437,27 +425,25 @@ fn forward(
     socket.set_nonblocking(true)?;
     session.set_blocking(false);
     session.set_keepalive(true, 15);
-    let mut up = Pending::default();
-    let mut down = Pending::default();
+    let mut relay = crate::ssh::transport::Relay::default();
     let mut sent_eof = false;
     let mut received_eof = false;
     let mut keepalive = Instant::now();
     while !tunnel.cancel.load(Ordering::SeqCst) {
-        let sent = up.pump(&mut socket, &mut channel)?;
-        let received = down.pump(&mut channel, &mut socket)?;
+        let (sent, received) = relay.pump(&mut socket, &mut channel)?;
         if sent + received > 0 {
             let mut i = tunnel.info.lock().unwrap();
             i.bytes_sent += sent;
             i.bytes_received += received;
         }
-        if up.done() && !sent_eof {
+        if relay.up_done() && !sent_eof {
             match channel.send_eof() {
                 Ok(()) => sent_eof = true,
                 Err(e) if e.code() == ssh2::ErrorCode::Session(-37) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        if down.done() && !received_eof {
+        if relay.down_done() && !received_eof {
             socket.shutdown(Shutdown::Write)?;
             received_eof = true;
         }
@@ -610,8 +596,11 @@ mod tests {
                 .insert("test".into(), tunnel.clone());
             let t = tunnel.clone();
             let weak = Arc::downgrade(&state);
-            let original = server.clone();
-            let worker = std::thread::spawn(move || run_listener(listener, &t, weak, original));
+            let route = crate::ssh::ConnectionRoute::new(vec![server.clone()]);
+            let tunnel_settings = state.settings.lock().unwrap().clone();
+            let worker = std::thread::spawn(move || {
+                run_listener(listener, &t, weak, route, tunnel_settings)
+            });
             match mode {
                 "permission" => {
                     let mut s = server.clone();
@@ -631,7 +620,18 @@ mod tests {
                         tunnel_id: "test".into(),
                         ..Default::default()
                     };
-                    operate(&state, &server, &op, "desktop").unwrap();
+                    let route = crate::ssh::ConnectionRoute::new(vec![server.clone()]);
+                    let settings = state.settings.lock().unwrap().clone();
+                    operate(
+                        &state,
+                        &server,
+                        &route,
+                        &settings,
+                        &op,
+                        "desktop",
+                        &crate::operation::Cancel::default(),
+                    )
+                    .unwrap();
                 }
             }
             worker.join().unwrap();
@@ -657,28 +657,5 @@ mod tests {
         assert!(validate(&op).is_err());
         op.kind = "port_forward_close".into();
         assert!(validate(&op).is_err());
-    }
-    #[test]
-    fn pump_preserves_partial_writes_and_half_close() {
-        struct Slow(Vec<u8>);
-        impl Write for Slow {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                let n = b.len().min(3);
-                self.0.extend_from_slice(&b[..n]);
-                Ok(n)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let data = vec![42; 100_000];
-        let mut input = std::io::Cursor::new(data.clone());
-        let mut output = Slow(Vec::new());
-        let mut pending = Pending::default();
-        while !pending.done() {
-            pending.pump(&mut input, &mut output).unwrap();
-            assert!(pending.bytes.len() <= 32768);
-        }
-        assert_eq!(output.0, data);
     }
 }

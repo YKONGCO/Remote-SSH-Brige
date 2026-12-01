@@ -1,7 +1,7 @@
 use crate::{
     model::Operation,
     state::AppState,
-    transfers::{self, TransferSpec},
+    transfer::{self, TransferSpec},
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -151,7 +151,11 @@ fn plan(
     } else {
         let mut connection = settings.clone();
         connection.io_timeout_secs = settings.transfers.io_timeout_secs;
-        Some(state.sftp_sessions.acquire(server, &connection)?)
+        Some(state.sessions.acquire(
+            &state.route(&server.id)?,
+            &connection,
+            crate::ssh::pool::Purpose::Transfer,
+        )?)
     };
     let result = (|| -> Result<Plan> {
         let sftp = match lease.as_mut() {
@@ -193,7 +197,7 @@ fn plan(
                     "INVALID_ARGUMENT: Recursive upload does not follow symlinks"
                 );
                 spec.directory = metadata.is_dir();
-                transfers::local_path(&spec, true, settings, source)?;
+                transfer::local_path(&spec, true, settings, source)?;
                 if spec.directory {
                     directory_item = true;
                     anyhow::ensure!(
@@ -218,14 +222,14 @@ fn plan(
                 }
             } else {
                 let sftp = sftp.as_ref().unwrap();
-                let resolved = crate::ssh::remote_path(sftp, server, &remote, false)?;
+                let resolved = crate::files::remote_path(sftp, server, &remote, false)?;
                 let metadata = sftp.lstat(Path::new(&remote))?;
                 anyhow::ensure!(
                     (metadata.perm.unwrap_or(0) & 0o170000) != 0o120000,
                     "INVALID_ARGUMENT: Recursive download does not follow symlinks"
                 );
                 spec.directory = metadata.is_dir();
-                transfers::local_path(&spec, false, settings, source)?;
+                transfer::local_path(&spec, false, settings, source)?;
                 if spec.directory {
                     directory_item = true;
                     anyhow::ensure!(
@@ -281,7 +285,7 @@ fn plan(
         let healthy = result
             .as_ref()
             .err()
-            .is_none_or(|error| !crate::transfer_engine::session_unhealthy(error));
+            .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
         lease.release(healthy);
     }
     result
@@ -303,7 +307,10 @@ pub async fn start(
     let result = start_inner(state.clone(), direction, request, options, source).await;
     if result.is_err() && source == "mcp" {
         if let Ok(server) = state.server(&op.server_id) {
-            state.log(&server, source, &op, &result, 0)?;
+            // Audit write failure must not override the real operation result.
+            if let Err(error) = state.log(&server, source, &op, &result, 0) {
+                eprintln!("Audit write failed for transfer start: {error:#}");
+            }
         }
     }
     result
@@ -320,7 +327,7 @@ async fn start_inner(
     anyhow::ensure!(server.enabled, "SERVER_DISABLED: Server is disabled");
     let kind = direction.kind();
     if source == "mcp" {
-        crate::file_tools::require_mcp_permissions(&server, &[kind, "transfer"])?;
+        crate::files::require_mcp_permissions(&server, &[kind, "transfer"])?;
     }
     let settings = state.settings.lock().unwrap().clone();
     let check = Operation {
@@ -356,7 +363,7 @@ async fn start_inner(
             transfer_request: Some(spec),
             ..Default::default()
         };
-        return transfers::start(state, op, source).await;
+        return transfer::start(state, op, source).await;
     }
     let group = uuid::Uuid::new_v4().to_string();
     state.transfers.register_group(&group, options.on_error);
@@ -379,12 +386,12 @@ async fn start_inner(
             transfer_request: Some(spec),
             ..Default::default()
         };
-        match transfers::start(state.clone(), op.clone(), source).await {
+        match transfer::start(state.clone(), op.clone(), source).await {
             Ok(task) => {
                 results.push(json!({"transfer_id":task["transfer_id"],"status":task["status"],"remote_path":task["remote_path"]}))
             }
             Err(error) => {
-                results.push(json!({"remote_path":remote_path,"error":crate::operation_error::error_response(&error,&op)}));
+                results.push(json!({"remote_path":remote_path,"error":crate::error::error_response(&error,&op)}));
                 if options.on_error == BatchErrorPolicy::FailFast {
                     stopped = true;
                 }

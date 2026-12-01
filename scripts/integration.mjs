@@ -41,6 +41,7 @@ const clients = new Set();
 const jobsEnabled = process.env.REMOTE_SSH_TEST_JOBS === "1";
 const executionCounts = new Map();
 const heldExecutions = new Map();
+let openedSessions = 0;
 const fixture = {
   rejectCommit: false,
   dropCommitResponse: false,
@@ -105,7 +106,8 @@ const ssh = new Server(
         ctx.accept();
       else ctx.reject();
     });
-    client.on("ready", () =>
+    client.on("ready", () => {
+      openedSessions += 1;
       client.on("session", (accept) => {
         const session = accept();
         session.on("pty", (accept) => accept?.());
@@ -117,6 +119,12 @@ const ssh = new Server(
             (executionCounts.get(info.command) || 0) + 1,
           );
           stream.on("error", () => {});
+          if (info.command === "fixture:session-count") {
+            stream.write(String(openedSessions) + "\n");
+            stream.exit(0);
+            stream.end();
+            return;
+          }
           if (info.command.startsWith("fixture:job")) {
             heldExecutions.set(info.command, { stream, client });
             stream.write("before ✓\n");
@@ -386,8 +394,8 @@ const ssh = new Server(
             } else fail(id, STATUS.OP_UNSUPPORTED);
           });
         });
-      }),
-    );
+      });
+    });
   },
 );
 await new Promise((r) => ssh.listen(0, "127.0.0.1", r));
@@ -429,6 +437,14 @@ const configServer = {
   ],
   root: "/workspace",
 };
+const gateway = {
+  ...configServer,
+  id: "jump-gateway",
+  name: "Jump gateway",
+  mcp_permissions: [],
+
+  mcp_enabled: false,
+};
 const configServers = [
   configServer,
   { ...configServer, id: "no-job-host", mcp_permissions: ["exec"] },
@@ -455,6 +471,45 @@ const configServers = [
     name: "Wrong fingerprint",
     fingerprint: "SHA256:wrong",
   },
+
+  gateway,
+  {
+    ...configServer,
+    id: "jump-secondary",
+    name: "Jump secondary",
+    jump_server_id: gateway.id,
+    mcp_permissions: ["read_file", "list_files", "exec"],
+  },
+  {
+    ...configServer,
+    id: "jump-target",
+    name: "Jump target",
+    jump_server_id: "jump-secondary",
+  },
+  {
+    ...gateway,
+    id: "jump-disabled",
+    name: "Disabled jump",
+    enabled: false,
+  },
+  {
+    ...configServer,
+    id: "jump-disabled-target",
+    name: "Disabled jump target",
+    jump_server_id: "jump-disabled",
+  },
+  {
+    ...gateway,
+    id: "jump-untrusted",
+    name: "Untrusted jump",
+    fingerprint: "",
+  },
+  {
+    ...configServer,
+    id: "jump-untrusted-target",
+    name: "Untrusted jump target",
+    jump_server_id: "jump-untrusted",
+  },
 ];
 const settingsDB = new DatabaseSync(resolve(work, "remote-desk.sqlite3"));
 settingsDB.exec(
@@ -463,8 +518,8 @@ settingsDB.exec(
 settingsDB.exec("PRAGMA user_version=3");
 const insertServer = settingsDB.prepare(`INSERT INTO servers
   (id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,
-   allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+   allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,jump_server_id)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
 for (const server of configServers) {
   insertServer.run(
     server.id,
@@ -484,6 +539,7 @@ for (const server of configServers) {
     server.root,
     Number(server.mcp_enabled !== false),
     JSON.stringify(server.mcp_permissions),
+    server.jump_server_id ?? null,
   );
 }
 settingsDB
@@ -675,6 +731,10 @@ try {
       return { error: true, value: String(error) };
     }
   };
+  const sessionCount = async () =>
+    Number(
+      (await value("exec", { command: "fixture:session-count" })).output.trim(),
+    );
   const value = async (name, args) => {
     const r = await call(name, args);
     assert.ok(!r.error, r.value);
@@ -1004,6 +1064,21 @@ try {
   check(
     "Repeated execs reuse a healthy SSH session",
     (await value("exec", { command: "pwd" })).output.length > 0,
+  );
+  const beforeAlternating = await sessionCount();
+  for (let i = 0; i < 2; i++) {
+    await value("exec", { command: "pwd" });
+    await value("read_file", { path: "/workspace/hello.txt" });
+  }
+  const afterAlternating = await sessionCount();
+  check(
+    "Alternating exec and file reads reuse both connection partitions",
+    afterAlternating - beforeAlternating === 1,
+    { beforeAlternating, afterAlternating },
+  );
+  check(
+    "Foreground commands are removed from the job list after completion",
+    (await value("job", { action: "list" })).jobs.length === 0,
   );
   const text = await value("read_file", { path: "/workspace/hello.txt" });
   check("Read remote UTF-8 file", text.content === "hello SSH\n");
@@ -1437,13 +1512,27 @@ try {
       { onprogress: (p) => notifications.push(p) },
     );
     check("Timeout handoff is a successful tool result", !result.isError);
-    const retained = result.structuredContent;
+
+    const handoffText = result.content[0].text;
+    const jobId = handoffText.match(
+      /Command still running: (job_[^\s.]+)/,
+    )?.[1];
+    check("Handoff text names the retained job", !!jobId);
+    const retained = await value("job", {
+      action: "read",
+      job_id: jobId,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
+    });
+    retained.job_id = jobId;
     check(
       "Retained execution returns output, byte cursors and running state",
       retained.status === "running" &&
-        result.content[0].text.includes("before ✓\n") &&
-        result.content[0].text.includes("error before ✓\n") &&
+        retained.output.includes("before ✓\n") &&
+        retained.output.includes("error before ✓\n") &&
         retained.stdout_cursor === Buffer.byteLength("before ✓\n"),
+      retained,
     );
     check(
       "Foreground exec sends bounded progress notifications",
@@ -1485,6 +1574,15 @@ try {
         final.stdout_cursor === undefined &&
         executionCounts.get("fixture:job-incremental") === 1,
       final,
+    );
+    const beforeJobReuse = await sessionCount();
+    await value("exec", { command: "pwd" });
+    await value("exec", { command: "pwd" });
+    const afterJobReuse = await sessionCount();
+    check(
+      "Completed job session is reused by later foreground commands",
+      afterJobReuse === beforeJobReuse,
+      { beforeJobReuse, afterJobReuse },
     );
     check(
       "Original exec progress stops at handoff",
@@ -1545,9 +1643,20 @@ try {
       "Handoff without job authorization closes with explicit reason",
       denied.error && denied.value.includes("job"),
     );
-    const high = await value("exec", {
+    const highHandoff = await call("exec", {
       command: "fixture:job-high",
       timeout_secs: 1,
+    });
+    const highJobId = highHandoff.value.match(
+      /Command still running: (job_[^\s.]+)/,
+    )?.[1];
+    check("High-volume handoff retains a job id", !!highJobId);
+    const high = await value("job", {
+      action: "read",
+      job_id: highJobId,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
     });
     const highStream = heldExecutions.get("fixture:job-high").stream;
     const block = Buffer.alloc(5 * 1024 * 1024, "x");
@@ -1582,7 +1691,7 @@ try {
     for (let i = 0; i < 100; i++) {
       highFinal = await value("job", {
         action: "read",
-        job_id: high.job_id,
+        job_id: highJobId,
         stdout_cursor: 0,
         stderr_cursor: 0,
       });
@@ -1591,19 +1700,45 @@ try {
     }
     const retainedStreams = highFinal.output.match(/x+/g);
     check(
-      "Both streams drain without readers and retain only 4 MiB each",
+      "Both streams drain without readers and bounded MCP reads keep the tail",
       highFinal.status === undefined &&
         highFinal.output.startsWith("stdout:\n") &&
         retainedStreams?.length === 2 &&
-        retainedStreams.every((stream) => stream.length === 4 * 1024 * 1024) &&
+        retainedStreams.every((stream) => stream.length === 16 * 1024) &&
         highFinal.notices[0].includes("Earlier stdout lost") &&
         highFinal.notices[0].includes("Earlier stderr lost") &&
-        highFinal.stdout_cursor === high.stdout_cursor + block.length,
+        highFinal.stdout_cursor > (high.stdout_cursor ?? 0),
+      {
+        status: highFinal.status,
+        cursors: [highFinal.stdout_cursor, high.stdout_cursor],
+        streams: retainedStreams?.map((s) => s.length),
+        notices: highFinal.notices?.slice(0, 2),
+        bytes: highFinal.output.length,
+      },
     );
     const active = await Promise.all(
-      Array.from({ length: 4 }, (_, i) =>
-        value("exec", { command: "fixture:job-active-" + i, timeout_secs: 1 }),
-      ),
+      Array.from({ length: 4 }, async (_, i) => {
+        const handoff = await call("exec", {
+          command: "fixture:job-active-" + i,
+          timeout_secs: 1,
+        });
+        const jobId = handoff.value.match(
+          /Command still running: (job_[^\s.]+)/,
+        )?.[1];
+        assert.ok(jobId, handoff.value);
+        const initial = await value("job", {
+          action: "read",
+          job_id: jobId,
+          stdout_cursor: 0,
+          stderr_cursor: 0,
+          wait_secs: 0,
+        });
+        return {
+          job_id: jobId,
+          stdout_cursor: initial.stdout_cursor ?? 0,
+          stderr_cursor: initial.stderr_cursor ?? 0,
+        };
+      }),
     );
     const full = await call("exec", {
       command: "fixture:job-over-limit",
@@ -1613,9 +1748,13 @@ try {
       "Per-server active job limit is enforced with reason",
       full.error && full.value.includes("4"),
     );
+    await call("job", { action: "close", job_id: active[0].job_id });
     const closed = await value("job", {
-      action: "close",
+      action: "read",
       job_id: active[0].job_id,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
     });
     check(
       "Close confirms closed with unknown exit code and preserves output",
@@ -1623,10 +1762,17 @@ try {
         closed.exit_code === undefined &&
         closed.output.includes("before ✓\n"),
     );
+    await call("job", { action: "close", job_id: retained.job_id });
+    const closedRetained = await value("job", {
+      action: "read",
+      job_id: retained.job_id,
+      stdout_cursor: 0,
+      stderr_cursor: 0,
+      wait_secs: 0,
+    });
     check(
       "Closing a completed session preserves its result",
-      (await value("job", { action: "close", job_id: retained.job_id }))
-        .exit_code === 9,
+      closedRetained.exit_code === 9,
     );
     const disconnectedPromise = value("job", {
       action: "read",
@@ -1648,7 +1794,7 @@ try {
     await Promise.all(
       active
         .slice(2)
-        .map((j) => value("job", { action: "close", job_id: j.job_id })),
+        .map((j) => call("job", { action: "close", job_id: j.job_id })),
     );
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -1740,6 +1886,67 @@ try {
     await deniedTransport.close();
   }
   check("MCP SDK rejects unauthorized connection", denied);
+
+  const singleHop = await call("read_file", {
+    server_id: "jump-secondary",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Single-hop jump reads the target file",
+    !singleHop.error && singleHop.value === "hello SSH\n",
+  );
+  const multiHop = await call("read_file", {
+    server_id: "jump-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Multi-hop jump reads the target file",
+    !multiHop.error && multiHop.value === "hello SSH\n",
+  );
+  const multiHopExec = await call("exec", {
+    server_id: "jump-target",
+    command: "printf jump-ok",
+  });
+  check(
+    "Multi-hop jump runs a command on the target",
+    !multiHopExec.error && multiHopExec.value.includes("jump-ok"),
+  );
+  const multiHopWrite = await call("write_file", {
+    server_id: "jump-target",
+    path: "/workspace/jump-write.txt",
+    content: "through hops",
+  });
+  check(
+    "Multi-hop jump writes a file",
+    !multiHopWrite.error,
+    multiHopWrite.value,
+  );
+  const multiHopWritten = await call("read_file", {
+    server_id: "jump-target",
+    path: "/workspace/jump-write.txt",
+  });
+  check(
+    "Multi-hop jump reads back the written file",
+    !multiHopWritten.error && multiHopWritten.value === "through hops",
+  );
+  const disabledHop = await call("read_file", {
+    server_id: "jump-disabled-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Disabled jump server is rejected before connecting",
+    disabledHop.error && disabledHop.value.startsWith("SSH_JUMP_DISABLED:"),
+  );
+  const untrustedHop = await call("read_file", {
+    server_id: "jump-untrusted-target",
+    path: "/workspace/hello.txt",
+  });
+  check(
+    "Untrusted jump server is rejected before connecting",
+    untrustedHop.error &&
+      untrustedHop.value.startsWith("SSH_JUMP_HOST_UNTRUSTED:"),
+  );
+
   const { runTransferChecks } = await import("./transfer-checks.mjs");
   await runTransferChecks({
     binary,

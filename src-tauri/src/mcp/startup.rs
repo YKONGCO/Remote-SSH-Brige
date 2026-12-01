@@ -1,11 +1,13 @@
-use crate::{clients, mcp, state::AppState};
+use crate::{clients, state::AppState};
 use anyhow::Result;
 use std::sync::Arc;
 
+#[allow(dead_code)]
 pub async fn run(state: Arc<AppState>) {
     run_with_targets(state, clients::targets).await;
 }
 
+#[allow(dead_code)]
 async fn run_with_targets(
     state: Arc<AppState>,
     targets: impl FnOnce() -> Result<Vec<clients::ClientTarget>> + Send + 'static,
@@ -15,7 +17,7 @@ async fn run_with_targets(
         return;
     }
     let result = async {
-        let status = mcp::start_on(state.clone(), settings.mcp_port, &settings.mcp_host).await?;
+        let status = super::start_on(state.clone(), settings.mcp_port, &settings.mcp_host).await?;
 
         let _guard = state.service_lock.lock().await;
         tokio::task::spawn_blocking(move || clients::refresh_configured(&targets()?, &status))
@@ -31,7 +33,10 @@ async fn run_with_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{McpStatus, RuntimeSettings};
+    use crate::{
+        mcp,
+        model::{McpStatus, RuntimeSettings},
+    };
 
     fn workspace() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();

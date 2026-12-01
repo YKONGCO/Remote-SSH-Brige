@@ -1,8 +1,8 @@
 use anyhow::Result;
 use remote_ssh_brige_lib::{
-    file_tools::{self, error, error_code},
+    files::remove::{FileSystem, Kind, Metadata, MAX_DEPTH, MAX_ENTRIES},
+    files::{self, error, error_code},
     model::{FileRequest, Operation, RuntimeSettings, Server},
-    safe_remove::{self, FileSystem, Kind, Metadata, MAX_DEPTH, MAX_ENTRIES},
     security,
 };
 use std::{
@@ -152,12 +152,12 @@ fn exact_file_cleanup_is_idempotent_and_missing_can_be_strict() {
     fs.add("/tmp", Kind::Directory);
     fs.add("/tmp/mcp_test_remote_ssh.txt", Kind::File);
     assert_eq!(
-        safe_remove::remove(&fs, "/", "/tmp/mcp_test_remote_ssh.txt", false, true).unwrap()
+        files::remove::remove(&fs, "/", "/tmp/mcp_test_remote_ssh.txt", false, true).unwrap()
             ["removed"],
         true
     );
     fs.add("/workspace/mcp_test_remote_ssh.txt", Kind::File);
-    let result = safe_remove::remove(
+    let result = files::remove::remove(
         &fs,
         "/workspace",
         "/workspace/mcp_test_remote_ssh.txt",
@@ -167,7 +167,7 @@ fn exact_file_cleanup_is_idempotent_and_missing_can_be_strict() {
     .unwrap();
     assert_eq!(result["removed_entries"], 1);
     assert_eq!(result["removed"], true);
-    let again = safe_remove::remove(
+    let again = files::remove::remove(
         &fs,
         "/workspace",
         "/workspace/mcp_test_remote_ssh.txt",
@@ -179,7 +179,7 @@ fn exact_file_cleanup_is_idempotent_and_missing_can_be_strict() {
     assert_eq!(again["removed_entries"], 0);
     assert_eq!(
         error_code(
-            &safe_remove::remove(
+            &files::remove::remove(
                 &fs,
                 "/workspace",
                 "/workspace/mcp_test_remote_ssh.txt",
@@ -191,7 +191,7 @@ fn exact_file_cleanup_is_idempotent_and_missing_can_be_strict() {
         "NOT_FOUND"
     );
     assert_eq!(
-        safe_remove::remove(&fs, "/workspace", "/workspace/missing/child", false, true).unwrap()
+        files::remove::remove(&fs, "/workspace", "/workspace/missing/child", false, true).unwrap()
             ["missing"],
         true
     );
@@ -205,13 +205,13 @@ fn non_empty_directory_requires_recursive_and_preflight_does_not_delete() {
     fs.add("/workspace/tree/sub/b", Kind::File);
     assert_eq!(
         error_code(
-            &safe_remove::remove(&fs, "/workspace", "/workspace/tree", false, true).unwrap_err()
+            &files::remove::remove(&fs, "/workspace", "/workspace/tree", false, true).unwrap_err()
         ),
         "DIRECTORY_NOT_EMPTY"
     );
     assert!(fs.removed.borrow().is_empty());
     assert_eq!(
-        safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap()
+        files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap()
             ["removed_entries"],
         4
     );
@@ -225,7 +225,7 @@ fn symlinks_are_unlinked_without_following_external_or_dangling_targets() {
     fs.link("/workspace/dangling", "/outside/missing");
     for p in ["/workspace/external", "/workspace/dangling"] {
         assert_eq!(
-            safe_remove::remove(&fs, "/workspace", p, true, true).unwrap()["kind"],
+            files::remove::remove(&fs, "/workspace", p, true, true).unwrap()["kind"],
             "symlink"
         );
     }
@@ -233,7 +233,7 @@ fn symlinks_are_unlinked_without_following_external_or_dangling_targets() {
     fs.add("/workspace/tree", Kind::Directory);
     fs.link("/workspace/tree/link", "/outside");
     assert_eq!(
-        safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap()
+        files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap()
             ["removed_entries"],
         2
     );
@@ -253,13 +253,13 @@ fn protects_roots_system_directories_and_path_boundaries() {
         "/workspace/./file",
     ] {
         assert!(
-            safe_remove::remove(&fs, "/workspace", p, true, true).is_err(),
+            files::remove::remove(&fs, "/workspace", p, true, true).is_err(),
             "{p}"
         );
     }
     for p in ["/", "/etc", "/tmp", "/var", "/home", "/usr"] {
         assert_eq!(
-            error_code(&safe_remove::remove(&fs, "/", p, true, true).unwrap_err()),
+            error_code(&files::remove::remove(&fs, "/", p, true, true).unwrap_err()),
             "PROTECTED_PATH"
         );
     }
@@ -268,7 +268,7 @@ fn protects_roots_system_directories_and_path_boundaries() {
     fs.add("/outside/file", Kind::File);
     assert_eq!(
         error_code(
-            &safe_remove::remove(&fs, "/workspace", "/workspace/escape/file", false, true)
+            &files::remove::remove(&fs, "/workspace", "/workspace/escape/file", false, true)
                 .unwrap_err()
         ),
         "PATH_OUTSIDE_ROOT"
@@ -280,13 +280,13 @@ fn configured_root_alias_is_supported_but_cannot_itself_be_deleted() {
     fs.link("/alias", "/workspace");
     fs.add("/workspace/file", Kind::File);
     assert!(
-        safe_remove::remove(&fs, "/alias", "/alias/file", false, true).unwrap()["removed"]
+        files::remove::remove(&fs, "/alias", "/alias/file", false, true).unwrap()["removed"]
             .as_bool()
             .unwrap()
     );
     for p in ["/alias", "/workspace"] {
         assert_eq!(
-            error_code(&safe_remove::remove(&fs, "/alias", p, true, true).unwrap_err()),
+            error_code(&files::remove::remove(&fs, "/alias", p, true, true).unwrap_err()),
             "PROTECTED_PATH"
         );
     }
@@ -300,7 +300,7 @@ fn recursion_limits_fail_before_any_mutation() {
     }
     assert_eq!(
         error_code(
-            &safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
+            &files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
         ),
         "REMOVE_LIMIT"
     );
@@ -313,7 +313,7 @@ fn recursion_limits_fail_before_any_mutation() {
     }
     assert_eq!(
         error_code(
-            &safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
+            &files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
         ),
         "REMOVE_LIMIT"
     );
@@ -328,7 +328,7 @@ fn parent_changed_to_symlink_stops_before_deletion() {
     *fs.swap.borrow_mut() = Some((4, "/workspace/tree".into(), "/outside".into()));
     assert_eq!(
         error_code(
-            &safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
+            &files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err()
         ),
         "PATH_CHANGED"
     );
@@ -344,9 +344,9 @@ fn failed_recursive_deletion_reports_acknowledged_partial_progress() {
     }
     *fs.fail.borrow_mut() = Some(("/workspace/tree/b".into(), "PERMISSION_DENIED", false));
     let failure =
-        safe_remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err();
+        files::remove::remove(&fs, "/workspace", "/workspace/tree", true, true).unwrap_err();
     let details = failure
-        .downcast_ref::<file_tools::FileError>()
+        .downcast_ref::<files::FileError>()
         .unwrap()
         .details
         .as_ref()
@@ -362,9 +362,9 @@ fn lost_delete_response_is_not_reported_as_a_clean_failure() {
     fs.add("/workspace/file", Kind::File);
     *fs.fail.borrow_mut() = Some(("/workspace/file".into(), "COMMIT_STATUS_UNKNOWN", true));
     let failure =
-        safe_remove::remove(&fs, "/workspace", "/workspace/file", false, true).unwrap_err();
+        files::remove::remove(&fs, "/workspace", "/workspace/file", false, true).unwrap_err();
     let details = failure
-        .downcast_ref::<file_tools::FileError>()
+        .downcast_ref::<files::FileError>()
         .unwrap()
         .details
         .as_ref()
@@ -424,8 +424,8 @@ fn deletion_permission_is_opt_in_and_respects_global_protection() {
     )
     .is_ok());
     assert_eq!(
-        remote_ssh_brige_lib::command_policy::assess("rm /tmp/test", &settings).decision,
-        remote_ssh_brige_lib::command_policy::Decision::RequireApproval
+        remote_ssh_brige_lib::security::policy::assess("rm /tmp/test", &settings).decision,
+        remote_ssh_brige_lib::security::policy::Decision::RequireApproval
     );
     settings.remote_read_only = true;
     assert!(security::check(&settings, &op, "mcp").is_err());

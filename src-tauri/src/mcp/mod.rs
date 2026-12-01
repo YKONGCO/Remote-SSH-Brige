@@ -1,5 +1,9 @@
-use crate::mcp_args::*;
-use crate::transfer_planner::{Direction, StartOptions, TransferRequest};
+pub(crate) mod args;
+pub(crate) mod response;
+pub(crate) mod startup;
+
+use crate::mcp::args::*;
+use crate::transfer::planner::{Direction, StartOptions, TransferRequest};
 use crate::{model::*, state::AppState};
 use anyhow::Result;
 use axum::{
@@ -133,7 +137,7 @@ impl RemoteMcp {
                 result = &mut execution => break result,
                 Some(chunk) = rx.recv(), if token.is_some() => {
                     if let (Some(ctx), Some(token)) = (&ctx, &token) {
-                        if let Some(message) = crate::mcp_response::progress(&chunk) {
+                        if let Some(message) = crate::mcp::response::progress(&chunk) {
                             count += 1;
                             let notification = ProgressNotificationParam::new(ProgressToken(token.clone()), count as f64).with_message(message);
                             let _ = tokio::time::timeout(std::time::Duration::from_millis(100), ctx.peer.notify_progress(notification)).await;
@@ -142,7 +146,7 @@ impl RemoteMcp {
                 }
             }
         };
-        crate::mcp_response::from_outcome(&op, outcome)
+        crate::mcp::response::from_outcome(&op, outcome)
     }
     #[tool(description = "List available servers: id, name, host and file root.")]
     async fn list_servers(&self, Parameters(_a): Parameters<EmptyArgs>) -> CallToolResult {
@@ -252,7 +256,7 @@ impl RemoteMcp {
                 }
             })
         })();
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &Operation {
                 kind: "server_info".into(),
                 server_id: a.server_id,
@@ -311,9 +315,9 @@ impl RemoteMcp {
             server_id: a.server_id.clone(),
             ..Default::default()
         };
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &op,
-            crate::transfer_planner::start(
+            crate::transfer::planner::start(
                 self.state.clone(),
                 Direction::Upload,
                 a,
@@ -332,9 +336,9 @@ impl RemoteMcp {
             server_id: a.server_id.clone(),
             ..Default::default()
         };
-        crate::mcp_response::from_outcome(
+        crate::mcp::response::from_outcome(
             &op,
-            crate::transfer_planner::start(
+            crate::transfer::planner::start(
                 self.state.clone(),
                 Direction::Download,
                 a,
@@ -441,16 +445,11 @@ impl RemoteMcp {
             kind: kind.into(),
             ..Default::default()
         };
-        match self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
-            Ok(()) => crate::mcp_response::success(&op, &data),
-            Err(error) => crate::mcp_response::failure(
-                &op,
-                &crate::operation_error::with_stage(
-                    error.context("Audit log write failed"),
-                    "audit",
-                ),
-            ),
+        // Audit write failure must not override the real operation result.
+        if let Err(error) = self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
+            eprintln!("Audit log write failed: {error:#}");
         }
+        crate::mcp::response::success(&op, &data)
     }
 }
 #[tool_handler(router = self.tool_router)]
@@ -495,7 +494,7 @@ impl ServerHandler for RemoteMcp {
             .await
             .map(|response| match response {
                 CallToolResponse::Complete(result) => {
-                    crate::mcp_response::normalize_tool_result(result).into()
+                    crate::mcp::response::normalize_tool_result(result).into()
                 }
                 response => response,
             })
@@ -505,7 +504,7 @@ impl ServerHandler for RemoteMcp {
                 } else {
                     error.message.to_string()
                 };
-                error.message = crate::mcp_response::bounded(&message, 4096).into();
+                error.message = crate::mcp::response::bounded(&message, 4096).into();
                 error.data = None;
                 error
             })
@@ -681,7 +680,10 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
 }
 pub async fn stop(state: Arc<AppState>) -> Result<()> {
     let _guard = state.service_lock.lock().await;
-    if let Some(cancel) = state.cancel.lock().unwrap().take() {
+    // Keep the cancelled token in place instead of replacing it with `None`:
+    // in-flight requests that observe the shared slot must still see the
+    // cancellation rather than a missing token.
+    if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }
     state.tunnels.stop_mcp();

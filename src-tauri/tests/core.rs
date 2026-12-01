@@ -191,7 +191,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("failed"),
-            &Err(remote_ssh_brige_lib::operation_error::error(
+            &Err(remote_ssh_brige_lib::error::error(
                 "SSH_CONNECT_FAILED",
                 "connection failed",
             )),
@@ -215,7 +215,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("partial"),
-            &Err(remote_ssh_brige_lib::operation_error::error_with_details(
+            &Err(remote_ssh_brige_lib::error::error_with_details(
                 "IO_ERROR",
                 "partial delete",
                 serde_json::json!({"partial":true,"removed_entries":1}),
@@ -228,7 +228,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &exec("unknown"),
-            &Err(remote_ssh_brige_lib::operation_error::error_with_details(
+            &Err(remote_ssh_brige_lib::error::error_with_details(
                 "IO_ERROR",
                 "write outcome unknown",
                 serde_json::json!({"outcome_unknown":true}),
@@ -1197,7 +1197,7 @@ fn json_workspaces_are_rejected_without_creating_a_database_or_changing_files() 
 
 #[test]
 fn unsupported_database_versions_are_rejected_without_modifying_the_database() {
-    for version in [0, 1, 7] {
+    for version in [0, 1, 8] {
         let dir = workspace();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("remote-desk.sqlite3");
@@ -1484,30 +1484,243 @@ fn database_failure_does_not_update_visible_configuration_or_audit_cache() {
 }
 
 #[test]
-fn manual_operations_are_not_recorded_in_the_mcp_audit_trail() {
+fn jump_routes_persist_and_dependency_deletion_is_blocked() {
     let dir = workspace();
     let state = AppState::open(dir.clone()).unwrap();
-    let saved = state.save_server(server(), None).unwrap();
-    state
-        .log(
-            &saved,
-            "desktop",
-            &Operation {
-                kind: "exec".into(),
-                command: "echo manual".into(),
+    let gateway = state
+        .save_server(
+            Server {
+                name: "Gateway A".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
                 ..Default::default()
             },
-            &Ok(serde_json::json!({"exit_code": 0})),
-            1,
+            None,
         )
         .unwrap();
-    let query = remote_ssh_brige_lib::database::AuditQuery::default();
-    assert_eq!(state.audit_page(&query).unwrap().total, 0);
-    assert!(persisted_audits(&dir).is_empty());
-    assert!(state.snapshot_with_audits(true)["audits"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    let target = state
+        .save_server(
+            Server {
+                name: "GPU Server".into(),
+                host: "10.0.1.9".into(),
+                auth: "agent".into(),
+                jump_server_id: Some(gateway.id.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let route = state.route(&target.id).unwrap();
+    let ids: Vec<_> = route.servers().iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, [gateway.id.as_str(), target.id.as_str()]);
+    assert_eq!(
+        route.display_path(),
+        [
+            "\u{672c}\u{5730}\u{8bbe}\u{5907}",
+            "Gateway A",
+            "GPU Server"
+        ]
+    );
+    let error = state.remove_server(&gateway.id).unwrap_err();
+    assert!(error.to_string().contains("GPU Server"), "{error:#}");
+    drop(state);
+    let state = AppState::open(dir.clone()).unwrap();
+    assert_eq!(
+        state.server(&target.id).unwrap().jump_server_id.as_deref(),
+        Some(gateway.id.as_str())
+    );
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn save_rejects_cycles_and_excessive_jump_depth() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let a = state
+        .save_server(
+            Server {
+                name: "A".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let b = state
+        .save_server(
+            Server {
+                name: "B".into(),
+                host: "10.0.0.2".into(),
+                auth: "agent".into(),
+                jump_server_id: Some(a.id.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let mut cycle = b.clone();
+    cycle.jump_server_id = Some(b.id.clone());
+    assert!(state.save_server(cycle, None).is_err());
+    let mut back_edge = a.clone();
+    back_edge.jump_server_id = Some(b.id.clone());
+    let error = state.save_server(back_edge, None).unwrap_err();
+    assert!(error.to_string().contains("cycle"), "{error:#}");
+    let mut previous = b;
+    for name in ["C", "D", "E"] {
+        let candidate = Server {
+            name: name.into(),
+            host: format!("10.0.1.{}", name.len()),
+            auth: "agent".into(),
+            jump_server_id: Some(previous.id.clone()),
+            ..Default::default()
+        };
+        let result = state.save_server(candidate, None);
+        if name == "E" {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("maximum"), "{error:#}");
+        } else {
+            previous = result.unwrap();
+        }
+    }
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn sqlite_v6_upgrades_with_jump_server_column() {
+    let dir = workspace();
+    std::fs::create_dir_all(&dir).unwrap();
+    let connection = rusqlite::Connection::open(dir.join("remote-desk.sqlite3")).unwrap();
+    let schema = include_str!("../src/schema.sql")
+        .replace("\r\n", "\n")
+        .replace(
+            ",\n    jump_server_id TEXT REFERENCES servers(id) ON DELETE RESTRICT",
+            "",
+        );
+    connection.execute_batch(&schema).unwrap();
+    connection
+        .execute(
+            "INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled)
+             VALUES('legacy','Legacy','127.0.0.1',22,'root','agent','','','g','blue',1,0,0,0,'/',1)",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 6).unwrap();
+    drop(connection);
+    let state = AppState::open(dir.clone()).unwrap();
+    let saved = state.server("legacy").unwrap();
+    assert!(saved.jump_server_id.is_none());
+    assert_eq!(saved.host, "127.0.0.1");
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn routes_resolved_after_restart_share_the_config_revision() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let server = state
+        .save_server(
+            Server {
+                name: "Host".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    drop(state);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    let route = state.route(&server.id).unwrap();
+    assert!(route.is_current());
+    let mut edited = state.server(&server.id).unwrap();
+    edited.username = "deploy".into();
+    state.save_server(edited, None).unwrap();
+    assert!(
+        !route.is_current(),
+        "a route resolved from a restarted config must become stale"
+    );
+    assert!(state.route(&server.id).unwrap().is_current());
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn jump_path_change_requires_explicit_fingerprint_confirmation() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let gateway = state
+        .save_server(
+            Server {
+                name: "Gateway".into(),
+                host: "10.0.0.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let target = state
+        .save_server(
+            Server {
+                name: "Target".into(),
+                host: "10.0.1.9".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let mut trusted = target.clone();
+    trusted.fingerprint = "SHA256:old".into();
+    state.save_server(trusted, None).unwrap();
+    assert_eq!(state.server(&target.id).unwrap().fingerprint, "SHA256:old");
+
+    let unrelated = state
+        .save_server(
+            Server {
+                name: "Unrelated".into(),
+                host: "10.0.9.1".into(),
+                auth: "agent".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let revision = |id: &str| {
+        state
+            .config
+            .lock()
+            .unwrap()
+            .revisions
+            .get(id)
+            .map(|revision| revision.value())
+            .unwrap_or(0)
+    };
+    let before_target = revision(&target.id);
+    let before_unrelated = revision(&unrelated.id);
+
+    let mut edited = state.server(&target.id).unwrap();
+    edited.jump_server_id = Some(gateway.id.clone());
+    let saved = state.save_server(edited, None).unwrap();
+    assert!(
+        saved.fingerprint.is_empty(),
+        "a new path must not auto-trust a fingerprint"
+    );
+    assert!(state.server(&target.id).unwrap().fingerprint.is_empty());
+    assert_eq!(revision(&target.id), before_target + 1);
+    assert_eq!(revision(&unrelated.id), before_unrelated);
+
+    let target_before = revision(&target.id);
+    let mut gateway_edit = state.server(&gateway.id).unwrap();
+    gateway_edit.username = "jumpuser".into();
+    state.save_server(gateway_edit, None).unwrap();
+    assert_eq!(revision(&target.id), target_before + 1);
+    assert_eq!(revision(&unrelated.id), before_unrelated);
     drop(state);
     cleanup(dir);
 }

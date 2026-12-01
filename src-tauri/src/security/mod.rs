@@ -1,5 +1,7 @@
-use crate::command_policy::{Assessment, RuleMatch};
+pub mod policy;
+
 use crate::model::{Operation, RuntimeSettings, Server};
+use crate::security::policy::{Assessment, RuleMatch};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -32,13 +34,13 @@ pub fn check(settings: &RuntimeSettings, op: &Operation, source: &str) -> Result
     if settings.remote_read_only
         && ((sensitive(op, source) && op.kind != "download_file") || op.kind == "terminal_write")
     {
-        return Err(crate::operation_error::error(
+        return Err(crate::error::error(
             "READ_ONLY_POLICY",
             "Read-only mode blocks this operation",
         ));
     }
     if settings.deletion_protection && matches!(op.kind.as_str(), "remove" | "remove_path") {
-        return Err(crate::operation_error::error(
+        return Err(crate::error::error(
             "DELETION_PROTECTED",
             "Deletion protection is enabled",
         ));
@@ -53,7 +55,7 @@ pub fn check(settings: &RuntimeSettings, op: &Operation, source: &str) -> Result
             "INVALID_ARGUMENT: command exceeds 16384 bytes"
         );
         if settings.effective_command_policy().exec_disabled {
-            return Err(crate::operation_error::error(
+            return Err(crate::error::error(
                 "EXEC_DISABLED",
                 "Command execution is disabled",
             ));
@@ -82,6 +84,8 @@ pub struct ApprovalView {
     pub command_bytes: usize,
     pub command_sha256: String,
     pub server_sha256: String,
+
+    pub revision_value: u64,
     pub timeout_secs: u64,
     pub created_at: String,
     pub expires_at: String,
@@ -174,6 +178,7 @@ impl ApprovalQueue {
         assessment: &Assessment,
         source: &str,
         timeout_secs: u64,
+        revision_value: u64,
     ) -> Result<ApprovalView> {
         anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
@@ -183,8 +188,8 @@ impl ApprovalQueue {
         let server_sha256 = sha256_hex(&serde_json::to_vec(server)?);
         let digest = sha256_hex(
             format!(
-                "{}\0{}\0{}\0{}\0{}",
-                server.id, server_sha256, op.command, op.timeout_secs, source
+                "{}\0{}\0{}\0{}\0{}\0{}",
+                server.id, server_sha256, op.command, op.timeout_secs, source, revision_value
             )
             .as_bytes(),
         );
@@ -205,6 +210,7 @@ impl ApprovalQueue {
             command_bytes: op.command.len(),
             command_sha256: sha256_hex(op.command.as_bytes()),
             server_sha256,
+            revision_value,
             timeout_secs: op.timeout_secs,
             created_at: chrono::Utc::now().to_rfc3339(),
             expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
@@ -237,18 +243,16 @@ impl ApprovalQueue {
         drop(guard);
         match decision {
             Ok(Ok(ApprovalDecision::Approved)) => Ok(view),
-            Ok(Ok(ApprovalDecision::Rejected)) => Err(crate::operation_error::error(
+            Ok(Ok(ApprovalDecision::Rejected)) => Err(crate::error::error(
                 "APPROVAL_REJECTED",
                 "Approval rejected; command was not executed",
             )),
-            Ok(Ok(ApprovalDecision::Expired)) | Err(_) => {
-                Err(crate::operation_error::error_with_details(
-                    "APPROVAL_TIMEOUT",
-                    "Approval timed out; command was not executed",
-                    serde_json::json!({"timeout_secs":timeout_secs,"auto_rejected":true}),
-                ))
-            }
-            Ok(Err(_)) => Err(crate::operation_error::error(
+            Ok(Ok(ApprovalDecision::Expired)) | Err(_) => Err(crate::error::error_with_details(
+                "APPROVAL_TIMEOUT",
+                "Approval timed out; command was not executed",
+                serde_json::json!({"timeout_secs":timeout_secs,"auto_rejected":true}),
+            )),
+            Ok(Err(_)) => Err(crate::error::error(
                 "APPROVAL_CANCELLED",
                 "Approval cancelled; command was not executed",
             )),
@@ -272,7 +276,7 @@ mod tests {
     use super::*;
 
     fn assessment() -> Assessment {
-        crate::command_policy::assess("rm -rf /tmp/x", &RuntimeSettings::default())
+        crate::security::policy::assess("rm -rf /tmp/x", &RuntimeSettings::default())
     }
 
     #[tokio::test]
@@ -291,6 +295,7 @@ mod tests {
                     &assessment(),
                     "mcp",
                     5,
+                    0,
                 )
                 .await
         });
@@ -307,10 +312,7 @@ mod tests {
             .inserted = Instant::now() - Duration::from_secs(6);
         assert!(queue.list().is_empty());
         let error = task.await.unwrap().unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "APPROVAL_TIMEOUT"
-        );
+        assert_eq!(crate::error::error_code(&error), "APPROVAL_TIMEOUT");
         assert!(error.to_string().contains("not executed"));
         assert!(queue.decide("missing", true, |_| Ok(())).is_err());
     }
@@ -335,6 +337,7 @@ mod tests {
                     &assessment(),
                     "mcp",
                     30,
+                    0,
                 )
                 .await
         });
@@ -349,5 +352,39 @@ mod tests {
         assert_eq!(task.await.unwrap().unwrap().command, "rm -rf /tmp/x");
         assert!(queue.decide(&view.id, true, |_| Ok(())).is_err());
         assert!(queue.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_records_the_connection_revision_it_was_requested_for() {
+        let queue = Arc::new(ApprovalQueue::default());
+        let worker = queue.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .request(
+                    &Server {
+                        id: "s1".into(),
+                        ..Default::default()
+                    },
+                    &Operation {
+                        kind: "exec".into(),
+                        command: "rm -rf /tmp/x".into(),
+                        ..Default::default()
+                    },
+                    &assessment(),
+                    "mcp",
+                    30,
+                    7,
+                )
+                .await
+        });
+        while queue.list().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let view = queue.list().remove(0);
+        assert_eq!(view.revision_value, 7);
+        assert_eq!(view.server_id, "s1");
+        assert_eq!(view.command, "rm -rf /tmp/x");
+        queue.decide(&view.id, true, |_| Ok(())).unwrap();
+        assert_eq!(task.await.unwrap().unwrap().revision_value, 7);
     }
 }

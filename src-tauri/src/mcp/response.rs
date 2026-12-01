@@ -1,4 +1,4 @@
-use crate::{model::Operation, operation_error};
+use crate::{error, model::Operation};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 
@@ -527,7 +527,7 @@ fn diagnostic(value: &Value) -> Option<String> {
 }
 
 pub fn failure(op: &Operation, error: &anyhow::Error) -> CallToolResult {
-    let response = operation_error::error_response(error, op);
+    let response = error::error_response(error, op);
     let details = &response["details"];
     let mut content = vec![ContentBlock::text(error_text(&response))];
     if op.kind == "exec" {
@@ -783,7 +783,7 @@ mod tests {
             kind: "exec".into(),
             ..Default::default()
         };
-        let protected = operation_error::error_with_details(
+        let protected = error::error_with_details(
             "APPROVAL_REQUIRED",
             "Approval needed",
             json!({"command":"PRIVATE","matched_rules":["PRIVATE"]}),
@@ -795,7 +795,7 @@ mod tests {
             ["APPROVAL_REQUIRED: Use exec_approved with the same arguments."]
         );
 
-        let lost = operation_error::error_with_details(
+        let lost = error::error_with_details(
             "SSH_DISCONNECTED",
             "Final exit status is unknown",
             json!({"outcome_unknown":true, "result":{"stdout":"partial output","connection":"PRIVATE"}}),

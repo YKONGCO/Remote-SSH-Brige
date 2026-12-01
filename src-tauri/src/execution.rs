@@ -1,8 +1,9 @@
 use crate::{
+    error::error_with_details,
     jobs::{Job, Progress},
     model::{Operation, RuntimeSettings, Server},
-    operation_error::error_with_details,
     security::ApprovalView,
+    ssh::{connect_route, ConnectionRoute},
     state::AppState,
 };
 use anyhow::{Context, Result};
@@ -13,14 +14,73 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn command_with_login_path(server: &Server, command: &str) -> String {
+    match &server.login_path {
+        Some(path) => format!("export PATH='{}'\n{command}", path.replace('\'', "'\\''")),
+        None => command.to_owned(),
+    }
+}
+
+pub fn sync_login_path(route: &ConnectionRoute, settings: &RuntimeSettings) -> Result<String> {
+    let (session, _) = connect_route(route, settings)?;
+    let mut channel = session.channel_session()?;
+
+    channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
+    let marker = format!("remote_path_{}", uuid::Uuid::new_v4().simple());
+    let script = format!("printf '\\000{marker}\\000%s\\000' \"$PATH\"");
+    channel.exec(&format!(
+        "exec \"${{SHELL:-/bin/sh}}\" -lc '{}'",
+        script.replace('\'', "'\\''")
+    ))?;
+    let mut output = Vec::new();
+    Read::by_ref(&mut channel)
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut output)?;
+    anyhow::ensure!(
+        output.len() <= 1024 * 1024,
+        "Login shell output exceeds limit"
+    );
+    channel.wait_close()?;
+    anyhow::ensure!(
+        channel.exit_status()? == 0,
+        "Login shell failed to synchronize PATH"
+    );
+    parse_login_path(&output, &marker)
+}
+
+fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
+    let prefix = format!("\0{marker}\0");
+    let start = output
+        .windows(prefix.len())
+        .position(|bytes| bytes == prefix.as_bytes())
+        .context("Login shell did not return PATH")?
+        + prefix.len();
+    let end = output[start..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .context("Login shell returned incomplete PATH")?
+        + start;
+    anyhow::ensure!(end - start <= 65536, "Login PATH exceeds limit");
+    Ok(std::str::from_utf8(&output[start..end])
+        .context("Login PATH is not UTF-8")?
+        .to_owned())
+}
+
 fn acquire_channel(
     state: &Arc<AppState>,
-    server: &Server,
     settings: &RuntimeSettings,
-) -> Result<(crate::ssh_session::SessionLease, ssh2::Channel)> {
+    route: &ConnectionRoute,
+    cancel: &crate::operation::Cancel,
+) -> Result<(crate::ssh::pool::SessionLease, ssh2::Channel)> {
+    let cancelled = || cancel.is_cancelled();
     let mut attempts = 0;
     loop {
-        let mut lease = state.sessions.acquire(server, settings)?;
+        let mut lease = state.sessions.acquire_with_cancel(
+            route,
+            settings,
+            crate::ssh::pool::Purpose::Command,
+            Some(&cancelled),
+        )?;
         match lease.session().channel_session() {
             Ok(channel) => return Ok((lease, channel)),
             Err(error) => {
@@ -39,21 +99,74 @@ fn acquire_channel(
     }
 }
 
-pub fn execute(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute(
     state: &Arc<AppState>,
-    server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
     source: &'static str,
     progress: &Progress,
     approval: Option<&ApprovalView>,
+    route: &ConnectionRoute,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
-    let (mut lease, mut channel) = acquire_channel(state, server, settings)?;
+    let server = route.target();
+    let mut execution = Job::new(&server.id);
+    execution.server_name = server.name.clone();
+    execution.command = op.command.clone();
+    execution.source = source.into();
+    let job = Arc::new(execution);
+
+    job.data.lock().unwrap().hidden = true;
+    // Register before any connection work: an emergency stop (server disable,
+    // delete, trust revocation) can then find and close this task instead of
+    // racing a command that is already being submitted.
+    state.jobs.register(&job);
+
+    struct Foreground(Arc<Job>, Arc<AppState>);
+    impl Drop for Foreground {
+        fn drop(&mut self) {
+            let mut data = self.0.data.lock().unwrap();
+            data.decided = true;
+            let retained = data.retained;
+            if !retained {
+                data.close = true;
+            }
+            self.0.changed.notify_all();
+            drop(data);
+            if !retained {
+                self.1.jobs.remove(&self.0.id);
+            }
+        }
+    }
+    let _foreground = Foreground(job.clone(), state.clone());
+
+    let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
+    // Synchronization boundary: re-confirm that the server is still enabled,
+    // the SSH path unchanged and the task not cancelled before committing.
+    crate::operation::guard_commit(state, route, cancel)?;
     let reused = lease.reused();
     let handoff = lease.handle();
+
+    {
+        // Commit boundary: the close/cancel state is re-read on the live job
+        // immediately before submission. The job state lock is not held across
+        // the blocking SSH call; if an emergency stop lands between this check
+        // and the submission, the worker closes the channel and the command is
+        // reported with an unknown outcome instead of a clean cancellation.
+        let data = job.data.lock().unwrap();
+        anyhow::ensure!(
+            !data.close,
+            error_with_details(
+                "OPERATION_CANCELLED",
+                "Command was cancelled before it was sent",
+                json!({"command_sent":false,"outcome_unknown":false}),
+            )
+        );
+    }
     channel
-        .exec(&crate::ssh::command_with_login_path(server, &op.command))
+        .exec(&command_with_login_path(server, &op.command))
         .map_err(|error| {
             let message = error.to_string();
             error_with_details(
@@ -63,36 +176,15 @@ pub fn execute(
             )
         })?;
     lease.session().set_blocking(false);
-    let connection = {
-        let mut value = json!({
-            "reused": reused,
-            "command_sent": true,
-            "session": if reused { "reused" } else { "created" },
-        });
-        if let Some(approval) = approval {
-            value["approval_id"] = json!(approval.id);
-        }
-        value
-    };
-    let mut execution = Job::new(&server.id);
-    execution.server_name = server.name.clone();
-    execution.command = op.command.clone();
-    execution.source = source.into();
-    let job = Arc::new(execution);
-    job.set_connection(connection);
-
-    struct Foreground(Arc<Job>);
-    impl Drop for Foreground {
-        fn drop(&mut self) {
-            let mut data = self.0.data.lock().unwrap();
-            data.decided = true;
-            if !data.retained {
-                data.close = true;
-            }
-            self.0.changed.notify_all();
-        }
+    let mut connection = json!({
+        "reused": reused,
+        "command_sent": true,
+        "session": if reused { "reused" } else { "created" },
+    });
+    if let Some(approval) = approval {
+        connection["approval_id"] = json!(approval.id);
     }
-    let _foreground = Foreground(job.clone());
+    job.set_connection(connection);
     let worker_job = job.clone();
     let weak = Arc::downgrade(state);
     let worker_server = server.clone();
@@ -162,7 +254,7 @@ pub fn execute(
                     false,
                     "disconnected",
                     None,
-                    Some(crate::operation_error::error_message(&error)),
+                    Some(crate::error::error_message(&error)),
                 ),
                 Err(_) => (
                     false,
@@ -227,18 +319,36 @@ pub fn execute(
                     "EXEC_TIMEOUT",
                     "Command timed out; job retention is disabled",
                 ))
-            } else if !state.server(&op.server_id)?.permits_mcp("job") {
+            } else if !server.permits_mcp("job") {
                 Some((
                     "JOB_PERMISSION_DENIED",
                     "Command timed out; missing job permission prevents retention",
                 ))
             } else {
-                state.jobs.retain(&job).err().map(|_| {
-                    (
+                // Ordering (must all succeed before the job is exposed):
+                //   1. acquire the background slot,
+                //   2. convert the connection role,
+                //   3. update task state,
+                //   4. publish. Conversion failure rolls back counts and keeps
+                //      the unfinished task tracked internally.
+                match state.jobs.reserve_slot(&job) {
+                    Err(_) => Some((
                         "JOB_LIMIT",
                         "Cannot retain session: server already has 4 active jobs",
-                    )
-                })
+                    )),
+                    Ok(()) => {
+                        if handoff.promote_to_job() {
+                            state.jobs.publish(&job);
+                            None
+                        } else {
+                            state.jobs.rollback_retain(&job);
+                            Some((
+                                "SOURCE_CHANGED",
+                                "Server configuration changed before job handoff; the command was not retained",
+                            ))
+                        }
+                    }
+                }
             };
             if let Some((code, reason)) = failure {
                 let close_confirmed = job.close();
@@ -249,7 +359,6 @@ pub fn execute(
                 return Err(error_with_details(code, reason, value));
             }
 
-            handoff.promote_to_job();
             let status = job.data.lock().unwrap().status;
             let value = json!({
                 "job_id": job.id,
@@ -294,5 +403,36 @@ fn audit_final(state: Weak<AppState>, server: &Server, op: &Operation, source: &
         ) {
             eprintln!("Job final audit failed: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod login_path_tests {
+    use super::*;
+
+    #[test]
+    fn cache_is_quoted_without_changing_original_commands() {
+        let mut server = Server::default();
+        let command = "python --version; pip --version\nprintf done";
+        assert_eq!(command_with_login_path(&server, command), command);
+        server.login_path = Some("/opt/a'b:$(touch /tmp/injected):/usr/bin\n/tools".into());
+        assert_eq!(
+            command_with_login_path(&server, command),
+            format!(
+                "export PATH='/opt/a'\\''b:$(touch /tmp/injected):/usr/bin\n/tools'\n{command}"
+            )
+        );
+    }
+
+    #[test]
+    fn login_output_ignores_startup_messages_and_preserves_path_bytes() {
+        assert_eq!(
+            parse_login_path(b"welcome\n\0marker\0/opt/a b:/bin\n\0goodbye", "marker").unwrap(),
+            "/opt/a b:/bin\n"
+        );
+        assert_eq!(parse_login_path(b"\0marker\0\0", "marker").unwrap(), "");
+        assert!(parse_login_path(b"welcome /bin", "marker").is_err());
+        assert!(parse_login_path(b"\0marker\0/bin", "marker").is_err());
+        assert!(parse_login_path(b"\0marker\0\xff\0", "marker").is_err());
     }
 }

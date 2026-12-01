@@ -1,10 +1,11 @@
 use crate::{
+    error::{error, error_code},
     model::{Operation, RuntimeSettings, Server},
-    operation_error::{error, error_code},
     state::AppState,
-    transfer_checkpoint::{block_hash, local_identity, source_identity, verify_prefix},
-    transfer_verifier::{digest_reader, hash_local},
-    transfers::{Handle, CHUNK_BYTES},
+    transfer::checkpoint::{
+        block_hash, digest_reader, hash_local, local_identity, source_identity, verify_prefix,
+    },
+    transfer::{Handle, CHUNK_BYTES},
 };
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) use crate::transfer_checkpoint::Checkpoint;
+pub(crate) use crate::transfer::checkpoint::Checkpoint;
 
 const MIN_WINDOW: usize = 64 * 1024;
 const MAX_WINDOW: usize = 1024 * 1024;
@@ -313,7 +314,7 @@ fn stream(
         }
         h.window.lock().unwrap().success();
         h.report(offset, total, start, initial);
-        if offset % (4 * CHUNK_BYTES as u64) == 0 || offset == total {
+        if offset.is_multiple_of(4 * CHUNK_BYTES as u64) || offset == total {
             destination.flush()?;
             h.persist()?;
         }
@@ -326,28 +327,32 @@ pub(crate) fn transfer(
     server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
-    source: &str,
     local: &Path,
     h: &Handle,
 ) -> Result<Value> {
     h.check_cancelled()?;
     let mut connection = settings.clone();
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
-    let mut lease = state
-        .sftp_sessions
-        .acquire(server, &connection)
-        .map_err(|error| crate::operation_error::with_stage(error, "connection"))?;
-    h.session_reused(lease.reused());
-    let outcome = transfer_with_session(
-        state,
-        server,
-        op,
-        settings,
-        source,
-        local,
-        h,
-        lease.session(),
+    let route = state.route(&server.id)?;
+    // The SSH path is part of the task authorization: a changed jump chain or
+    // host must not silently redirect an in-flight or retried transfer. Legacy
+    // tasks without a recorded identity are refused at commit time.
+    anyhow::ensure!(
+        h.route_identity.is_empty() || crate::ssh::connection_identity(&route) == h.route_identity,
+        "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
     );
+    let stopping = || h.stopping();
+    let mut lease = state
+        .sessions
+        .acquire_with_cancel(
+            &route,
+            &connection,
+            crate::ssh::pool::Purpose::Transfer,
+            Some(&stopping),
+        )
+        .map_err(|error| crate::error::with_stage(error, "connection"))?;
+    h.session_reused(lease.reused());
+    let outcome = transfer_with_session(state, server, op, settings, local, h, lease.session());
     let healthy = outcome
         .as_ref()
         .err()
@@ -361,23 +366,27 @@ fn transfer_with_session(
     server: &Server,
     op: &Operation,
     settings: &RuntimeSettings,
-    source: &str,
     local: &Path,
     h: &Handle,
     session: &mut ssh2::Session,
 ) -> Result<Value> {
+    h.check_cancelled()?;
+    let source = h.origin();
+    let source = source.as_str();
     let sftp = session.sftp()?;
     let upload = op.kind == "upload_file";
     let spec = op
         .transfer_request
         .as_ref()
         .context("Missing transfer spec")?;
+    // Validate before any remote change: creating the parent directory used to
+    // happen before the commit check.
+    crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
     if upload && spec.create_parents {
-        crate::ssh::create_parent_directories(&sftp, server, &spec.remote_path)?;
+        crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;
     }
-    let remote = crate::ssh::remote_path(&sftp, server, &spec.remote_path, upload)?;
+    let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
-        crate::transfers::validate_commit(state, server, op, source, local)?;
         if upload {
             match sftp.lstat(&remote) {
                 Ok(metadata) => {
@@ -401,7 +410,6 @@ fn transfer_with_session(
                 "SOURCE_CHANGED: Remote source is not a directory"
             );
             std::fs::create_dir_all(local)?;
-            crate::transfers::validate_commit(state, server, op, source, local)?;
         }
         h.resumed(0);
         h.verified(0);
@@ -409,7 +417,6 @@ fn transfer_with_session(
     }
     if !upload && spec.create_parents {
         std::fs::create_dir_all(local.parent().context("Invalid local parent")?)?;
-        crate::transfers::validate_commit(state, server, op, source, local)?;
     }
     let id = &op.transfer_id;
     let temp = if upload {
@@ -461,13 +468,13 @@ fn transfer_with_session(
                 path_check.overwrite = true;
                 crate::security::check(&settings, op, source)?;
                 if source == "mcp" {
-                    crate::file_tools::require_mcp_permissions(
+                    crate::files::require_mcp_permissions(
                         &current,
                         &[op.kind.as_str(), "transfer"],
                     )?;
                 }
                 anyhow::ensure!(
-                    crate::transfers::local_path(&path_check, upload, &settings, source)? == local,
+                    crate::transfer::local_path(&path_check, upload, &settings, source)? == local,
                     "Local path changed during reconciliation"
                 );
                 if upload {
@@ -599,9 +606,9 @@ fn transfer_with_session(
                 Err(_) => anyhow::bail!("File lock poisoned"),
             }
         };
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
         anyhow::ensure!(
-            crate::ssh::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
+            crate::files::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
             "Remote path changed"
         );
         h.begin_commit()?;
@@ -611,7 +618,7 @@ fn transfer_with_session(
             checkpoint.commit_pending = true;
         }
         h.persist()?;
-        if let Err(failure) = crate::ssh::commit_extension(
+        if let Err(failure) = crate::files::commit_extension(
             session,
             if spec.overwrite {
                 "posix-rename@openssh.com"
@@ -688,9 +695,9 @@ fn transfer_with_session(
             }
         }
         h.verified(total);
-        crate::transfers::validate_commit(state, server, op, source, local)?;
+        crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
         anyhow::ensure!(
-            crate::ssh::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
+            crate::files::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
             "Remote source path changed"
         );
         h.begin_commit()?;
@@ -712,10 +719,65 @@ fn transfer_with_session(
     }
 }
 
+pub(crate) async fn cleanup(
+    state: &std::sync::Arc<AppState>,
+    h: &Handle,
+    source: &str,
+) -> Result<()> {
+    let checkpoint = h.checkpoint.lock().unwrap().clone();
+    if checkpoint.temp.is_empty() {
+        return Ok(());
+    }
+    let op = h.operation.lock().unwrap().clone();
+    let server = state.server(&op.server_id)?;
+    h.validate_server(&server)?;
+    let spec = op
+        .transfer_request
+        .as_ref()
+        .context("Missing transfer spec")?;
+    if op.kind == "upload_file" {
+        let remove = Operation {
+            kind: "remove_path".into(),
+            server_id: op.server_id,
+            path: checkpoint.temp,
+            file_request: Some(crate::model::FileRequest::Remove {
+                recursive: false,
+                missing_ok: true,
+            }),
+            ..Default::default()
+        };
+        Box::pin(crate::state::execute(
+            state.clone(),
+            remove,
+            if source == "mcp" { "mcp" } else { "desktop" },
+        ))
+        .await?;
+    } else {
+        let settings = state.settings.lock().unwrap().clone();
+        let temp_spec = crate::transfer::TransferSpec {
+            local_path: checkpoint.temp.clone(),
+            overwrite: true,
+            ..spec.clone()
+        };
+        let path = crate::transfer::local_path(&temp_spec, false, &settings, source)?;
+        anyhow::ensure!(
+            path.file_name().and_then(|name| name.to_str())
+                == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),
+            "Invalid temporary file name"
+        );
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::testing_handle;
+    use crate::transfer::testing_handle;
     use std::io::Cursor;
 
     #[test]
@@ -773,7 +835,7 @@ mod tests {
     fn permanent_failures_are_never_retried() {
         let full: anyhow::Error = std::io::Error::from(std::io::ErrorKind::StorageFull).into();
         assert_eq!(error_code(&full), "NO_SPACE");
-        assert!(!crate::operation_error::retryable(&full));
+        assert!(!crate::error::retryable(&full));
         for code in [
             "SOURCE_CHANGED",
             "NO_SPACE",
@@ -782,69 +844,8 @@ mod tests {
             "SSH_HOST_KEY_CHANGED",
             "TRANSFER_CANCELLED",
         ] {
-            assert!(!crate::operation_error::retryable(&error(
-                code,
-                "permanent"
-            )));
+            assert!(!crate::error::retryable(&error(code, "permanent")));
         }
-        assert!(crate::operation_error::retryable(&error(
-            "IO_TIMEOUT",
-            "temporary"
-        )));
+        assert!(crate::error::retryable(&error("IO_TIMEOUT", "temporary")));
     }
-}
-
-pub(crate) async fn cleanup(
-    state: &std::sync::Arc<AppState>,
-    h: &Handle,
-    source: &str,
-) -> Result<()> {
-    let checkpoint = h.checkpoint.lock().unwrap().clone();
-    if checkpoint.temp.is_empty() {
-        return Ok(());
-    }
-    let op = h.operation.lock().unwrap().clone();
-    let server = state.server(&op.server_id)?;
-    h.validate_server(&server)?;
-    let spec = op
-        .transfer_request
-        .as_ref()
-        .context("Missing transfer spec")?;
-    if op.kind == "upload_file" {
-        let remove = Operation {
-            kind: "remove_path".into(),
-            server_id: op.server_id,
-            path: checkpoint.temp,
-            file_request: Some(crate::model::FileRequest::Remove {
-                recursive: false,
-                missing_ok: true,
-            }),
-            ..Default::default()
-        };
-        Box::pin(crate::state::execute(
-            state.clone(),
-            remove,
-            if source == "mcp" { "mcp" } else { "desktop" },
-        ))
-        .await?;
-    } else {
-        let settings = state.settings.lock().unwrap().clone();
-        let temp_spec = crate::transfers::TransferSpec {
-            local_path: checkpoint.temp.clone(),
-            overwrite: true,
-            ..spec.clone()
-        };
-        let path = crate::transfers::local_path(&temp_spec, false, &settings, source)?;
-        anyhow::ensure!(
-            path.file_name().and_then(|name| name.to_str())
-                == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),
-            "Invalid temporary file name"
-        );
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }

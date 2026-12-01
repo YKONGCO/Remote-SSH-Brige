@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+
+pub use crate::ssh::ConnectionRevision;
+
 pub const MCP_SERVER_NAME: &str = "remote-ssh";
 pub const MCP_SERVER_TITLE: &str = "Remote SSH Brige";
 pub const MAX_TRANSFER_MIB: u64 = 8_589_934_591;
@@ -7,6 +10,8 @@ pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 
 pub const SETTINGS_VERSION: u32 = 4;
+
+pub const MAX_JUMP_HOPS: usize = 3;
 
 pub const LEGACY_DIAGNOSTIC_COMMANDS: &[&str] = &[
     "pwd", "ls", "cat", "head", "tail", "stat", "file", "du", "df", "free", "uptime", "whoami",
@@ -38,7 +43,7 @@ pub struct RuntimeSettings {
     pub exec_timeout_to_job: bool,
     pub max_terminals: usize,
     pub advanced_mcp_tools: AdvancedMcpTools,
-    pub transfers: crate::transfers::TransferSettings,
+    pub transfers: crate::transfer::TransferSettings,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -88,7 +93,7 @@ impl Default for RuntimeSettings {
             exec_timeout_to_job: false,
             max_terminals: 32,
             advanced_mcp_tools: AdvancedMcpTools::default(),
-            transfers: crate::transfers::TransferSettings::default(),
+            transfers: crate::transfer::TransferSettings::default(),
         }
     }
 }
@@ -412,6 +417,9 @@ pub struct Server {
     pub root: String,
     pub login_path: Option<String>,
     pub login_path_synced_at: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_server_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -440,6 +448,7 @@ impl Default for Server {
             root: "/".into(),
             login_path: None,
             login_path_synced_at: None,
+            jump_server_id: None,
         }
     }
 }
@@ -491,9 +500,12 @@ impl Server {
             .collect()
     }
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+
+#[derive(Clone, Default)]
 pub struct Config {
     pub servers: Vec<Server>,
+
+    pub revisions: std::collections::HashMap<String, ConnectionRevision>,
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -630,7 +642,7 @@ pub struct Operation {
     pub wait_secs: u64,
 
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub transfer_request: Option<crate::transfers::TransferSpec>,
+    pub transfer_request: Option<crate::transfer::TransferSpec>,
     pub transfer_id: String,
     pub transfer_action: String,
     pub priority: Option<i32>,

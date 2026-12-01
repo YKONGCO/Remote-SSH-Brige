@@ -232,6 +232,8 @@ test("后台任务 navigation appears immediately above operation history and op
 });
 test("audit loads on scroll, virtualizes rows and exports the full active filter", async () => {
   localStorage.clear();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-09T12:00:00"));
   const realApi = remoteApi.api;
   const requests = vi
     .spyOn(remoteApi, "api")
@@ -377,6 +379,7 @@ test("audit loads on scroll, virtualizes rows and exports the full active filter
     });
   } finally {
     requests.mockRestore();
+    vi.useRealTimers();
   }
 });
 

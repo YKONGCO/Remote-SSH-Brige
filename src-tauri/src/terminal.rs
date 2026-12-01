@@ -242,7 +242,7 @@ impl TerminalHandle {
                 state => {
                     let reason = buffer.error.clone();
                     drop(buffer);
-                    return Err(crate::operation_error::error_with_details(
+                    return Err(crate::error::error_with_details(
                         "TERMINAL_OPEN_FAILED",
                         "Terminal failed to start",
                         json!({"state":state,"reason":reason}),
@@ -252,7 +252,7 @@ impl TerminalHandle {
             let now = Instant::now();
             if now >= deadline {
                 drop(buffer);
-                return Err(crate::operation_error::error_with_details(
+                return Err(crate::error::error_with_details(
                     "SSH_TIMEOUT",
                     "Terminal did not become ready in time",
                     json!({"state":TerminalState::Connecting}),
@@ -276,14 +276,17 @@ fn append(buffer: &Arc<Mutex<Buffer>>, wake: &Arc<Condvar>, bytes: &[u8]) {
     drop(b);
     wake.notify_all();
 }
-pub fn operate(
+pub(crate) fn operate(
     state: &Arc<AppState>,
     server: &Server,
+    route: Option<&crate::ssh::ConnectionRoute>,
     op: &Operation,
     source: &str,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     if op.kind == "terminal_open" {
-        return open(state, server, op, source);
+        let route = route.context("Terminal creation requires a resolved connection route")?;
+        return open(state, server, route, op, source, cancel);
     }
     let handle = state.terminals.lock().unwrap().get(&op.session_id).cloned();
     let Some(handle) = handle else {
@@ -341,7 +344,14 @@ pub fn operate(
         _ => bail!("Unsupported terminal action"),
     }
 }
-fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) -> Result<Value> {
+fn open(
+    state: &Arc<AppState>,
+    server: &Server,
+    route: &crate::ssh::ConnectionRoute,
+    op: &Operation,
+    source: &str,
+    cancel: &crate::operation::Cancel,
+) -> Result<Value> {
     let started = Instant::now();
     let settings = state.settings.lock().unwrap().clone();
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -385,11 +395,21 @@ fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) ->
             )
         }
         terminals.insert(session_id.clone(), handle.clone());
+        // Creation and MCP stop are serialized by this map lock: the stop path
+        // cancels the request token before scanning, so either the scan sees
+        // this handle or this check sees the cancellation.
+        if source == "mcp" && cancel.is_cancelled() {
+            terminals.remove(&session_id);
+            return Err(crate::error::error(
+                "OPERATION_CANCELLED",
+                "MCP server stopped; the terminal was not created",
+            ));
+        }
     }
     let reservation_ms = started.elapsed().as_millis() as u64;
     let worker_state = Arc::downgrade(state);
     let worker_handle = handle.clone();
-    let worker_server = server.clone();
+    let worker_route = route.clone();
     let worker_settings = settings.clone();
     let worker_id = session_id.clone();
     let cols = op.cols.clamp(20, 500);
@@ -400,7 +420,7 @@ fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) ->
             run_worker(
                 worker_state,
                 worker_handle,
-                worker_server,
+                worker_route,
                 worker_settings,
                 worker_id,
                 cols,
@@ -429,7 +449,7 @@ fn open(state: &Arc<AppState>, server: &Server, op: &Operation, source: &str) ->
 fn run_worker(
     state: Weak<AppState>,
     handle: Arc<TerminalHandle>,
-    server: Server,
+    route: crate::ssh::ConnectionRoute,
     settings: RuntimeSettings,
     id: String,
     cols: u32,
@@ -453,13 +473,13 @@ fn run_worker(
         .and_then(|state| {
             state
                 .sessions
-                .acquire_terminal(&server, &settings, &cancelled)
+                .acquire_terminal(&route, &settings, &cancelled)
         });
     timings.pool_acquire_ms = acquire_start.elapsed().as_millis() as u64;
     let mut lease = match lease {
         Ok(lease) => lease,
         Err(error) => {
-            let message = crate::operation_error::error_message(&error);
+            let message = crate::error::error_message(&error);
             let final_state = handle.finish(
                 if cancelled() {
                     TerminalState::Closed
@@ -626,7 +646,7 @@ fn run_worker(
     let (outcome, error) = match (&result, running, was_cancelled) {
         (Err(_), _, true) => (TerminalState::Closed, None),
         (Err(error), true, false) => {
-            let message = crate::operation_error::error_message(error);
+            let message = crate::error::error_message(error);
             append(
                 &buffer,
                 &wake,
@@ -636,7 +656,7 @@ fn run_worker(
         }
         (Err(error), false, false) => (
             TerminalState::Failed,
-            Some(crate::operation_error::error_message(error)),
+            Some(crate::error::error_message(error)),
         ),
         (Ok(()), _, _) => (TerminalState::Closed, None),
     };

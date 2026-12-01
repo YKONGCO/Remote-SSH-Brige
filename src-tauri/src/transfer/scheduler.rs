@@ -1,4 +1,4 @@
-use crate::{transfers::Handle, transfers::TransferSettings};
+use crate::{transfer::Handle, transfer::TransferSettings};
 use anyhow::Result;
 use std::{
     collections::HashMap,
@@ -254,8 +254,8 @@ mod tests {
     async fn a_released_slot_is_handed_to_the_next_waiter() {
         let scheduler = TransferScheduler::new();
         scheduler.configure(&settings());
-        let first = crate::transfers::testing_handle();
-        let second = crate::transfers::testing_handle();
+        let first = crate::transfer::testing_handle();
+        let second = crate::transfer::testing_handle();
         let permit = scheduler
             .acquire("first", "endpoint", 0, &first)
             .await
@@ -285,9 +285,9 @@ mod tests {
     async fn priority_selects_the_next_waiter() {
         let scheduler = TransferScheduler::new();
         scheduler.configure(&settings());
-        let holder = crate::transfers::testing_handle();
-        let low = crate::transfers::testing_handle();
-        let high = crate::transfers::testing_handle();
+        let holder = crate::transfer::testing_handle();
+        let low = crate::transfer::testing_handle();
+        let high = crate::transfer::testing_handle();
         let permit = scheduler
             .acquire("holder", "endpoint", 0, &holder)
             .await

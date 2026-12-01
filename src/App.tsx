@@ -60,9 +60,11 @@ import {
   Trash2,
   Download,
   LoaderCircle,
+  Network,
 } from "lucide-react";
 import { api, desktop, operate } from "./api";
 import { newServer, labels } from "./types";
+import { formatJumpPath } from "./jump";
 import type {
   Server,
   Snapshot,
@@ -572,12 +574,60 @@ export default function App() {
     secret = "",
     loginPathUpdate?: LoginPathUpdate,
   ) => {
-    await api("save_server", {
+    const old = data.servers.find((server) => server.id === s.id);
+    const connectionChanged =
+      !!old &&
+      (old.host !== s.host ||
+        old.port !== s.port ||
+        old.username !== s.username ||
+        old.auth !== s.auth ||
+        old.key_path !== s.key_path ||
+        old.fingerprint !== s.fingerprint ||
+        old.enabled !== s.enabled ||
+        !!secret ||
+        (old.jump_server_id ?? null) !== (s.jump_server_id ?? null));
+    if (connectionChanged) {
+      const impact = await api<{
+        dependent_servers: string[];
+        terminals: number;
+        tunnels: number;
+        jobs: number;
+        transfers: number;
+      }>("route_impact", { id: s.id });
+      const affected =
+        impact.dependent_servers.length +
+        impact.terminals +
+        impact.tunnels +
+        impact.jobs +
+        impact.transfers;
+      if (
+        affected > 0 &&
+        !window.confirm(
+          `修改 ${s.name} 的连接配置将影响 ${impact.dependent_servers.length} 台依赖服务器、` +
+            `${impact.terminals} 个终端、${impact.tunnels} 个端口转发、` +
+            `${impact.jobs} 个后台任务和 ${impact.transfers} 个传输任务。继续保存将断开相关连接。`,
+        )
+      ) {
+        throw new Error("已取消保存");
+      }
+    }
+    const saved = await api<Server>("save_server", {
       server: s,
       secret: secret || null,
       loginPathUpdate,
     });
     await refresh();
+
+    if (
+      old &&
+      (old.jump_server_id ?? null) !== (s.jump_server_id ?? null) &&
+      saved.enabled
+    ) {
+      try {
+        const fingerprint = await api<string>("probe_host", { id: saved.id });
+        setTrust({ server: saved, fingerprint });
+      } catch {}
+    }
     notify("服务器已保存");
   };
   const probe = async (s: Server) => {
@@ -878,6 +928,17 @@ export default function App() {
                                 ? "代理认证"
                                 : "私钥"}
                           </span>
+                          {s.jump_server_id && (
+                            <>
+                              <span className="metadata-separator" />
+                              <span
+                                className="jump-tag"
+                                title={formatJumpPath(data.servers, s)}
+                              >
+                                <Network size={12} /> 跳板
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                       <div className="server-permission">
@@ -1330,6 +1391,7 @@ export default function App() {
         <ServerModal
           initial={modal}
           groups={groups}
+          servers={data.servers}
           onOpenSettings={() => {
             setModal(null);
             setPage("settings");

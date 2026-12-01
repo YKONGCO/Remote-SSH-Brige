@@ -1,6 +1,6 @@
 use crate::{
+    error::{error, error_with_details},
     model::Operation,
-    operation_error::{error, error_with_details},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -12,6 +12,7 @@ use std::{
 
 pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
+pub(crate) const MAX_JOBS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
 
@@ -69,6 +70,8 @@ pub(crate) struct Data {
     pub(crate) error: Option<String>,
     pub(crate) finished: Option<Instant>,
     pub(crate) retained: bool,
+
+    pub(crate) hidden: bool,
     pub(crate) close: bool,
     pub(crate) decided: bool,
 }
@@ -82,6 +85,7 @@ impl Default for Data {
             error: None,
             finished: None,
             retained: false,
+            hidden: false,
             close: false,
             decided: false,
         }
@@ -198,7 +202,11 @@ impl JobManager {
     pub fn list(&self) -> Vec<Value> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
-        let mut items: Vec<_> = jobs.values().map(|j| j.info()).collect();
+        let mut items: Vec<_> = jobs
+            .values()
+            .filter(|job| !job.data.lock().unwrap().hidden)
+            .map(|j| j.info())
+            .collect();
         items.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
         items
     }
@@ -211,23 +219,65 @@ impl JobManager {
                 .is_none_or(|t| t.elapsed() < RETENTION)
         });
     }
+
+    pub(crate) fn register(&self, job: &Arc<Job>) {
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), job.clone());
+    }
+
+    #[cfg(test)]
     pub(crate) fn retain(&self, job: &Arc<Job>) -> Result<()> {
+        self.reserve_slot(job)?;
+        self.publish(job);
+        Ok(())
+    }
+
+    /// Reserve a background-job slot (slot acquisition) without exposing the
+    /// job publicly yet. Conversion failure rolls back via `rollback_retain`.
+    pub(crate) fn reserve_slot(&self, job: &Arc<Job>) -> Result<()> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
         let active = jobs
             .values()
-            .filter(|j| j.server_id == job.server_id && j.data.lock().unwrap().status == "running")
+            .filter(|j| {
+                j.server_id == job.server_id
+                    && j.data.lock().unwrap().retained
+                    && j.data.lock().unwrap().status == "running"
+            })
             .count();
-        if active >= 4 && job.data.lock().unwrap().status == "running" {
+        if active >= MAX_JOBS && job.data.lock().unwrap().status == "running" {
             return Err(error(
                 "JOB_LIMIT",
                 "Cannot retain session: server already has 4 active jobs",
             ));
         }
-        job.data.lock().unwrap().retained = true;
+        let mut data = job.data.lock().unwrap();
+        data.retained = true;
+        drop(data);
         jobs.insert(job.id.clone(), job.clone());
         Ok(())
     }
+
+    /// Expose the job publicly. Only called after slot acquisition, connection
+    /// role conversion and task-state update have all succeeded.
+    pub(crate) fn publish(&self, job: &Arc<Job>) {
+        job.data.lock().unwrap().hidden = false;
+    }
+
+    /// Roll back a failed conversion: restore resource counts/flags but keep
+    /// the job tracked internally while it is still unfinished.
+    pub(crate) fn rollback_retain(&self, job: &Arc<Job>) {
+        let mut data = job.data.lock().unwrap();
+        data.retained = false;
+        data.hidden = true;
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        self.jobs.lock().unwrap().remove(id);
+    }
+
     fn get(&self, server: &str, id: &str) -> Result<Arc<Job>> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
@@ -305,6 +355,30 @@ impl JobManager {
             job.changed.notify_all();
         }
     }
+
+    pub fn close_server(&self, server_id: &str) {
+        for job in self.jobs.lock().unwrap().values() {
+            if job.server_id == server_id {
+                let mut data = job.data.lock().unwrap();
+                if data.status == "running" {
+                    data.close = true;
+                    data.status = "cancelled";
+                }
+                job.changed.notify_all();
+            }
+        }
+    }
+
+    pub fn active_count(&self, server_id: &str) -> usize {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|job| {
+                job.server_id == server_id && job.data.lock().unwrap().status == "running"
+            })
+            .count()
+    }
 }
 impl Drop for JobManager {
     fn drop(&mut self) {
@@ -332,6 +406,28 @@ pub(crate) fn send_progress(progress: &Progress, job: &Job, out: u64, err: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_jobs_are_removed_when_no_longer_needed() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        job.data.lock().unwrap().hidden = true;
+        manager.register(&job);
+        assert_eq!(manager.jobs.lock().unwrap().len(), 1);
+        manager.remove(&job.id);
+        assert!(manager.jobs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreground_jobs_are_hidden_until_promoted_to_background() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        job.data.lock().unwrap().hidden = true;
+        manager.register(&job);
+        assert!(manager.list().is_empty());
+        manager.retain(&job).unwrap();
+        assert_eq!(manager.list().len(), 1);
+    }
 
     #[test]
     fn desktop_list_exposes_metadata_and_reads_bounded_pages_without_replaying_output() {

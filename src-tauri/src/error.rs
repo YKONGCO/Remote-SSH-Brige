@@ -37,7 +37,11 @@ pub fn error(code: &'static str, message: &'static str) -> anyhow::Error {
 pub fn retryable(error: &anyhow::Error) -> bool {
     match error_code(error) {
         "SSH_TIMEOUT" | "IO_TIMEOUT" | "CONNECTION_LOST" | "CONNECTION_REFUSED" => true,
-        "SSH_CONNECT_FAILED" | "SSH_SESSION_BUSY" => true,
+        "SSH_CONNECT_FAILED"
+        | "SSH_SESSION_BUSY"
+        | "SSH_JUMP_CONNECT_FAILED"
+        | "SSH_JUMP_FORWARD_FAILED"
+        | "SSH_JUMP_RESOURCE_LIMIT" => true,
         "SSH_ERROR" => error.downcast_ref::<ssh2::Error>().is_some_and(|e| {
             matches!(
                 e.code(),
@@ -110,10 +114,22 @@ pub fn error_code(error: &anyhow::Error) -> &'static str {
         "TRANSFER_NOT_FOUND",
         "TRANSFER_NOT_COMPLETED",
         "SERVER_DISABLED",
+        "OPERATION_CANCELLED",
         "SSH_SESSION_BUSY",
         "SSH_CHANNEL_FAILED",
         "SSH_SUBMIT_FAILED",
         "SSH_DISCONNECTED",
+        "SSH_JUMP_NOT_FOUND",
+        "SSH_JUMP_DISABLED",
+        "SSH_JUMP_CYCLE",
+        "SSH_JUMP_DEPTH_EXCEEDED",
+        "SSH_JUMP_CONNECT_FAILED",
+        "SSH_JUMP_HOST_UNTRUSTED",
+        "SSH_JUMP_HOST_KEY_MISMATCH",
+        "SSH_JUMP_AUTH_FAILED",
+        "SSH_JUMP_FORWARD_FAILED",
+        "SSH_JUMP_DISCONNECTED",
+        "SSH_JUMP_RESOURCE_LIMIT",
         "IO_TIMEOUT",
         "CHECKSUM_MISMATCH",
         "TRANSFER_PAUSED",
@@ -159,6 +175,17 @@ pub fn error_response(error: &anyhow::Error, op: &Operation) -> Value {
             | "COMMAND_POLICY_DENIED" => "policy",
             "APPROVAL_REQUIRED" | "APPROVAL_TIMEOUT" | "APPROVAL_REJECTED"
             | "APPROVAL_CANCELLED" => "approval",
+            "SSH_JUMP_NOT_FOUND"
+            | "SSH_JUMP_DISABLED"
+            | "SSH_JUMP_CYCLE"
+            | "SSH_JUMP_DEPTH_EXCEEDED"
+            | "SSH_JUMP_CONNECT_FAILED"
+            | "SSH_JUMP_HOST_UNTRUSTED"
+            | "SSH_JUMP_HOST_KEY_MISMATCH"
+            | "SSH_JUMP_AUTH_FAILED"
+            | "SSH_JUMP_FORWARD_FAILED"
+            | "SSH_JUMP_DISCONNECTED"
+            | "SSH_JUMP_RESOURCE_LIMIT" => "connection",
             _ => "execution",
         });
     let mut details = error

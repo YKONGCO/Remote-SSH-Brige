@@ -35,7 +35,7 @@ if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
       [require.resolve("@tauri-apps/cli/tauri.js"), "signer", "sign", file],
       { encoding: "utf8", windowsHide: true, timeout: 30_000 },
     );
-    // Keep CLI output private: signing failures must never print key material.
+
     assert(
       !result.error && result.status === 0,
       "Updater signing failed; check the private key and password Secrets",

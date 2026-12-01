@@ -1,7 +1,13 @@
-use crate::transfer_scheduler::{RunPermit, TransferScheduler};
+pub(crate) mod checkpoint;
+pub(crate) mod engine;
+pub mod planner;
+pub(crate) mod scheduler;
+mod task;
+
+use crate::transfer::scheduler::{RunPermit, TransferScheduler};
 use crate::{
+    error::error,
     model::{Operation, RuntimeSettings, Server},
-    operation_error::error,
     state::AppState,
 };
 use anyhow::{Context, Result};
@@ -19,6 +25,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use task::{destination_key, spawn_worker};
 use tokio_util::sync::CancellationToken;
 
 pub const CHUNK_BYTES: usize = 1024 * 1024;
@@ -163,17 +170,22 @@ pub struct Handle {
     state: Mutex<Weak<AppState>>,
     pub(crate) operation: Mutex<Operation>,
     origin: Mutex<String>,
-    pub(crate) checkpoint: Mutex<crate::transfer_engine::Checkpoint>,
+    pub(crate) checkpoint: Mutex<crate::transfer::engine::Checkpoint>,
     worker_active: std::sync::atomic::AtomicBool,
     server_identity: Mutex<Option<Server>>,
+    route_identity: String,
     journal_lock: Mutex<()>,
     lifecycle: tokio::sync::Mutex<()>,
-    pub(crate) window: Mutex<crate::transfer_engine::AdaptiveWindow>,
+    pub(crate) window: Mutex<crate::transfer::engine::AdaptiveWindow>,
     pub(crate) last_progress: Mutex<Instant>,
     phase_started: Mutex<Option<(String, Instant)>>,
     queued_recorded: std::sync::atomic::AtomicBool,
 }
 impl Handle {
+    pub(crate) fn origin(&self) -> String {
+        self.origin.lock().unwrap().clone()
+    }
+
     fn snapshot(&self) -> Snapshot {
         let mut view = self.snapshot.lock().unwrap().clone();
         if !terminal(&view.status) {
@@ -218,9 +230,9 @@ impl Handle {
         }
     }
     pub(crate) fn failure(&self, error: &anyhow::Error) {
-        let code = crate::operation_error::error_code(error);
+        let code = crate::error::error_code(error);
         let category = failure_category(code);
-        let stage = crate::operation_error::error_response(error, &Operation::default())["stage"]
+        let stage = crate::error::error_response(error, &Operation::default())["stage"]
             .as_str()
             .unwrap_or("execution")
             .to_string();
@@ -237,6 +249,11 @@ impl Handle {
             return Err(error("TRANSFER_CANCELLED", "Transfer cancelled"));
         }
         Ok(())
+    }
+    /// Whether the task is paused or cancelled, for waiters that cannot return
+    /// an error (connection and scheduler waits).
+    pub(crate) fn stopping(&self) -> bool {
+        matches!(self.control.load(Ordering::Acquire), 1 | 4)
     }
     pub fn begin_commit(&self) -> Result<()> {
         self.control
@@ -347,9 +364,9 @@ fn terminal(status: &str) -> bool {
 }
 
 pub(crate) fn transfer_error_response(error: &anyhow::Error, op: &Operation) -> Value {
-    let mut response = crate::operation_error::error_response(error, op);
+    let mut response = crate::error::error_response(error, op);
     let code = response["code"].as_str().unwrap_or("").to_string();
-    response["retryable"] = json!(crate::operation_error::retryable(error));
+    response["retryable"] = json!(crate::error::retryable(error));
     response["reconnect_required"] =
         json!(matches!(failure_category(&code), "connection" | "network"));
     response["recovery"] = json!(match failure_category(&code) {
@@ -364,10 +381,10 @@ pub(crate) fn transfer_error_response(error: &anyhow::Error, op: &Operation) -> 
     response
 }
 
-fn batch_policy_name(policy: crate::transfer_planner::BatchErrorPolicy) -> &'static str {
+fn batch_policy_name(policy: crate::transfer::planner::BatchErrorPolicy) -> &'static str {
     match policy {
-        crate::transfer_planner::BatchErrorPolicy::Continue => "continue_on_error",
-        crate::transfer_planner::BatchErrorPolicy::FailFast => "fail_fast",
+        crate::transfer::planner::BatchErrorPolicy::Continue => "continue_on_error",
+        crate::transfer::planner::BatchErrorPolicy::FailFast => "fail_fast",
     }
 }
 
@@ -391,12 +408,10 @@ fn failure_category(code: &str) -> &'static str {
     }
 }
 
-include!("transfer_tasks.rs");
-
 pub struct TransferManager {
     items: Mutex<HashMap<String, Arc<Handle>>>,
     scheduler: Arc<TransferScheduler>,
-    group_policies: Mutex<HashMap<String, crate::transfer_planner::BatchErrorPolicy>>,
+    group_policies: Mutex<HashMap<String, crate::transfer::planner::BatchErrorPolicy>>,
     state: Mutex<Weak<AppState>>,
 }
 
@@ -490,7 +505,7 @@ impl TransferManager {
     pub(crate) fn register_group(
         &self,
         group: &str,
-        policy: crate::transfer_planner::BatchErrorPolicy,
+        policy: crate::transfer::planner::BatchErrorPolicy,
     ) {
         let name = batch_policy_name(policy);
         {
@@ -509,7 +524,7 @@ impl TransferManager {
             return;
         }
         let policy = self.group_policies.lock().unwrap().get(group).copied();
-        if policy != Some(crate::transfer_planner::BatchErrorPolicy::FailFast) {
+        if policy != Some(crate::transfer::planner::BatchErrorPolicy::FailFast) {
             return;
         }
         let handles: Vec<_> = self
@@ -675,7 +690,8 @@ impl TransferManager {
         summaries
     }
 
-    fn insert(&self, server: &Server, op: &Operation) -> Result<Arc<Handle>> {
+    fn insert(&self, route: &crate::ssh::ConnectionRoute, op: &Operation) -> Result<Arc<Handle>> {
+        let server = route.target();
         let batch_policy = op.transfer_group.as_ref().and_then(|group| {
             self.group_policies
                 .lock()
@@ -780,6 +796,7 @@ impl TransferManager {
             checkpoint: Mutex::new(Default::default()),
             worker_active: std::sync::atomic::AtomicBool::new(false),
             server_identity: Mutex::new(Some(server.clone())),
+            route_identity: crate::ssh::connection_identity(route),
             journal_lock: Mutex::new(()),
             lifecycle: tokio::sync::Mutex::new(()),
             window: Mutex::new(Default::default()),
@@ -995,7 +1012,7 @@ impl TransferManager {
                         Err(error) => failed.push(json!({
                             "transfer_id":handle.snapshot().transfer_id,
                             "remote_path":handle.snapshot().remote_path,
-                            "error":crate::operation_error::error_response(&error, op),
+                            "error":crate::error::error_response(&error, op),
                         })),
                     }
                 }
@@ -1046,8 +1063,8 @@ fn authorize(server: &Server, op: &Operation, source: &str) -> Result<()> {
         if op.kind != "transfer" {
             required.push("transfer");
         }
-        crate::file_tools::require_mcp_permissions(server, &required)
-            .map_err(|e| crate::operation_error::with_stage(e, "authorization"))?;
+        crate::files::require_mcp_permissions(server, &required)
+            .map_err(|e| crate::error::with_stage(e, "authorization"))?;
     }
     Ok(())
 }
@@ -1158,7 +1175,10 @@ pub async fn start(state: Arc<AppState>, mut op: Operation, source: &'static str
                 .as_ref()
                 .map(|s| s.remote_path.clone())
                 .unwrap_or_default();
-            state.log(&server, source, &op, &result, 0)?;
+            // Audit write failure must not override the real operation result.
+            if let Err(error) = state.log(&server, source, &op, &result, 0) {
+                eprintln!("Audit write failed for transfer start: {error:#}");
+            }
         }
     }
     result
@@ -1175,7 +1195,7 @@ async fn start_inner(
             .is_none_or(|id| !id.is_empty() && id.len() <= 128),
         "INVALID_ARGUMENT: request_id must be 1-128 bytes"
     );
-    let server = state.server(&op.server_id)?;
+    let (server, route) = state.route_and_server(&op.server_id)?;
     authorize(&server, &op, source)?;
     anyhow::ensure!(
         matches!(op.kind.as_str(), "upload_file" | "download_file"),
@@ -1246,7 +1266,7 @@ async fn start_inner(
     op.transfer_request.as_mut().unwrap().size = size;
     op.path = op.transfer_request.as_ref().unwrap().remote_path.clone();
     op.target = resolved.to_string_lossy().into_owned();
-    let h = state.transfers.insert(&server, &op)?;
+    let h = state.transfers.insert(&route, &op)?;
     op.transfer_id = h.snapshot().transfer_id.clone();
     if terminal(&h.snapshot().status)
         || h.snapshot().status == "paused"
@@ -1345,19 +1365,40 @@ pub fn copy_file(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Path and safety re-check before an already authorized transfer commits a
+/// remote change.
+///
+/// Authorization is snapshotted when the task is created (and re-checked when a
+/// paused task is resumed), so it is not repeated here. What must still hold at
+/// commit time is the emergency set: the server exists and is enabled, the SSH
+/// connection identity and the full route are unchanged, the global safety
+/// policy still allows the operation, and the resolved local path is the one
+/// that was authorized.
 pub fn validate_commit(
     state: &AppState,
     server: &Server,
     op: &Operation,
     source: &str,
     resolved: &Path,
+    route_identity: &str,
 ) -> Result<()> {
     let live = state.server(&server.id)?;
-    authorize(&live, op, source)?;
+    anyhow::ensure!(live.enabled, error("SERVER_DISABLED", "Server is disabled"));
     anyhow::ensure!(
-        serde_json::to_value(&live)? == serde_json::to_value(server)?,
-        "Server configuration changed; transfer was not committed"
+        crate::ssh::connection_unchanged(&live, server),
+        "SOURCE_CHANGED: SSH connection configuration changed; transfer was not committed"
     );
+    if route_identity.is_empty() {
+        anyhow::ensure!(
+            op.kind != "upload_file",
+            "SOURCE_CHANGED: original SSH connection identity is unknown; start a new upload"
+        );
+    } else {
+        anyhow::ensure!(
+            crate::ssh::connection_identity(&state.route(&server.id)?) == route_identity,
+            "SOURCE_CHANGED: SSH connection path changed; transfer was not committed"
+        );
+    }
     let settings = state.settings.lock().unwrap().clone();
     crate::security::check(&settings, op, source)?;
     anyhow::ensure!(
@@ -1404,7 +1445,7 @@ mod tests {
             transfer_request: Some(selected),
             ..Default::default()
         };
-        let h = state.transfers.insert(&server, &op).unwrap();
+        let h = state.transfers.insert(&test_route(&server), &op).unwrap();
         let id = h.snapshot().transfer_id;
         h.operation.lock().unwrap().transfer_id = id.clone();
         let partial = dir.path().join(format!(".remote-ssh-brige-{id}.part"));
@@ -1455,7 +1496,7 @@ mod tests {
             transfer_request: Some(spec(&dir.path().join("source"))),
             ..Default::default()
         };
-        let h = state.transfers.insert(&server, &op).unwrap();
+        let h = state.transfers.insert(&test_route(&server), &op).unwrap();
         let id = h.snapshot().transfer_id;
         h.operation.lock().unwrap().transfer_id = id.clone();
         *h.origin.lock().unwrap() = "mcp".into();
@@ -1491,7 +1532,7 @@ mod tests {
             let h = state
                 .transfers
                 .insert(
-                    &server,
+                    &test_route(&server),
                     &Operation {
                         kind: "upload_file".into(),
                         server_id: server.id.clone(),
@@ -1529,14 +1570,17 @@ mod tests {
             directory: false,
         }
     }
+    fn test_route(server: &Server) -> crate::ssh::ConnectionRoute {
+        crate::ssh::ConnectionRoute::new(vec![server.clone()])
+    }
     pub(super) fn handle() -> Arc<Handle> {
         let manager = TransferManager::default();
         let handle = manager
             .insert(
-                &Server {
+                &test_route(&Server {
                     id: "test".into(),
                     ..Default::default()
-                },
+                }),
                 &Operation {
                     kind: "upload_file".into(),
                     transfer_request: Some(spec(Path::new("/tmp/source"))),
@@ -1591,10 +1635,10 @@ mod tests {
         let manager = TransferManager::default();
         let handle = manager
             .insert(
-                &Server {
+                &test_route(&Server {
                     id: "server".into(),
                     ..Default::default()
-                },
+                }),
                 &Operation {
                     kind: "download_file".into(),
                     transfer_request: Some(spec(&file)),
@@ -1618,10 +1662,7 @@ mod tests {
         let mut output = CountWriter::default();
         let error =
             copy_file(&mut std::io::repeat(0).take(10), &mut output, 10, 10, &h).unwrap_err();
-        assert_eq!(
-            crate::operation_error::error_code(&error),
-            "TRANSFER_CANCELLED"
-        );
+        assert_eq!(crate::error::error_code(&error), "TRANSFER_CANCELLED");
         assert_eq!(output.count, 0);
         assert!(h.begin_commit().is_err());
         h.complete(&Err(anyhow::anyhow!("network error after cancellation")));
@@ -1835,7 +1876,7 @@ mod tests {
         let h = state
             .transfers
             .insert(
-                &server,
+                &test_route(&server),
                 &Operation {
                     kind: "upload_file".into(),
                     transfer_request: Some(spec(&dir.path().join("source"))),
@@ -1896,7 +1937,7 @@ mod tests {
             transfer_request: Some(spec(&dir.path().join("source"))),
             ..Default::default()
         };
-        let h = state.transfers.insert(&server, &op).unwrap();
+        let h = state.transfers.insert(&test_route(&server), &op).unwrap();
         let initial = h.snapshot();
         let writer = h.clone();
         tokio::spawn(async move {
@@ -1950,10 +1991,19 @@ mod tests {
             }),
             ..Default::default()
         };
-        let first = manager.insert(&server, &operation("/a")).unwrap();
-        let second = manager.insert(&server, &operation("/b")).unwrap();
-        let third = manager.insert(&server, &operation("/c")).unwrap();
-        manager.register_group("group", crate::transfer_planner::BatchErrorPolicy::FailFast);
+        let first = manager
+            .insert(&test_route(&server), &operation("/a"))
+            .unwrap();
+        let second = manager
+            .insert(&test_route(&server), &operation("/b"))
+            .unwrap();
+        let third = manager
+            .insert(&test_route(&server), &operation("/c"))
+            .unwrap();
+        manager.register_group(
+            "group",
+            crate::transfer::planner::BatchErrorPolicy::FailFast,
+        );
         assert_eq!(first.snapshot().batch_policy.as_deref(), Some("fail_fast"));
         assert_eq!(manager.group_summary("s", "group")["queued"], 3);
         first.complete(&Err(error("IO_TIMEOUT", "network")));
