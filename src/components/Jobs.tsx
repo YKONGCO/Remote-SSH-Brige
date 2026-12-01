@@ -281,7 +281,7 @@ export function Jobs({
                   ? "没有符合筛选条件的后台任务"
                   : "暂无保留的后台任务"}
               </strong>
-              <p>命令超时并保留为后台任务后，会在这里显示。</p>
+              <p>命令超过首次等待时间并保留执行会话后，会在这里显示。</p>
             </div>
           )}
           {!loading && !error && visible.length > 0 && (

@@ -574,7 +574,7 @@ export function Settings({
           </Row>
           <Row
             title="默认命令超时"
-            description="MCP 命令的默认时限，可按次调整。"
+            description="MCP 命令首次等待结果的默认时长，可按次调整。"
           >
             {runtimeSelect(
               "command_timeout_secs",
@@ -585,7 +585,7 @@ export function Settings({
           </Row>
           <Row
             title="命令超时后保留为后台任务"
-            description="超时后继续运行，需服务器授权后台任务。"
+            description="等待结束后保留 SSH 执行会话，需服务器授权后台任务；长期任务建议使用 nohup 或 tmux。"
           >
             {runtimeToggle("exec_timeout_to_job", "命令超时后保留为后台任务")}
           </Row>

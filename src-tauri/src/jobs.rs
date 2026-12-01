@@ -240,7 +240,7 @@ impl JobManager {
             let d = j.data.lock().unwrap();
             match d.finished {
                 Some(finished) => finished.elapsed() < RETENTION,
-                None => d.retained || j.started.elapsed() < RETENTION,
+                None => true,
             }
         });
     }
@@ -339,7 +339,7 @@ impl JobManager {
         let job = self.get(&op.server_id, &op.job_id)?;
         if op.job_action == "close" {
             return match job.close() {
-                CloseState::Closed => Ok(json!({"job_id":job.id,"status":"closed","closed":true})),
+                CloseState::Closed => Ok(json!({"job_id":job.id,"status":"closed","closed":true,"outcome_unknown":true})),
                 CloseState::Exited => {
                     let exit_code = job.data.lock().unwrap().exit_code;
                     Ok(json!({"job_id":job.id,"status":"exited","exit_code":exit_code,"closed":true}))
@@ -351,8 +351,8 @@ impl JobManager {
                 )),
                 CloseState::Unconfirmed => Err(error_with_details(
                     "SSH_DISCONNECTED",
-                    "Remote termination could not be confirmed.\nInspect remote state before retrying.",
-                    json!({"job_id":job.id,"status":"disconnected","closed":false,"terminated":false,"outcome_unknown":true}),
+                    "SSH execution session disconnected; remote outcome unknown.\nInspect remote state before retrying.",
+                    json!({"job_id":job.id,"status":"disconnected","closed":false,"outcome_unknown":true}),
                 )),
             };
         }
@@ -568,7 +568,11 @@ mod tests {
         for job in &jobs {
             manager.retain(job).unwrap();
         }
-        assert!(manager.retain(&Arc::new(Job::new("server"))).is_err());
+        let overflow = Arc::new(Job::new("server"));
+        assert!(manager.retain(&overflow).is_err());
+        manager.register(&overflow);
+        manager.publish(&overflow);
+        assert!(manager.get("server", &overflow.id).is_ok());
         assert!(manager.retain(&Arc::new(Job::new("other"))).is_ok());
         assert!(manager.get("other", &jobs[0].id).is_err());
         jobs[0].finish("exited", Some(7), None);
@@ -723,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn close_of_an_unconfirmed_termination_is_reported_as_unknown() {
+    fn close_of_a_disconnected_session_is_reported_as_unknown() {
         let manager = JobManager::default();
         let job = Arc::new(Job::new("server"));
         manager.retain(&job).unwrap();
@@ -733,7 +737,7 @@ mod tests {
             worker.finish(
                 "disconnected",
                 None,
-                Some("Remote termination could not be confirmed".into()),
+                Some("SSH execution session disconnected".into()),
             );
         });
         let error = manager
@@ -752,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn emergency_stop_only_requests_termination() {
+    fn emergency_stop_only_requests_close() {
         let manager = JobManager::default();
         let job = Arc::new(Job::new("server"));
         manager.retain(&job).unwrap();

@@ -11,110 +11,14 @@ use serde_json::{json, Value};
 use std::{
     io::Read,
     panic::AssertUnwindSafe,
-    sync::{Arc, Weak},
+    sync::{mpsc, Arc, Weak},
     time::{Duration, Instant},
 };
-
-const TASK_DIR: &str = ".remotessh-bridge";
-const DRAIN_AFTER_TERMINATION: Duration = Duration::from_millis(200);
 
 pub fn command_with_login_path(server: &Server, command: &str) -> String {
     match &server.login_path {
         Some(path) => format!("export PATH='{}'\n{command}", path.replace('\'', "'\\''")),
         None => command.to_owned(),
-    }
-}
-
-fn escape_single(value: &str) -> String {
-    value.replace('\'', "'\\''")
-}
-
-fn wrapped_command(server: &Server, command: &str, token: &str) -> String {
-    let inner = concat!(
-        "p=$$; s=; ",
-        "if [ -r \"/proc/$p/stat\" ]; then s=$(cut -d\" \" -f22 \"/proc/$p/stat\" 2>/dev/null); fi; ",
-        "printf \"%s %s %s\\n\" \"$p\" \"$s\" \"$2\" > \"$0\" 2>/dev/null; ",
-        "\"${SHELL:-/bin/sh}\" -c \"$1\"; r=$?; rm -f \"$0\" 2>/dev/null; exit $r"
-    );
-    let script = format!(
-        "d=\"${{TMPDIR:-/tmp}}/{TASK_DIR}\"; mkdir -p \"$d\" 2>/dev/null; chmod 700 \"$d\" 2>/dev/null; \
-         [ -O \"$d\" ] 2>/dev/null || {{ d=\"$HOME/{TASK_DIR}\"; mkdir -p \"$d\" 2>/dev/null; chmod 700 \"$d\" 2>/dev/null; }}; \
-         if command -v setsid >/dev/null 2>&1; then \
-         if setsid -w true >/dev/null 2>&1; then setsid -w sh -c '{inner}' \"$d/{token}\" \"$1\" 1; \
-         else setsid sh -c '{inner}' \"$d/{token}\" \"$1\" 1; fi; \
-         else sh -c '{inner}' \"$d/{token}\" \"$1\" 0; fi"
-    );
-    format!(
-        "sh -c '{}' remotessh '{}'",
-        escape_single(&script),
-        escape_single(&command_with_login_path(server, command))
-    )
-}
-
-fn terminate_script(token: &str) -> String {
-    format!(
-        "d=\"${{TMPDIR:-/tmp}}/{TASK_DIR}\"; [ -O \"$d\" ] 2>/dev/null || d=\"$HOME/{TASK_DIR}\"; f=\"$d/{token}\"; \
-         [ -r \"$f\" ] || {{ echo gone; exit 3; }}; \
-         read p s g < \"$f\" 2>/dev/null; \
-         case \"$p\" in ''|*[!0-9]*) rm -f \"$f\" 2>/dev/null; echo invalid; exit 4;; esac; \
-         kill -s 0 \"$p\" 2>/dev/null || {{ rm -f \"$f\" 2>/dev/null; echo gone; exit 3; }}; \
-         c=; if [ -r \"/proc/$p/stat\" ]; then c=$(cut -d\" \" -f22 \"/proc/$p/stat\" 2>/dev/null); fi; \
-         if [ -n \"$s\" ] && [ -n \"$c\" ] && [ \"$c\" != \"$s\" ]; then echo mismatch; exit 4; fi; \
-         if [ \"$g\" = 1 ]; then kill -s TERM \"-$p\" 2>/dev/null || kill -s TERM \"$p\" 2>/dev/null; \
-         else kill -s TERM \"$p\" 2>/dev/null; fi; \
-         i=0; while [ \"$i\" -lt 12 ]; do kill -s 0 \"$p\" 2>/dev/null || break; sleep 0.1; i=$((i+1)); done; \
-         if kill -s 0 \"$p\" 2>/dev/null; then \
-         if [ \"$g\" = 1 ]; then kill -s KILL \"-$p\" 2>/dev/null; fi; kill -s KILL \"$p\" 2>/dev/null; fi; \
-         i=0; while [ \"$i\" -lt 8 ]; do kill -s 0 \"$p\" 2>/dev/null || break; sleep 0.1; i=$((i+1)); done; \
-         if kill -s 0 \"$p\" 2>/dev/null; then echo unconfirmed; exit 5; fi; \
-         rm -f \"$f\" 2>/dev/null; echo terminated; exit 0"
-    )
-}
-
-enum Termination {
-    Terminated,
-    AlreadyGone,
-    Unconfirmed(String),
-}
-
-fn terminate_remote(session: &mut ssh2::Session, token: &str) -> Termination {
-    session.set_blocking(true);
-    let outcome = run_terminate(session, token);
-    session.set_blocking(false);
-    outcome
-}
-
-fn run_terminate(session: &mut ssh2::Session, token: &str) -> Termination {
-    let mut channel = match session.channel_session() {
-        Ok(channel) => channel,
-        Err(error) => {
-            return Termination::Unconfirmed(format!("Cannot open a control channel: {error}"))
-        }
-    };
-    if let Err(error) = channel.exec(&format!(
-        "sh -c '{}'",
-        escape_single(&terminate_script(token))
-    )) {
-        return Termination::Unconfirmed(format!("Cannot run remote termination: {error}"));
-    }
-    let mut output = Vec::new();
-    let _ = Read::by_ref(&mut channel)
-        .take(4096)
-        .read_to_end(&mut output);
-    let _ = channel.wait_close();
-    let status = channel.exit_status().unwrap_or(-1);
-    let text = String::from_utf8_lossy(&output);
-    let text = text.trim();
-    match status {
-        0 => Termination::Terminated,
-        3 => Termination::AlreadyGone,
-        4 => Termination::Unconfirmed(
-            "The recorded task identity no longer matches; it was not signalled".into(),
-        ),
-        _ if text.is_empty() => {
-            Termination::Unconfirmed(format!("Remote termination exited with status {status}"))
-        }
-        _ => Termination::Unconfirmed(text.to_string()),
     }
 }
 
@@ -128,9 +32,7 @@ struct JobWorker {
     job: Arc<Job>,
     channel: Option<ssh2::Channel>,
     lease: Option<crate::ssh::pool::SessionLease>,
-    token: String,
     healthy: bool,
-    started: bool,
     state: Weak<AppState>,
     server: Server,
     op: Operation,
@@ -139,7 +41,6 @@ struct JobWorker {
 
 impl JobWorker {
     fn run(mut self) {
-        self.started = true;
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.work()))
             .unwrap_or_else(|_| Outcome::Unknown("SSH worker stopped unexpectedly".into()));
         match outcome {
@@ -151,26 +52,18 @@ impl JobWorker {
 
     fn work(&mut self) -> Outcome {
         let mut bytes = [0; 8192];
-        let mut close_attempts = 0;
         loop {
             let closing = self.job.data.lock().unwrap().close;
-            if close_attempts < 5 && closing {
-                close_attempts += 1;
-                match self.terminate() {
-                    Termination::Terminated => {
-                        self.drain();
-                        if let Some(channel) = self.channel.as_mut() {
-                            let _ = channel.close();
-                        }
-                        return Outcome::Closed;
-                    }
-                    Termination::AlreadyGone => std::thread::sleep(Duration::from_millis(200)),
-                    Termination::Unconfirmed(reason) => {
-                        return Outcome::Unknown(format!(
-                            "Remote termination could not be confirmed: {reason}"
-                        ))
-                    }
+            if closing {
+                if let Some(channel) = self.channel.as_mut() {
+                    let _ = channel.close();
                 }
+                if let Some(lease) = self.lease.as_mut() {
+                    let _ = lease
+                        .session()
+                        .disconnect(None, "Execution session closed", None);
+                }
+                return Outcome::Closed;
             }
             match self.pump(&mut bytes) {
                 Ok(false) => {}
@@ -231,24 +124,6 @@ impl JobWorker {
         Ok(channel.eof())
     }
 
-    fn drain(&mut self) {
-        let mut bytes = [0; 8192];
-        let deadline = Instant::now() + DRAIN_AFTER_TERMINATION;
-        while Instant::now() < deadline {
-            match self.pump(&mut bytes) {
-                Ok(true) | Err(_) => break,
-                Ok(false) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
-    }
-
-    fn terminate(&mut self) -> Termination {
-        let Some(lease) = self.lease.as_mut() else {
-            return Termination::Unconfirmed("The execution session is gone".into());
-        };
-        terminate_remote(lease.session(), &self.token)
-    }
-
     fn settle(
         &mut self,
         status: &'static str,
@@ -257,14 +132,15 @@ impl JobWorker {
         healthy: bool,
     ) {
         self.healthy = healthy;
+        self.channel.take();
         self.job.finish(status, code, error);
         let mut data = self.job.data.lock().unwrap();
         while !data.decided {
             data = self.job.changed.wait(data).unwrap();
         }
-        let retained = data.retained;
+        let published = !data.hidden;
         drop(data);
-        if retained || !matches!(status, "exited" | "closed") {
+        if published || !matches!(status, "exited" | "closed") {
             audit_final(
                 self.state.clone(),
                 &self.server,
@@ -279,16 +155,6 @@ impl JobWorker {
 impl Drop for JobWorker {
     fn drop(&mut self) {
         self.channel.take();
-        if !self.started {
-            self.job.finish(
-                "disconnected",
-                None,
-                Some(
-                    "SSH worker could not be started; remote termination could not be confirmed"
-                        .into(),
-                ),
-            );
-        }
         if let Some(lease) = self.lease.take() {
             lease.release(self.healthy);
         }
@@ -400,15 +266,17 @@ pub(crate) fn execute(
         fn drop(&mut self) {
             let mut data = self.0.data.lock().unwrap();
             data.decided = true;
-            let retained = data.retained;
-            if !retained {
+            let published = !data.hidden;
+            let unsettled = data.submitted && !matches!(data.status, "exited" | "closed");
+            if !published {
                 data.close = true;
+                if unsettled {
+                    data.hidden = false;
+                }
             }
-            let settled = matches!(data.status, "exited" | "closed");
-            let tracked = retained || (data.submitted && !settled);
             self.0.changed.notify_all();
             drop(data);
-            if !tracked {
+            if !published && !unsettled {
                 self.1.jobs.remove(&self.0.id);
             }
         }
@@ -416,12 +284,27 @@ pub(crate) fn execute(
     let _foreground = Foreground(job.clone(), state.clone());
 
     let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
+    let (worker_tx, worker_rx) = mpsc::sync_channel::<JobWorker>(1);
+    std::thread::Builder::new()
+        .name("ssh-exec".into())
+        .spawn(move || {
+            if let Ok(worker) = worker_rx.recv() {
+                worker.run();
+            }
+        })
+        .map_err(|error| {
+            error_with_details(
+                "SSH_WORKER_FAILED",
+                "Cannot start SSH worker; the command was not sent",
+                json!({"command_sent":false,"outcome_unknown":false,"reason":error.to_string()}),
+            )
+        })?;
     crate::operation::guard_commit(state, route, cancel)?;
     let reused = lease.reused();
     let handoff = lease.handle();
 
     {
-        let data = job.data.lock().unwrap();
+        let mut data = job.data.lock().unwrap();
         anyhow::ensure!(
             !data.close,
             error_with_details(
@@ -430,18 +313,17 @@ pub(crate) fn execute(
                 json!({"command_sent":false,"outcome_unknown":false}),
             )
         );
+        data.submitted = true;
     }
-    channel
-        .exec(&wrapped_command(server, &op.command, &job.id))
-        .map_err(|error| {
-            let message = error.to_string();
-            error_with_details(
-                "SSH_SUBMIT_FAILED",
-                "Command submission failed; it was not retried and the remote outcome is unknown",
-                json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
-            )
-        })?;
-    job.data.lock().unwrap().submitted = true;
+    if let Err(error) = channel.exec(&command_with_login_path(server, &op.command)) {
+        let reason = error.to_string();
+        job.finish("disconnected", None, Some(reason.clone()));
+        return Err(error_with_details(
+            "SSH_SUBMIT_FAILED",
+            "Command submission failed; it was not retried and the remote outcome is unknown",
+            json!({"job_id":job.id,"outcome_unknown":true,"reason":reason}),
+        ));
+    }
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,
@@ -456,24 +338,20 @@ pub(crate) fn execute(
         job: job.clone(),
         channel: Some(channel),
         lease: Some(lease),
-        token: job.id.clone(),
         healthy: false,
-        started: false,
         state: Arc::downgrade(state),
         server: server.clone(),
         op: op.clone(),
         source,
     };
-    std::thread::Builder::new()
-        .name("ssh-exec".into())
-        .spawn(move || worker.run())
-        .map_err(|error| {
-            error_with_details(
-                "SSH_WORKER_FAILED",
-                "Command was sent but its worker could not start; remote termination was not attempted",
-                json!({"command_sent":true,"outcome_unknown":true,"reason":error.to_string()}),
-            )
-        })?;
+    worker_tx.send(worker).map_err(|_| {
+        job.finish("disconnected", None, Some("SSH worker disconnected".into()));
+        error_with_details(
+            "SSH_WORKER_FAILED",
+            "Command was sent but the SSH worker disconnected",
+            json!({"job_id":job.id,"command_sent":true,"outcome_unknown":true}),
+        )
+    })?;
     let timeout = Duration::from_secs(if op.timeout_secs == 0 {
         settings.command_timeout_secs
     } else {
@@ -490,31 +368,25 @@ pub(crate) fn execute(
         let mut data = job.data.lock().unwrap();
         if data.status != "running" {
             let status = data.status;
-            data.close = true;
-            job.changed.notify_all();
             drop(data);
+            if status == "closed" {
+                return close_foreground(
+                    &job,
+                    "OPERATION_CANCELLED",
+                    "Execution session was closed before the command finished",
+                );
+            }
             let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
             value["command_sent"] = json!(true);
-            value["outcome_unknown"] = json!(false);
+            value["outcome_unknown"] = json!(status != "exited");
             if status == "exited" {
                 value.as_object_mut().unwrap().remove("job_id");
                 return Ok(value);
             }
-            if status == "closed" {
-                return Err(error_with_details(
-                    "OPERATION_CANCELLED",
-                    "Command was terminated before it completed",
-                    value,
-                ));
-            }
             return Err(error_with_details(
                 "SSH_DISCONNECTED",
                 "SSH disconnected; final exit status is unknown",
-                json!({
-                    "command_sent": true,
-                    "outcome_unknown": true,
-                    "result": value,
-                }),
+                value,
             ));
         }
         let closing = data.close;
@@ -528,63 +400,51 @@ pub(crate) fn execute(
         }
         drop(data);
         if closing {
-            let (message, unknown) = match job.close() {
-                CloseState::Closed => ("Command was terminated before it completed", false),
-                CloseState::Exited => ("Command finished before cancellation was applied", false),
-                _ => ("Command cancellation could not be confirmed", true),
-            };
-            let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
-            value["command_sent"] = json!(true);
-            value["outcome_unknown"] = json!(unknown);
-            return Err(error_with_details("OPERATION_CANCELLED", message, value));
+            return close_foreground(
+                &job,
+                "OPERATION_CANCELLED",
+                "Execution session was closed before the command finished",
+            );
         }
         let failure = if !settings.exec_timeout_to_job {
             Some((
                 "EXEC_TIMEOUT",
-                "Command timed out; job retention is disabled",
+                "Initial wait expired; session retention is disabled",
             ))
         } else if !server.permits_mcp("job") {
             Some((
                 "JOB_PERMISSION_DENIED",
-                "Command timed out; missing job permission prevents retention",
+                "Initial wait expired; missing job permission prevents retention",
+            ))
+        } else if !route.is_current() {
+            Some((
+                "SOURCE_CHANGED",
+                "Server configuration changed before session handoff",
             ))
         } else {
-            match state.jobs.reserve_slot(&job) {
-                Err(_) => Some((
-                    "JOB_LIMIT",
-                    "Cannot retain session: server already has 4 active jobs",
-                )),
-                Ok(()) => {
-                    if handoff.promote_to_job() {
-                        state.jobs.publish(&job);
-                        None
-                    } else {
-                        state.jobs.rollback_retain(&job);
-                        Some((
-                            "SOURCE_CHANGED",
-                            "Server configuration changed before job handoff; the command was not retained",
-                        ))
-                    }
-                }
+            if state.jobs.reserve_slot(&job).is_ok() && !handoff.promote_to_job() {
+                state.jobs.rollback_retain(&job);
+            }
+            if route.is_current() {
+                state.jobs.publish(&job);
+                None
+            } else {
+                Some((
+                    "SOURCE_CHANGED",
+                    "Server configuration changed before session handoff",
+                ))
             }
         };
         if let Some((code, reason)) = failure {
-            let confirmed = matches!(job.close(), CloseState::Closed | CloseState::Exited);
-            let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
-            value["command_sent"] = json!(true);
-            value["terminated"] = json!(confirmed);
-            value["outcome_unknown"] = json!(!confirmed);
-            return Err(error_with_details(code, reason, value));
+            return close_foreground(&job, code, reason);
         }
 
-        let status = job.data.lock().unwrap().status;
-        let value = json!({
-            "job_id": job.id,
-            "server_id": server.id,
-            "status": status,
-            "command_sent": true,
-            "outcome_unknown": false,
-        });
+        let mut value = job.snapshot(0, 0, crate::jobs::READ_BUDGET)?;
+        value["command_sent"] = json!(true);
+        value["outcome_unknown"] = json!(matches!(
+            value["status"].as_str(),
+            Some("closed" | "disconnected")
+        ));
         if let Err(error) = state.log(
             server,
             source,
@@ -596,6 +456,28 @@ pub(crate) fn execute(
         }
         job.changed.notify_all();
         return Ok(value);
+    }
+}
+
+fn close_foreground(job: &Job, code: &'static str, reason: &'static str) -> Result<Value> {
+    let state = job.close();
+    let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
+    value["command_sent"] = json!(true);
+    value["outcome_unknown"] = json!(state != CloseState::Exited);
+    match state {
+        CloseState::Exited => {
+            value.as_object_mut().unwrap().remove("job_id");
+            Ok(value)
+        }
+        CloseState::Closed => {
+            value.as_object_mut().unwrap().remove("job_id");
+            value["channel_closed"] = json!(true);
+            Err(error_with_details(code, reason, value))
+        }
+        CloseState::Pending | CloseState::Unconfirmed => {
+            job.data.lock().unwrap().hidden = false;
+            Err(error_with_details(code, reason, value))
+        }
     }
 }
 
@@ -647,37 +529,5 @@ mod login_path_tests {
         assert!(parse_login_path(b"welcome /bin", "marker").is_err());
         assert!(parse_login_path(b"\0marker\0/bin", "marker").is_err());
         assert!(parse_login_path(b"\0marker\0\xff\0", "marker").is_err());
-    }
-}
-
-#[cfg(test)]
-mod remote_task_tests {
-    use super::*;
-
-    #[test]
-    fn wrapper_passes_the_command_as_one_quoted_argument() {
-        let server = Server {
-            login_path: Some("/opt/a'b:$(echo x):/usr/bin".into()),
-            ..Default::default()
-        };
-        let command = "printf 'quoted' \"double\"\nexit 3";
-        let wrapped = wrapped_command(&server, command, "job_1");
-        assert!(wrapped.starts_with("sh -c '"));
-        assert!(wrapped.ends_with(&format!(
-            " '{}'",
-            escape_single(&command_with_login_path(&server, command))
-        )));
-        assert!(wrapped.contains("\"$d/job_1\""));
-        assert!(wrapped.contains("rm -f \"$0\""));
-        assert!(wrapped.contains("printf \"%s %s %s"));
-    }
-
-    #[test]
-    fn termination_refuses_to_signall_an_unverified_identity() {
-        let script = terminate_script("job_9");
-        assert!(script.contains("f=\"$d/job_9\""));
-        assert!(script.contains("echo mismatch; exit 4"));
-        assert!(script.contains("kill -s TERM \"-$p\""));
-        assert!(script.contains("kill -s KILL"));
     }
 }
