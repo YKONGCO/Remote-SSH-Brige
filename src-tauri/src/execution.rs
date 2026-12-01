@@ -319,7 +319,7 @@ pub(crate) fn execute(
                     "EXEC_TIMEOUT",
                     "Command timed out; job retention is disabled",
                 ))
-            } else if !state.server(&op.server_id)?.permits_mcp("job") {
+            } else if !server.permits_mcp("job") {
                 Some((
                     "JOB_PERMISSION_DENIED",
                     "Command timed out; missing job permission prevents retention",

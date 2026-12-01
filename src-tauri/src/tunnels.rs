@@ -261,21 +261,37 @@ pub(crate) fn operate(
     let worker = tunnel.clone();
     let worker_route = route.clone();
     let worker_settings = settings.clone();
-    state
+    entries.insert(id.clone(), tunnel.clone());
+    // Creation and MCP stop are serialized by this map lock: the stop path
+    // cancels the request token before scanning, so either the scan sees this
+    // tunnel or this check sees the cancellation.
+    if source == "mcp" && cancel.is_cancelled() {
+        entries.remove(&id);
+        drop(entries);
+        return Err(crate::error::error(
+            "OPERATION_CANCELLED",
+            "MCP server stopped; the tunnel was not created",
+        ));
+    }
+    if let Err(error) = state
         .database
         .lock()
         .unwrap()
-        .save_tunnel(&tunnel.info.lock().unwrap())?;
+        .save_tunnel(&tunnel.info.lock().unwrap())
+    {
+        entries.remove(&id);
+        return Err(error);
+    }
     let spawned = std::thread::Builder::new()
         .name("ssh-forward".into())
         .spawn(move || {
             run_listener(listener, &worker, weak, worker_route, worker_settings);
         });
     if let Err(error) = spawned {
+        entries.remove(&id);
         state.database.lock().unwrap().delete_tunnel(&id)?;
         return Err(error.into());
     }
-    entries.insert(id, tunnel.clone());
     let info = tunnel.info.lock().unwrap().clone();
     Ok(json!(info))
 }

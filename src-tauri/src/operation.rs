@@ -109,7 +109,7 @@ pub async fn execute_with_progress(
                 crate::tunnels::operate(&state, &live, &route, &settings, &op, source, &cancel)
             } else if op.kind.starts_with("terminal_") {
                 let route = (op.kind == "terminal_open").then_some(&route);
-                crate::terminal::operate(&state, &live, route, &op, source)
+                crate::terminal::operate(&state, &live, route, &op, source, &cancel)
             } else if crate::files::uses_session_pool(&op) {
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
                 let mut attempts = 0;

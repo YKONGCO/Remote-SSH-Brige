@@ -1370,15 +1370,17 @@ pub fn copy_file(
 ///
 /// Authorization is snapshotted when the task is created (and re-checked when a
 /// paused task is resumed), so it is not repeated here. What must still hold at
-/// commit time is the emergency set: the server exists and is enabled, its SSH
-/// connection identity is unchanged, the global safety policy still allows the
-/// operation, and the resolved local path is the one that was authorized.
+/// commit time is the emergency set: the server exists and is enabled, the SSH
+/// connection identity and the full route are unchanged, the global safety
+/// policy still allows the operation, and the resolved local path is the one
+/// that was authorized.
 pub fn validate_commit(
     state: &AppState,
     server: &Server,
     op: &Operation,
     source: &str,
     resolved: &Path,
+    route_identity: &str,
 ) -> Result<()> {
     let live = state.server(&server.id)?;
     anyhow::ensure!(live.enabled, error("SERVER_DISABLED", "Server is disabled"));
@@ -1386,6 +1388,17 @@ pub fn validate_commit(
         crate::ssh::connection_unchanged(&live, server),
         "SOURCE_CHANGED: SSH connection configuration changed; transfer was not committed"
     );
+    if route_identity.is_empty() {
+        anyhow::ensure!(
+            op.kind != "upload_file",
+            "SOURCE_CHANGED: original SSH connection identity is unknown; start a new upload"
+        );
+    } else {
+        anyhow::ensure!(
+            crate::ssh::connection_identity(&state.route(&server.id)?) == route_identity,
+            "SOURCE_CHANGED: SSH connection path changed; transfer was not committed"
+        );
+    }
     let settings = state.settings.lock().unwrap().clone();
     crate::security::check(&settings, op, source)?;
     anyhow::ensure!(

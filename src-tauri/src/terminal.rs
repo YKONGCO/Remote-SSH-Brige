@@ -276,16 +276,17 @@ fn append(buffer: &Arc<Mutex<Buffer>>, wake: &Arc<Condvar>, bytes: &[u8]) {
     drop(b);
     wake.notify_all();
 }
-pub fn operate(
+pub(crate) fn operate(
     state: &Arc<AppState>,
     server: &Server,
     route: Option<&crate::ssh::ConnectionRoute>,
     op: &Operation,
     source: &str,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     if op.kind == "terminal_open" {
         let route = route.context("Terminal creation requires a resolved connection route")?;
-        return open(state, server, route, op, source);
+        return open(state, server, route, op, source, cancel);
     }
     let handle = state.terminals.lock().unwrap().get(&op.session_id).cloned();
     let Some(handle) = handle else {
@@ -349,6 +350,7 @@ fn open(
     route: &crate::ssh::ConnectionRoute,
     op: &Operation,
     source: &str,
+    cancel: &crate::operation::Cancel,
 ) -> Result<Value> {
     let started = Instant::now();
     let settings = state.settings.lock().unwrap().clone();
@@ -393,6 +395,16 @@ fn open(
             )
         }
         terminals.insert(session_id.clone(), handle.clone());
+        // Creation and MCP stop are serialized by this map lock: the stop path
+        // cancels the request token before scanning, so either the scan sees
+        // this handle or this check sees the cancellation.
+        if source == "mcp" && cancel.is_cancelled() {
+            terminals.remove(&session_id);
+            return Err(crate::error::error(
+                "OPERATION_CANCELLED",
+                "MCP server stopped; the terminal was not created",
+            ));
+        }
     }
     let reservation_ms = started.elapsed().as_millis() as u64;
     let worker_state = Arc::downgrade(state);
