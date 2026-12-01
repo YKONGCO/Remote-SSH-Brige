@@ -181,16 +181,6 @@ fn read_file(value: &Value) -> CallToolResult {
     report(body.into(), format!("[{range}{continuation}]"))
 }
 
-fn streams(value: &Value) -> String {
-    let out = field(value, "stdout");
-    let err = field(value, "stderr");
-    match (out.is_empty(), err.is_empty()) {
-        (_, true) => out.into(),
-        (true, false) => format!("stderr:\n{err}"),
-        (false, false) => format!("stdout:\n{out}\n\nstderr:\n{err}"),
-    }
-}
-
 fn notice_blocks(blocks: Vec<String>) -> String {
     blocks
         .into_iter()
@@ -200,53 +190,17 @@ fn notice_blocks(blocks: Vec<String>) -> String {
         .join("\n")
 }
 
-fn lost_notice(value: &Value, name: &str, readable: bool) -> Option<String> {
-    if value[format!("{name}_truncated")] != true {
-        return None;
-    }
-    let mut text = match value[format!("{name}_lost_bytes")]
-        .as_u64()
-        .filter(|bytes| *bytes > 0)
-    {
-        Some(bytes) => format!("Earlier {name} lost: {bytes} bytes."),
-        None => format!("Earlier {name} lost."),
-    };
-    if readable {
-        if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
-            text.push_str(&format!("\nContinuing from {name}_cursor={cursor}."));
-        }
-    }
-    Some(text)
-}
-
-fn more_cursors(value: &Value, parts: &mut Vec<String>) {
-    for name in ["stdout", "stderr"] {
-        if value[format!("{name}_has_more")] != true {
-            continue;
-        }
-        if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
-            parts.push(format!("{name}_cursor={cursor}"));
-        }
-    }
-}
-
 fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     let session_id = field(value, "session_id");
     let handoff = foreground && !session_id.is_empty();
-    let body = streams(value);
+    let body = field(value, "output");
     let status = field(value, "status");
     let running = status == "running";
-    let readable = !foreground || handoff;
-    let more = value["stdout_has_more"] == true || value["stderr_has_more"] == true;
-    let mut blocks = Vec::new();
-    for name in ["stdout", "stderr"] {
-        if let Some(notice) = lost_notice(value, name, readable) {
-            blocks.push(notice);
-        }
-    }
-    let mut status_parts = Vec::new();
+    let more = value["has_more"] == true;
+    let cursor = value["cursor"].as_u64().unwrap_or(0);
+    let mut parts: Vec<String> = Vec::new();
     if running {
-        status_parts.push(
+        parts.push(
             if value["closing"] == true {
                 "Closing"
             } else {
@@ -254,71 +208,38 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             }
             .into(),
         );
-        if readable && !handoff {
-            for (name, advanced) in [
-                (
-                    "stdout",
-                    value["stdout_advanced"] == true || value["stdout_has_more"] == true,
-                ),
-                (
-                    "stderr",
-                    value["stderr_advanced"] == true || value["stderr_has_more"] == true,
-                ),
-            ] {
-                if advanced {
-                    if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
-                        status_parts.push(format!("{name}_cursor={cursor}"));
-                    }
-                }
-            }
+        if handoff {
+            parts.push(format!("session_id={session_id}"));
         }
-        if !handoff && body.is_empty() && blocks.is_empty() && status_parts.len() == 1 {
-            return text(format!("{}; no new output.", status_parts[0]));
-        }
-    } else if status == "exited" || value["exit_code"].is_number() {
-        if let Some(code) = value["exit_code"].as_i64() {
-            if code != 0 || readable {
-                status_parts.push(format!("Exited {code}"));
-            }
-        } else {
-            status_parts.push("Exited".into());
-        }
+        parts.push(format!("cursor={cursor}"));
+    } else if status == "closed" {
+        parts.push("Execution session closed; remote process may still be running".into());
         if more {
-            status_parts.push("more output available".into());
-            if readable && !handoff {
-                more_cursors(value, &mut status_parts);
-            }
+            parts.push("more output available".into());
+            parts.push(format!("cursor={cursor}"));
         }
-    } else if !status.is_empty() {
-        status_parts.push(
-            if status == "disconnected" {
-                "Disconnected; execution outcome unknown. Inspect remote state before retrying"
-            } else if status == "closed" {
-                "Execution session closed; remote process may still be running"
-            } else {
-                status
-            }
-            .into(),
+    } else if status == "disconnected" {
+        parts.push(
+            "Disconnected; execution outcome unknown. Inspect remote state before retrying".into(),
         );
         if more {
-            status_parts.push("more output available".into());
-            if readable && !handoff {
-                more_cursors(value, &mut status_parts);
-            }
+            parts.push("more output available".into());
+            parts.push(format!("cursor={cursor}"));
         }
+    } else if let Some(code) = value["exit_code"].as_i64() {
+        if code != 0 || more {
+            parts.push(format!("Exited {code}"));
+        }
+        if more {
+            parts.push("more output available".into());
+            parts.push(format!("cursor={cursor}"));
+        }
+    } else if status == "exited" {
+        parts.push("Exited".into());
     }
-    if handoff {
-        status_parts.push(format!("session_id={session_id}"));
-        for name in ["stdout", "stderr"] {
-            let cursor = value[format!("next_{name}_cursor")].as_u64().unwrap_or(0);
-            status_parts.push(format!("{name}_cursor={cursor}"));
-        }
-        if running || more {
-            status_parts.push("Use exec_session.read to continue".into());
-        }
-    }
-    if !status_parts.is_empty() {
-        blocks.insert(0, status_parts.join("; "));
+    let mut blocks = Vec::new();
+    if !parts.is_empty() {
+        blocks.push(parts.join("; "));
     }
     if let Some(error) = diagnostic(&value["error"]) {
         blocks.push(error);
@@ -327,15 +248,15 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
         if body.is_empty() && blocks.is_empty() {
             "OK".into()
         } else {
-            body
+            body.into()
         },
         notice_blocks(blocks),
     )
 }
 
 pub fn progress(value: &Value) -> Option<String> {
-    let output = streams(value);
-    (!output.is_empty()).then_some(output)
+    let output = field(value, "output");
+    (!output.is_empty()).then_some(output.to_string())
 }
 
 fn notice(parts: Vec<String>) -> String {
@@ -509,21 +430,12 @@ pub fn failure(op: &Operation, error: &anyhow::Error) -> CallToolResult {
     let mut content = vec![ContentBlock::text(error_text(&response))];
     if op.kind == "exec" {
         let output = details.get("result").unwrap_or(details);
-        let streams = streams(output);
-        if !streams.is_empty() {
-            content.push(ContentBlock::text(bounded(&streams, 4096)));
+        let body = field(output, "output");
+        if !body.is_empty() {
+            content.push(ContentBlock::text(bounded(body, 4096)));
         }
         if let Some(error) = diagnostic(&output["error"]) {
             content.push(ContentBlock::text(error));
-        }
-        let mut notices = Vec::new();
-        for name in ["stdout", "stderr"] {
-            if let Some(notice) = lost_notice(output, name, false) {
-                notices.push(notice);
-            }
-        }
-        if !notices.is_empty() {
-            content.push(ContentBlock::text(notice_blocks(notices)));
         }
     }
     CallToolResult::error(content)
@@ -671,96 +583,94 @@ mod tests {
     }
 
     #[test]
-    fn exec_outputs_stdout_verbatim_and_reports_nonzero_exit_separately() {
+    fn exec_outputs_the_merged_stream_verbatim_and_reports_nonzero_exit_separately() {
         let result = present(
             "exec",
             json!({
-                "stdout": "  ready\r\n", "stderr":"", "status":"exited", "exit_code":0,
-                "connection":{"reused":true},"next_stdout_cursor":9,"next_stderr_cursor":0
+                "output": "  ready\r\n", "status":"exited", "exit_code":0,
+                "connection":{"reused":true},"cursor":9
             }),
         );
         assert_eq!(blocks(&result), ["  ready\r\n"]);
-        let result = present("exec", json!({"exit_code":2,"stderr":"missing\n"}));
-        assert_eq!(blocks(&result), ["stderr:\nmissing\n", "[Exited 2]"]);
+        let result = present(
+            "exec",
+            json!({"output":"ModuleNotFoundError: No module named 'torch'\n","exit_code":1,"cursor":48}),
+        );
+        assert_eq!(
+            blocks(&result),
+            [
+                "ModuleNotFoundError: No module named 'torch'\n",
+                "[Exited 1]"
+            ]
+        );
         assert_ne!(result.is_error, Some(true));
-        assert_eq!(blocks(&present("exec", json!({"exit_code":0}))), ["OK"]);
         assert_eq!(
-            blocks(&present("exec", json!({"stdout":"out","stderr":"warn"}))),
-            ["stdout:\nout\n\nstderr:\nwarn"]
+            blocks(&present(
+                "exec",
+                json!({"output":"","exit_code":0,"cursor":0})
+            )),
+            ["OK"]
         );
         let result = present(
             "exec",
-            json!({"stdout":"tail","status":"exited","exit_code":0,
-                "stdout_truncated":true,"next_stdout_cursor":900}),
-        );
-        assert_eq!(blocks(&result), ["tail", "[Earlier stdout lost.]"]);
-    }
-
-    #[test]
-    fn exec_handoff_returns_output_and_continuation_cursors() {
-        let result = present(
-            "exec",
-            json!({"session_id":"exec_123","status":"running","stdout":"loading\n","next_stdout_cursor":8,"next_stderr_cursor":0}),
+            json!({"output":"head\n[... 125690 bytes omitted ...]\ntail","status":"exited","exit_code":0,"cursor":125700}),
         );
         assert_eq!(
             blocks(&result),
-            ["loading\n", "[Running; session_id=exec_123; stdout_cursor=8; stderr_cursor=0; Use exec_session.read to continue]"]
-        );
-        let result = present(
-            "exec",
-            json!({"session_id":"exec_123","status":"exited","exit_code":0}),
-        );
-        assert_eq!(
-            blocks(&result),
-            ["[Exited 0; session_id=exec_123; stdout_cursor=0; stderr_cursor=0]"]
+            ["head\n[... 125690 bytes omitted ...]\ntail"]
         );
     }
 
     #[test]
-    fn session_reads_report_incremental_cursors_status_and_lost_bytes() {
+    fn exec_handoff_returns_output_and_the_continuation_cursor() {
+        let result = present(
+            "exec",
+            json!({"session_id":"exec_123","status":"running","output":"Downloading packages...\n","cursor":24}),
+        );
+        assert_eq!(
+            blocks(&result),
+            [
+                "Downloading packages...\n",
+                "[Running; session_id=exec_123; cursor=24]"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_reads_report_cursor_status_and_unread_output() {
         let result = command_output(
-            &json!({
-                "stdout":"loading\n", "status":"running",
-                "stdout_advanced":true, "stderr_advanced":false,
-                "next_stdout_cursor":8, "next_stderr_cursor":0
-            }),
+            &json!({"output":"loading\n", "status":"running", "cursor":8}),
             false,
         );
-        assert_eq!(blocks(&result), ["loading\n", "[Running; stdout_cursor=8]"]);
+        assert_eq!(blocks(&result), ["loading\n", "[Running; cursor=8]"]);
         assert_eq!(
             blocks(&command_output(
-                &json!({"status":"running","stdout_advanced":false,"stderr_advanced":false}),
+                &json!({"output":"", "status":"running", "cursor":128}),
                 false
             )),
-            ["Running; no new output."]
+            ["[Running; cursor=128]"]
         );
         let result = command_output(
             &json!({
-                "stdout":"partial", "status":"exited", "exit_code":1,
-                "stdout_has_more":true, "next_stdout_cursor":400
+                "output":"partial", "status":"exited", "exit_code":1,
+                "has_more":true, "cursor":400
             }),
             false,
         );
         assert_eq!(
             blocks(&result),
-            [
-                "partial",
-                "[Exited 1; more output available; stdout_cursor=400]"
-            ]
+            ["partial", "[Exited 1; more output available; cursor=400]"]
         );
         let result = command_output(
             &json!({
-                "stdout":"resumed", "status":"exited", "exit_code":0,
-                "stdout_truncated":true, "stdout_lost_bytes":8192, "next_stdout_cursor":8200
+                "output":"buffered", "status":"exited", "exit_code":0,
+                "has_more":true, "cursor":8
             }),
             false,
         );
         assert_eq!(
             blocks(&result),
-            [
-                "resumed",
-                "[Exited 0]\n[Earlier stdout lost: 8192 bytes.\nContinuing from stdout_cursor=8200.]"
-            ]
+            ["buffered", "[Exited 0; more output available; cursor=8]"]
         );
     }
 
@@ -768,9 +678,8 @@ mod tests {
     fn session_reads_keep_buffered_output_reachable_after_the_task_stopped() {
         let result = command_output(
             &json!({
-                "stdout":"buffered", "status":"closed",
-                "stdout_has_more":true, "next_stdout_cursor":8,
-                "stderr_has_more":true, "next_stderr_cursor":4
+                "output":"buffered", "status":"closed",
+                "has_more":true, "cursor":8
             }),
             false,
         );
@@ -778,7 +687,7 @@ mod tests {
             blocks(&result),
             [
                 "buffered",
-                "[Execution session closed; remote process may still be running; more output available; stdout_cursor=8; stderr_cursor=4]"
+                "[Execution session closed; remote process may still be running; more output available; cursor=8]"
             ]
         );
     }
@@ -830,7 +739,7 @@ mod tests {
         let lost = error::error_with_details(
             "SSH_DISCONNECTED",
             "Final exit status is unknown",
-            json!({"outcome_unknown":true, "result":{"stdout":"partial output","connection":"PRIVATE"}}),
+            json!({"outcome_unknown":true, "result":{"output":"partial output","connection":"PRIVATE"}}),
         );
         let result = failure(&op, &lost);
         assert_eq!(blocks(&result), [
@@ -896,20 +805,17 @@ mod tests {
     }
 
     #[test]
-    fn session_and_terminal_keep_cursors_when_output_was_lost_or_needs_draining() {
+    fn session_and_terminal_keep_cursors_when_output_needs_draining() {
         let session = command_output(
             &json!({
-                "stdout":"output", "status":"exited", "exit_code":0, "stdout_has_more":true,
-                "stdout_truncated":true, "next_stdout_cursor":400, "next_stderr_cursor":7
+                "output":"output", "status":"exited", "exit_code":0, "has_more":true,
+                "cursor":400
             }),
             false,
         );
         assert_eq!(
             blocks(&session),
-            [
-                "output",
-                "[Exited 0; more output available; stdout_cursor=400]\n[Earlier stdout lost.\nContinuing from stdout_cursor=400.]"
-            ]
+            ["output", "[Exited 0; more output available; cursor=400]"]
         );
         assert_eq!(session.structured_content, None);
         let terminal = present(

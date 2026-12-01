@@ -1049,7 +1049,7 @@ fn audit_persists_output_without_polling_payload() {
             &saved,
             "mcp",
             &op,
-            &Ok(json!({"stdout":"返回结果 ✓","stderr":"warning","exit_code":7})),
+            &Ok(json!({"output":"返回结果 ✓\nwarning","exit_code":7})),
             12,
         )
         .unwrap();
@@ -1058,13 +1058,12 @@ fn audit_persists_output_without_polling_payload() {
     let entry = state.audit.lock().unwrap()[0].clone();
     assert!(!entry.success);
     let result = entry.response.as_ref().unwrap();
-    assert_eq!(result.data["stdout"], "返回结果 ✓");
-    assert_eq!(result.data["stderr"], "warning");
+    assert_eq!(result.data["output"], "返回结果 ✓\nwarning");
     assert_eq!(result.data["exit_code"], 7);
     assert!(!result.truncated);
     assert_eq!(
-        persisted_audits(&dir)[0].response.as_ref().unwrap().data["stdout"],
-        "返回结果 ✓"
+        persisted_audits(&dir)[0].response.as_ref().unwrap().data["output"],
+        "返回结果 ✓\nwarning"
     );
     assert_eq!(
         &std::fs::read(dir.join("remote-desk.sqlite3")).unwrap()[..16],
@@ -1097,14 +1096,14 @@ fn audit_caps_multibyte_output_and_omits_file_and_input_payloads() {
             &saved,
             "mcp",
             &op,
-            &Ok(json!({"stdout":"输出🙂".repeat(10000),"stderr":"","exit_code":0})),
+            &Ok(json!({"output":"输出🙂".repeat(10000),"exit_code":0})),
             0,
         )
         .unwrap();
     let entry = state.audit.lock().unwrap()[0].clone();
     let response = entry.response.unwrap();
     assert!(response.truncated);
-    assert!(response.data["stdout"].as_str().unwrap().len() <= 16384);
+    assert!(response.data["output"].as_str().unwrap().len() <= 16384);
     op.kind = "read_file".into();
     state
         .log(

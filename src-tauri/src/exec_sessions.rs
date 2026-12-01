@@ -10,9 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
+pub(crate) const CAPACITY: usize = 1024 * 1024;
+const HEAD: usize = CAPACITY / 2;
+const TAIL: usize = CAPACITY / 2;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
-pub(crate) const MAX_SESSIONS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
@@ -25,60 +26,155 @@ pub(crate) enum CloseState {
     Disconnected,
 }
 
+/// One page of output. `next` is the absolute byte position after `text`;
+/// `omitted` counts bytes skipped because they were already evicted.
+pub(crate) struct Chunk {
+    pub(crate) text: String,
+    pub(crate) next: u64,
+    pub(crate) omitted: u64,
+}
+
+/// Keeps the first and the last half of the capacity, dropping the middle.
 #[derive(Default)]
 pub(crate) struct Buffer {
-    bytes: VecDeque<u8>,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
     end: u64,
 }
 impl Buffer {
     pub(crate) fn append(&mut self, bytes: &[u8]) {
         self.end += bytes.len() as u64;
-        let bytes = &bytes[bytes.len().saturating_sub(CAPACITY)..];
-        let excess = (self.bytes.len() + bytes.len()).saturating_sub(CAPACITY);
-        self.bytes.drain(..excess);
-        self.bytes.extend(bytes);
-    }
-    fn start(&self) -> u64 {
-        self.end - self.bytes.len() as u64
-    }
-    fn read(&self, cursor: u64, limit: usize, finished: bool) -> (String, u64, bool) {
-        let start = self.start();
-        let offset = cursor.max(start).min(self.end);
-        let mut bytes: Vec<u8> = self
-            .bytes
-            .iter()
-            .skip((offset - start) as usize)
-            .take(limit)
-            .copied()
-            .collect();
-
-        if !finished || offset + (bytes.len() as u64) < self.end {
-            let mut checked = 0;
-            while let Err(e) = std::str::from_utf8(&bytes[checked..]) {
-                match e.error_len() {
-                    Some(n) => checked += e.valid_up_to() + n,
-                    None => {
-                        bytes.truncate(checked + e.valid_up_to());
-                        break;
-                    }
-                }
-            }
+        let mut rest = bytes;
+        if self.head.len() < HEAD {
+            let take = (HEAD - self.head.len()).min(rest.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
         }
-        (
-            String::from_utf8_lossy(&bytes).into_owned(),
-            offset + bytes.len() as u64,
-            cursor < start,
-        )
+        if !rest.is_empty() {
+            self.tail.extend(rest);
+            let excess = self.tail.len().saturating_sub(TAIL);
+            self.tail.drain(..excess);
+        }
+    }
+    fn tail_start(&self) -> u64 {
+        self.end - self.tail.len() as u64
+    }
+    fn take(&self, start: usize, limit: usize, more: bool) -> Vec<u8> {
+        let mut bytes: Vec<u8> = self.tail.iter().skip(start).take(limit).copied().collect();
+        if more {
+            bytes.truncate(valid_prefix(&bytes));
+        }
+        bytes
+    }
+    pub(crate) fn read(&self, cursor: u64, limit: usize, finished: bool) -> Chunk {
+        let head_end = self.head.len() as u64;
+        let tail_start = self.tail_start();
+        let mut pos = cursor.min(self.end);
+        let mut budget = limit;
+        let mut text = String::new();
+        if pos < head_end && budget > 0 {
+            let start = pos as usize;
+            let take = ((head_end - pos) as usize).min(budget);
+            let mut bytes = self.head[start..start + take].to_vec();
+            if !finished || pos + (take as u64) < self.end {
+                bytes.truncate(valid_prefix(&bytes));
+            }
+            budget -= bytes.len();
+            pos += bytes.len() as u64;
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        let mut omitted = 0;
+        if budget > 0 && pos >= head_end && pos < self.end {
+            if pos < tail_start {
+                omitted = tail_start - pos;
+                pos = tail_start;
+            }
+            if omitted > 0 {
+                mark_omitted(&mut text, omitted);
+            }
+            let start = (pos - tail_start) as usize;
+            let take = ((self.end - pos) as usize).min(budget);
+            let bytes = self.take(start, take, !finished || pos + (take as u64) < self.end);
+            pos += bytes.len() as u64;
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        Chunk {
+            text,
+            next: pos,
+            omitted,
+        }
+    }
+    /// Last `bytes` bytes of the whole output, spanning the head boundary when needed.
+    fn tail_bytes(&self, bytes: usize) -> Vec<u8> {
+        let start = self.end - (bytes as u64).min(self.end);
+        let tail_start = self.tail_start();
+        if start >= tail_start {
+            self.tail
+                .iter()
+                .skip((start - tail_start) as usize)
+                .copied()
+                .collect()
+        } else {
+            let mut out = self.head[(start as usize)..].to_vec();
+            out.extend(self.tail.iter().copied());
+            out
+        }
+    }
+    /// Keeps the head and the tail of the whole output within one page budget.
+    pub(crate) fn head_tail(&self, limit: usize) -> Chunk {
+        if self.end <= limit as u64 {
+            return self.read(0, limit, true);
+        }
+        let mut head = self.head[..(limit / 2).min(self.head.len())].to_vec();
+        head.truncate(valid_prefix(&head));
+        let tail = self.tail_bytes(limit - head.len());
+        let tail = &tail[skip_partial_start(&tail)..];
+        let omitted = self.end - head.len() as u64 - tail.len() as u64;
+        let mut text = String::from_utf8_lossy(&head).into_owned();
+        mark_omitted(&mut text, omitted);
+        text.push_str(&String::from_utf8_lossy(tail));
+        Chunk {
+            text,
+            next: self.end,
+            omitted,
+        }
     }
 }
+
+fn mark_omitted(text: &mut String, bytes: u64) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("[... {bytes} bytes omitted ...]\n"));
+}
+
+/// Length of the longest prefix that ends on a UTF-8 character boundary.
+fn valid_prefix(bytes: &[u8]) -> usize {
+    let mut checked = 0;
+    while let Err(e) = std::str::from_utf8(&bytes[checked..]) {
+        match e.error_len() {
+            Some(n) => checked += e.valid_up_to() + n,
+            None => return checked + e.valid_up_to(),
+        }
+    }
+    bytes.len()
+}
+
+/// Number of leading bytes that continue a character started before the slice.
+fn skip_partial_start(bytes: &[u8]) -> usize {
+    let mut skip = 0;
+    while skip < bytes.len().min(3) && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    skip
+}
+
 pub(crate) struct Data {
-    pub(crate) stdout: Buffer,
-    pub(crate) stderr: Buffer,
+    pub(crate) output: Buffer,
     pub(crate) status: &'static str,
     pub(crate) exit_code: Option<i32>,
     pub(crate) error: Option<String>,
     pub(crate) finished: Option<Instant>,
-    pub(crate) retained: bool,
 
     pub(crate) submitted: bool,
     pub(crate) hidden: bool,
@@ -88,13 +184,11 @@ pub(crate) struct Data {
 impl Default for Data {
     fn default() -> Self {
         Self {
-            stdout: Buffer::default(),
-            stderr: Buffer::default(),
+            output: Buffer::default(),
             status: "running",
             exit_code: None,
             error: None,
             finished: None,
-            retained: false,
             submitted: false,
             hidden: false,
             close: false,
@@ -138,48 +232,35 @@ impl ExecSession {
             .finished
             .map(|end| end.duration_since(self.started))
             .unwrap_or_else(|| self.started.elapsed());
-        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"stdout_end_cursor":d.stdout.end,"stderr_end_cursor":d.stderr.end,"connection":*self.connection.lock().unwrap()})
+        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"output_end_cursor":d.output.end,"connection":*self.connection.lock().unwrap()})
     }
-    pub(crate) fn snapshot(&self, out: u64, err: u64, limit: usize) -> Result<Value> {
+    fn page(&self, d: &Data, chunk: Chunk) -> Value {
+        json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"closing":d.close,
+            "output":chunk.text,"cursor":chunk.next,"end_cursor":d.output.end,"omitted":chunk.omitted,
+            "has_more":chunk.next < d.output.end,
+            "connection":*self.connection.lock().unwrap()})
+    }
+    pub(crate) fn snapshot(&self, cursor: u64, limit: usize) -> Result<Value> {
         let d = self.data.lock().unwrap();
         anyhow::ensure!(
-            out <= d.stdout.end && err <= d.stderr.end,
+            cursor <= d.output.end,
             "INVALID_ARGUMENT: cursor exceeds received output"
         );
-        let finished = d.status != "running";
-        let out_start = d.stdout.start();
-        let err_start = d.stderr.start();
-        let (mut stdout, mut next_out, out_truncated) = d.stdout.read(out, limit / 2, finished);
-        let out_consumed = next_out.saturating_sub(out.max(out_start)) as usize;
-        let err_budget = limit.saturating_sub(out_consumed);
-        let (stderr, next_err, err_truncated) = d.stderr.read(err, err_budget, finished);
-        let err_consumed = next_err.saturating_sub(err.max(err_start)) as usize;
-        let leftover = err_budget.saturating_sub(err_consumed);
-        if leftover > 0 && next_out < d.stdout.end {
-            let (extra, extra_next, _) = d.stdout.read(next_out, leftover, finished);
-            stdout.push_str(&extra);
-            next_out = extra_next;
-        }
-        let out_lost = out_start.saturating_sub(out);
-        let err_lost = err_start.saturating_sub(err);
-        Ok(
-            json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"closing":d.close,
-            "stdout":stdout,"stderr":stderr,"next_stdout_cursor":next_out,"next_stderr_cursor":next_err,
-            "stdout_advanced":next_out != out,"stderr_advanced":next_err != err,
-            "stdout_start_cursor":out_start,"stderr_start_cursor":err_start,
-            "stdout_end_cursor":d.stdout.end,"stderr_end_cursor":d.stderr.end,
-            "stdout_lost_bytes":out_lost,"stderr_lost_bytes":err_lost,
-            "stdout_truncated":out_truncated,"stderr_truncated":err_truncated,"truncated":out_truncated || err_truncated,
-            "stdout_has_more":next_out < d.stdout.end,"stderr_has_more":next_err < d.stderr.end,
-            "connection":*self.connection.lock().unwrap()}),
-        )
+        let chunk = d.output.read(cursor, limit, d.status != "running");
+        Ok(self.page(&d, chunk))
     }
-    fn wait(&self, out: u64, err: u64, duration: Duration) {
+    /// Final result of a command that is no longer readable: head and tail in one page.
+    pub(crate) fn final_view(&self, limit: usize) -> Result<Value> {
+        let d = self.data.lock().unwrap();
+        let chunk = d.output.head_tail(limit);
+        Ok(self.page(&d, chunk))
+    }
+    fn wait(&self, cursor: u64, duration: Duration) {
         let d = self.data.lock().unwrap();
         let _ = self
             .changed
             .wait_timeout_while(d, duration, |d| {
-                d.status == "running" && !d.close && d.stdout.end == out && d.stderr.end == err
+                d.status == "running" && !d.close && d.output.end == cursor
             })
             .unwrap();
     }
@@ -240,9 +321,7 @@ impl ExecSessionManager {
             let d = session.data.lock().unwrap();
             match d.finished {
                 Some(finished) => finished.elapsed() < RETENTION,
-                None => {
-                    d.retained || d.status == "running" || session.started.elapsed() < RETENTION
-                }
+                None => d.status == "running" || session.started.elapsed() < RETENTION,
             }
         });
     }
@@ -254,64 +333,10 @@ impl ExecSessionManager {
             .insert(session.id.clone(), session.clone());
     }
 
-    #[cfg(test)]
-    pub(crate) fn retain(&self, session: &Arc<ExecSession>) -> Result<()> {
-        self.reserve_slot(session)?;
-        self.publish(session);
-        Ok(())
-    }
-
-    pub(crate) fn reserve_slot(&self, session: &Arc<ExecSession>) -> Result<()> {
-        let mut sessions = self.sessions.lock().unwrap();
-        Self::prune(&mut sessions);
-        let active = sessions
-            .values()
-            .filter(|item| {
-                item.server_id == session.server_id
-                    && item.data.lock().unwrap().retained
-                    && item.data.lock().unwrap().status == "running"
-            })
-            .count();
-        if active >= MAX_SESSIONS && session.data.lock().unwrap().status == "running" {
-            return Err(error(
-                "SESSION_LIMIT",
-                "Cannot retain an execution session: this server already has 4 running sessions",
-            ));
-        }
-        let mut data = session.data.lock().unwrap();
-        data.retained = true;
-        drop(data);
-        sessions.insert(session.id.clone(), session.clone());
-        Ok(())
-    }
-
-    pub(crate) fn reserve_slot_waiting(
-        &self,
-        session: &Arc<ExecSession>,
-        wait: Duration,
-    ) -> Result<()> {
-        let deadline = Instant::now() + wait;
-        loop {
-            match self.reserve_slot(session) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        return Err(error);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    }
-
+    /// Makes a retained session visible to `list` and `exec_session`.
     pub(crate) fn publish(&self, session: &Arc<ExecSession>) {
         session.data.lock().unwrap().hidden = false;
-    }
-
-    pub(crate) fn rollback_retain(&self, session: &Arc<ExecSession>) {
-        let mut data = session.data.lock().unwrap();
-        data.retained = false;
-        data.hidden = true;
+        self.register(session);
     }
 
     pub(crate) fn remove(&self, id: &str) {
@@ -385,19 +410,17 @@ impl ExecSessionManager {
         }
         let deadline = Instant::now() + Duration::from_secs(op.wait_secs);
         loop {
-            let value = session.snapshot(op.stdout_cursor, op.stderr_cursor, limit)?;
+            let value = session.snapshot(op.cursor, limit)?;
             if value["status"] != "running"
                 || value["closing"] == true
-                || value["next_stdout_cursor"] != op.stdout_cursor
-                || value["next_stderr_cursor"] != op.stderr_cursor
+                || value["cursor"] != op.cursor
                 || Instant::now() >= deadline
             {
-                send_progress(progress, &session, op.stdout_cursor, op.stderr_cursor);
+                send_progress(progress, &session, op.cursor);
                 return Ok(value);
             }
             session.wait(
-                value["stdout_end_cursor"].as_u64().unwrap(),
-                value["stderr_end_cursor"].as_u64().unwrap(),
+                value["end_cursor"].as_u64().unwrap(),
                 deadline.saturating_duration_since(Instant::now()),
             );
         }
@@ -464,31 +487,27 @@ impl Drop for ExecSessionManager {
     }
 }
 
-pub(crate) fn send_progress(
-    progress: &Progress,
-    session: &ExecSession,
-    out: u64,
-    err: u64,
-) -> (u64, u64) {
+pub(crate) fn send_progress(progress: &Progress, session: &ExecSession, cursor: u64) -> u64 {
     if let Some(tx) = progress {
-        if let Ok(value) = session.snapshot(out, err, 8192) {
-            if value["next_stdout_cursor"] != out || value["next_stderr_cursor"] != err {
-                let next = (
-                    value["next_stdout_cursor"].as_u64().unwrap(),
-                    value["next_stderr_cursor"].as_u64().unwrap(),
-                );
+        if let Ok(value) = session.snapshot(cursor, 8192) {
+            if value["cursor"] != cursor {
+                let next = value["cursor"].as_u64().unwrap();
                 if tx.try_send(value).is_ok() {
                     return next;
                 }
             }
         }
     }
-    (out, err)
+    cursor
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(chunk: &Chunk) -> &str {
+        &chunk.text
+    }
 
     #[test]
     fn foreground_session_is_removed_when_no_longer_needed() {
@@ -502,13 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn foreground_session_stays_hidden_until_it_is_retained() {
+    fn foreground_session_stays_hidden_until_it_is_published() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
         session.data.lock().unwrap().hidden = true;
         manager.register(&session);
         assert!(manager.list().is_empty());
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         assert_eq!(manager.list().len(), 1);
     }
 
@@ -522,14 +541,15 @@ mod tests {
         item.data
             .lock()
             .unwrap()
-            .stdout
+            .output
             .append(&vec![b'x'; 70 * 1024]);
         let session = Arc::new(item);
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         let list = manager.list();
         assert_eq!(list[0]["command"], "tail -f /var/log/app.log");
         assert_eq!(list[0]["server_name"], "Production");
-        assert!(list[0].get("stdout").is_none());
+        assert_eq!(list[0]["output_end_cursor"], 70 * 1024);
+        assert!(list[0].get("output").is_none());
         let op = Operation {
             server_id: "server".into(),
             session_id: session.id.clone(),
@@ -537,16 +557,16 @@ mod tests {
             ..Default::default()
         };
         let first = manager.operate_desktop(&op).unwrap();
-        assert_eq!(first["stdout"].as_str().unwrap().len(), 64 * 1024);
-        assert_eq!(first["stdout_has_more"], true);
+        assert_eq!(first["output"].as_str().unwrap().len(), 64 * 1024);
+        assert_eq!(first["has_more"], true);
         let second = manager
             .operate_desktop(&Operation {
-                stdout_cursor: first["next_stdout_cursor"].as_u64().unwrap(),
+                cursor: first["cursor"].as_u64().unwrap(),
                 ..op.clone()
             })
             .unwrap();
-        assert_eq!(second["stdout"].as_str().unwrap().len(), 6 * 1024);
-        assert_eq!(second["stdout_has_more"], false);
+        assert_eq!(second["output"].as_str().unwrap().len(), 6 * 1024);
+        assert_eq!(second["has_more"], false);
         assert!(manager
             .operate_desktop(&Operation {
                 server_id: "other-server".into(),
@@ -562,24 +582,44 @@ mod tests {
             .unwrap();
         assert_eq!(closed["status"], "exited");
         assert_eq!(closed["closed"], true);
-        assert!(closed.get("stdout").is_none());
+        assert!(closed.get("output").is_none());
     }
 
     #[test]
-    fn buffer_is_bounded_and_cursors_report_overwrites() {
+    fn buffer_keeps_head_and_tail_and_reports_omitted_bytes() {
         let mut buffer = Buffer::default();
-        buffer.append(&vec![b'a'; CAPACITY + 123]);
-        buffer.append(b"tail");
-        let (text, next, truncated) = buffer.read(0, CAPACITY, true);
-        assert!(truncated);
-        assert_eq!(text.len(), CAPACITY);
-        assert!(text.ends_with("tail"));
-        assert_eq!(next, CAPACITY as u64 + 127);
-        assert!(buffer.bytes.capacity() <= CAPACITY);
-        assert_eq!(
-            buffer.read(next, CAPACITY, true),
-            (String::new(), next, false)
-        );
+        buffer.append(&vec![b'a'; HEAD + 123]);
+        buffer.append(&vec![b'b'; TAIL + 7]);
+        let chunk = buffer.read(0, CAPACITY, true);
+        assert!(chunk.text.starts_with('a'));
+        assert!(chunk.text.ends_with('b'));
+        assert_eq!(chunk.omitted, 130);
+        assert!(chunk.text.contains("[... 130 bytes omitted ...]"));
+        assert_eq!(chunk.next, buffer.end);
+        assert_eq!(buffer.head.len(), HEAD);
+        assert_eq!(buffer.tail.len(), TAIL);
+        assert!(buffer.end > CAPACITY as u64);
+    }
+
+    #[test]
+    fn buffer_does_not_repeat_or_lose_bytes_below_capacity() {
+        let mut buffer = Buffer::default();
+        let expected: String = "0123456789".repeat(1000);
+        for chunk in expected.as_bytes().chunks(777) {
+            buffer.append(chunk);
+        }
+        let mut cursor = 0;
+        let mut collected = String::new();
+        loop {
+            let chunk = buffer.read(cursor, 1024, true);
+            collected.push_str(&chunk.text);
+            if chunk.next == cursor {
+                break;
+            }
+            cursor = chunk.next;
+        }
+        assert_eq!(collected, expected);
+        assert_eq!(cursor, expected.len() as u64);
     }
 
     #[test]
@@ -587,10 +627,13 @@ mod tests {
         let mut buffer = Buffer::default();
         let bytes = "中🙂".as_bytes();
         buffer.append(&bytes[..5]);
-        assert_eq!(buffer.read(0, CAPACITY, false), ("中".into(), 3, false));
+        let chunk = buffer.read(0, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next), ("中", 3));
         buffer.append(&bytes[5..]);
-        assert_eq!(buffer.read(3, CAPACITY, false), ("🙂".into(), 7, false));
-        assert_eq!(buffer.read(0, 5, true), ("中".into(), 3, false));
+        let chunk = buffer.read(3, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next), ("🙂", 7));
+        let chunk = buffer.read(0, 5, true);
+        assert_eq!((text(&chunk), chunk.next), ("中", 3));
     }
 
     #[test]
@@ -600,20 +643,11 @@ mod tests {
             .map(|_| Arc::new(ExecSession::new("server")))
             .collect();
         for session in &sessions {
-            manager.retain(session).unwrap();
+            manager.publish(session);
         }
-        let overflow = Arc::new(ExecSession::new("server"));
-        assert!(manager.retain(&overflow).is_err());
-        manager.register(&overflow);
-        manager.publish(&overflow);
-        assert!(manager.get("server", &overflow.id).is_ok());
-        assert!(manager.retain(&Arc::new(ExecSession::new("other"))).is_ok());
         assert!(manager.get("other", &sessions[0].id).is_err());
         sessions[0].finish("exited", Some(7), None);
         assert!(manager.get("server", &sessions[0].id).is_ok());
-        assert!(manager
-            .retain(&Arc::new(ExecSession::new("server")))
-            .is_ok());
         sessions[0].data.lock().unwrap().finished = Some(Instant::now() - RETENTION);
         manager.prune_expired();
         assert!(manager.get("server", &sessions[0].id).is_err());
@@ -623,36 +657,29 @@ mod tests {
     }
 
     #[test]
-    fn reserve_slot_waiting_reports_the_limit_only_after_waiting() {
+    fn six_running_sessions_coexist_without_a_separate_quota() {
         let manager = ExecSessionManager::default();
-        let sessions: Vec<_> = (0..MAX_SESSIONS)
+        let sessions: Vec<_> = (0..6)
             .map(|_| Arc::new(ExecSession::new("server")))
             .collect();
         for session in &sessions {
-            manager.retain(session).unwrap();
+            manager.publish(session);
         }
-        let pending = Arc::new(ExecSession::new("server"));
-        let started = Instant::now();
-        assert!(manager
-            .reserve_slot_waiting(&pending, Duration::from_millis(250))
-            .is_err());
-        assert!(started.elapsed() >= Duration::from_millis(250));
-        sessions[0].finish("exited", Some(0), None);
-        assert!(manager
-            .reserve_slot_waiting(&pending, Duration::from_millis(250))
-            .is_ok());
+        assert_eq!(manager.active_count("server"), 6);
+        assert_eq!(manager.list().len(), 6);
     }
 
     #[test]
-    fn mcp_reads_share_the_budget_without_starving_either_stream() {
+    fn mcp_reads_stay_within_the_page_budget() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
-        {
-            let mut data = session.data.lock().unwrap();
-            data.stdout.append(&vec![b'o'; READ_BUDGET]);
-            data.stderr.append(&vec![b'e'; READ_BUDGET]);
-        }
-        manager.retain(&session).unwrap();
+        session
+            .data
+            .lock()
+            .unwrap()
+            .output
+            .append(&vec![b'o'; READ_BUDGET * 2]);
+        manager.publish(&session);
         let value = manager
             .operate(
                 &Operation {
@@ -664,14 +691,9 @@ mod tests {
                 &None,
             )
             .unwrap();
-        let stdout = value["stdout"].as_str().unwrap().len();
-        let stderr = value["stderr"].as_str().unwrap().len();
-        assert_eq!(stdout + stderr, READ_BUDGET);
-        assert!(stdout > 0 && stderr > 0);
-        assert_eq!(value["next_stdout_cursor"], stdout as u64);
-        assert_eq!(value["next_stderr_cursor"], stderr as u64);
-        assert_eq!(value["stdout_has_more"], true);
-        assert_eq!(value["stderr_has_more"], true);
+        assert_eq!(value["output"].as_str().unwrap().len(), READ_BUDGET);
+        assert_eq!(value["cursor"], READ_BUDGET as u64);
+        assert_eq!(value["has_more"], true);
     }
 
     #[test]
@@ -683,9 +705,9 @@ mod tests {
             .data
             .lock()
             .unwrap()
-            .stdout
+            .output
             .append(expected.as_bytes());
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         let mut cursor = 0;
         let mut collected = String::new();
         loop {
@@ -695,15 +717,15 @@ mod tests {
                         server_id: "server".into(),
                         session_id: session.id.clone(),
                         session_action: "read".into(),
-                        stdout_cursor: cursor,
+                        cursor,
                         ..Default::default()
                     },
                     &None,
                 )
                 .unwrap();
-            collected.push_str(value["stdout"].as_str().unwrap());
-            cursor = value["next_stdout_cursor"].as_u64().unwrap();
-            if value["stdout_has_more"] != true {
+            collected.push_str(value["output"].as_str().unwrap());
+            cursor = value["cursor"].as_u64().unwrap();
+            if value["has_more"] != true {
                 break;
             }
         }
@@ -712,41 +734,83 @@ mod tests {
     }
 
     #[test]
-    fn overwritten_history_reports_lost_bytes_and_a_contiguous_cursor() {
+    fn overwritten_history_keeps_head_and_tail_behind_the_reported_cursor() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
         session
             .data
             .lock()
             .unwrap()
-            .stdout
+            .output
             .append(&vec![b'a'; CAPACITY + 100]);
-        manager.retain(&session).unwrap();
-        let value = manager
-            .operate(
-                &Operation {
-                    server_id: "server".into(),
-                    session_id: session.id.clone(),
-                    session_action: "read".into(),
-                    ..Default::default()
-                },
-                &None,
-            )
-            .unwrap();
-        assert_eq!(value["stdout_truncated"], true);
-        assert_eq!(value["stdout_lost_bytes"], 100);
-        assert_eq!(
-            value["next_stdout_cursor"],
-            100 + value["stdout"].as_str().unwrap().len() as u64
-        );
+        manager.publish(&session);
+        let read = |cursor: u64| Operation {
+            server_id: "server".into(),
+            session_id: session.id.clone(),
+            session_action: "read".into(),
+            cursor,
+            ..Default::default()
+        };
+        let mut cursor = 0;
+        let mut output = String::new();
+        let mut omitted = 0;
+        loop {
+            let value = manager.operate(&read(cursor), &None).unwrap();
+            output.push_str(value["output"].as_str().unwrap());
+            omitted += value["omitted"].as_u64().unwrap();
+            cursor = value["cursor"].as_u64().unwrap();
+            if value["has_more"] != true {
+                break;
+            }
+        }
+        assert_eq!(omitted, 100);
+        assert!(output.contains("[... 100 bytes omitted ...]"));
+        assert!(output.starts_with('a'));
+        assert!(output.ends_with('a'));
+        assert_eq!(cursor, CAPACITY as u64 + 100);
+    }
+
+    #[test]
+    fn final_view_keeps_head_and_tail_within_one_page() {
+        let session = ExecSession::new("server");
+        session
+            .data
+            .lock()
+            .unwrap()
+            .output
+            .append(&vec![b'a'; 3000]);
+        session.data.lock().unwrap().output.append(b"END");
+        let value = session.final_view(1024).unwrap();
+        let output = value["output"].as_str().unwrap();
+        assert!(output.starts_with(&"a".repeat(512)));
+        assert!(output.ends_with("END"));
+        assert_eq!(value["omitted"], 3003 - 1024);
+        assert_eq!(value["cursor"], 3003);
+        assert_eq!(value["has_more"], false);
+        assert!(value["status"].is_string());
+    }
+
+    #[test]
+    fn cursor_inside_the_omitted_region_skips_to_the_retained_tail() {
+        let mut buffer = Buffer::default();
+        buffer.append(&vec![b'h'; HEAD]);
+        buffer.append(&vec![b'm'; TAIL]);
+        buffer.append(&vec![b't'; TAIL]);
+        let chunk = buffer.read(HEAD as u64, CAPACITY, true);
+        let marker = "[... 524288 bytes omitted ...]\n";
+        assert!(chunk.text.starts_with(marker));
+        assert_eq!(chunk.text.len(), marker.len() + TAIL);
+        assert!(chunk.text.ends_with(&"t".repeat(64)));
+        assert_eq!(chunk.omitted, TAIL as u64);
+        assert_eq!(chunk.next, buffer.end);
     }
 
     #[test]
     fn close_returns_only_the_close_result() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
-        session.data.lock().unwrap().stdout.append(b"already read");
-        manager.retain(&session).unwrap();
+        session.data.lock().unwrap().output.append(b"already read");
+        manager.publish(&session);
         session.finish("exited", Some(0), None);
         let value = manager
             .operate(
@@ -761,14 +825,14 @@ mod tests {
             .unwrap();
         assert_eq!(value["closed"], true);
         assert_eq!(value["status"], "exited");
-        assert!(value.get("stdout").is_none());
+        assert!(value.get("output").is_none());
     }
 
     #[test]
     fn close_reports_the_state_the_worker_verified() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         let worker = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -795,7 +859,7 @@ mod tests {
     fn close_of_a_disconnected_session_is_reported_as_unknown() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         let worker = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -824,7 +888,7 @@ mod tests {
     fn emergency_stop_only_requests_close() {
         let manager = ExecSessionManager::default();
         let session = Arc::new(ExecSession::new("server"));
-        manager.retain(&session).unwrap();
+        manager.publish(&session);
         manager.close_server("server");
         let data = session.data.lock().unwrap();
         assert!(data.close);
@@ -835,21 +899,21 @@ mod tests {
     fn concurrent_readers_keep_independent_cursors_and_waiting_does_not_block() {
         let manager = Arc::new(ExecSessionManager::default());
         let session = Arc::new(ExecSession::new("server"));
-        session.data.lock().unwrap().stdout.append(b"0123456789");
-        manager.retain(&session).unwrap();
+        session.data.lock().unwrap().output.append(b"0123456789");
+        manager.publish(&session);
         let read = |cursor: u64| Operation {
             server_id: "server".into(),
             session_id: session.id.clone(),
             session_action: "read".into(),
-            stdout_cursor: cursor,
+            cursor,
             ..Default::default()
         };
         let first = manager.operate(&read(0), &None).unwrap();
         let second = manager.operate(&read(5), &None).unwrap();
-        assert_eq!(first["stdout"], "0123456789");
-        assert_eq!(second["stdout"], "56789");
-        assert_eq!(first["next_stdout_cursor"], 10);
-        assert_eq!(second["next_stdout_cursor"], 10);
+        assert_eq!(first["output"], "0123456789");
+        assert_eq!(second["output"], "56789");
+        assert_eq!(first["cursor"], 10);
+        assert_eq!(second["cursor"], 10);
 
         let waiting = {
             let manager = manager.clone();
@@ -872,20 +936,20 @@ mod tests {
         let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            writer.data.lock().unwrap().stderr.append(b"error");
+            writer.data.lock().unwrap().output.append(b"error");
             writer.changed.notify_all();
         });
-        session.wait(0, 0, Duration::from_secs(2));
+        session.wait(0, Duration::from_secs(2));
         thread.join().unwrap();
-        assert_eq!(session.snapshot(0, 0, CAPACITY).unwrap()["stderr"], "error");
+        assert_eq!(session.snapshot(0, CAPACITY).unwrap()["output"], "error");
         let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             writer.finish("disconnected", None, Some("network lost".into()));
         });
-        session.wait(0, 5, Duration::from_secs(2));
+        session.wait(5, Duration::from_secs(2));
         thread.join().unwrap();
-        let final_result = session.snapshot(0, 5, CAPACITY).unwrap();
+        let final_result = session.snapshot(5, CAPACITY).unwrap();
         assert_eq!(final_result["status"], "disconnected");
         assert!(final_result["exit_code"].is_null());
     }

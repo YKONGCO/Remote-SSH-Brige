@@ -4048,10 +4048,12 @@
   min-height: 0;
 }
 .exec-session-output {
-  max-height: 260px;
+  min-height: 220px;
+  max-height: 46vh;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  overscroll-behavior: contain;
 }
 .tunnels-page {
   display: flex;

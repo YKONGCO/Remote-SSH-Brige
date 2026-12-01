@@ -266,7 +266,7 @@ impl RemoteMcp {
         )
     }
     #[tool(
-        description = "Execute a command over SSH. wait_secs is the initial wait (0 uses the configured default). When the wait expires and session retention is allowed, the command keeps running in an execution session and the response carries its current output, session_id and continuation cursors for exec_session. APPROVAL_REQUIRED directs you to exec_approved. For persistent remote tasks use nohup or tmux with redirected I/O."
+        description = "Execute a command over SSH. stdout and stderr are merged into one stream. wait_secs is the initial wait (0 uses the configured default). When the wait expires and session retention is allowed, the command keeps running and the response carries its output, session_id and cursor for exec_session. APPROVAL_REQUIRED directs you to exec_approved. Large outputs keep the head and the tail; redirect output to a remote file when complete logs are required. For persistent remote tasks use nohup or tmux with redirected I/O."
     )]
     async fn exec(
         &self,
@@ -297,7 +297,7 @@ impl RemoteMcp {
         self.call(&kind, op).await
     }
     #[tool(
-        description = "List, read or close temporary SSH execution sessions. Read returns output after stdout_cursor/stderr_cursor plus the cursors needed to continue; use wait_secs=10 while monitoring. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running. A command that already exited keeps its exit status."
+        description = "List, read or close temporary SSH execution sessions. Read returns output after cursor plus the cursor to continue from; set wait_secs to wait for new output. Output is a single merged stream; skipped bytes are reported when buffered output was already evicted. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running. A command that already exited keeps its exit status."
     )]
     async fn exec_session(
         &self,
@@ -525,7 +525,7 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Use exec for remote commands and exec_session to continue reading temporary executions. For training, experiments and persistent services use native remote background mechanisms such as nohup or tmux, redirect output to log files and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
+        .with_instructions("Use exec for remote commands and exec_session to continue reading unfinished executions. Command output combines stdout and stderr; use the returned cursor to read subsequent output. Large outputs may be truncated to the head and the tail, so redirect output to a remote file when complete logs are required. Use list_servers for IDs; local paths belong to the app host. Follow continuation notices for paginated results. Use exec_approved with identical arguments when approval is required. For persistent tasks use nohup or tmux with redirected I/O and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
     }
 }
 async fn authorize(

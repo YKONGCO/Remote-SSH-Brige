@@ -38,8 +38,7 @@ const demoSessions: ExecSessionInfo[] = [
     exit_code: null,
     error: null,
     duration_ms: 60000,
-    stdout_end_cursor: 44,
-    stderr_end_cursor: 0,
+    output_end_cursor: 44,
   },
   {
     session_id: "exec_demo_exited",
@@ -52,8 +51,7 @@ const demoSessions: ExecSessionInfo[] = [
     exit_code: 0,
     error: null,
     duration_ms: 40000,
-    stdout_end_cursor: 10,
-    stderr_end_cursor: 0,
+    output_end_cursor: 10,
   },
 ];
 let demo: Snapshot = {
@@ -132,8 +130,7 @@ let demo: Snapshot = {
       r[0] === "exec"
         ? {
             data: {
-              stdout: "NAMES        STATUS\nweb          Up 2 hours\n",
-              stderr: "",
+              output: "NAMES        STATUS\nweb          Up 2 hours\n",
               exit_code: 0,
             },
             truncated: false,
@@ -282,27 +279,23 @@ export async function api<T = unknown>(
       session.status = "closed";
       session.duration_ms = Date.now() - Date.parse(session.created_at);
     }
-    const stdout = new TextEncoder().encode(
+    const output = new TextEncoder().encode(
       session.session_id === "exec_demo_exited"
         ? "completed\n"
         : "Worker started.\nWaiting for output...\n",
     );
+    const cursor = Math.min(Number(args.cursor || 0), output.length);
     return {
       session_id: session.session_id,
       server_id: session.server_id,
       status: session.status,
       exit_code: session.exit_code,
       error: null,
-      stdout: new TextDecoder().decode(
-        stdout.slice(Number(args.stdoutCursor || 0)),
-      ),
-      stderr: "",
-      next_stdout_cursor: stdout.length,
-      next_stderr_cursor: 0,
-      stdout_truncated: false,
-      stderr_truncated: false,
-      stdout_has_more: false,
-      stderr_has_more: false,
+      output: new TextDecoder().decode(output.slice(cursor)),
+      cursor: output.length,
+      end_cursor: output.length,
+      has_more: false,
+      omitted: 0,
     } as T;
   }
   if (command === "mcp_clients")
@@ -637,11 +630,10 @@ export async function operate<T = Record<string, unknown>>(
       break;
     case "exec":
       result = {
-        stdout:
+        output:
           "[浏览器演示] " +
           op.command +
           "\n\n此处不执行或校验真实命令；桌面端会按命令权限检查后通过 SSH 执行。\n",
-        stderr: "",
         exit_code: 0,
       };
       break;

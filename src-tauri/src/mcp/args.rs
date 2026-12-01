@@ -80,10 +80,10 @@ args!(ExecArgs {
     #[schemars(length(min = 1, max = 16384))]
     command: String,
 
-    #[schemars(range(max = 300))]
+    #[schemars(range(max = 300), description = "Seconds to wait for the command before returning its current output and session details.")]
     wait_secs: Option<u64>,
 
-    #[schemars(range(max = 300))]
+    #[schemars(range(max = 300), description = "Deprecated alias of wait_secs; keep using wait_secs.")]
     timeout_secs: Option<u64>,
 });
 args!(RemoveArgs {
@@ -227,9 +227,8 @@ pub enum ExecSessionArgs {
         #[schemars(length(min = 1, max = 128))]
         session_id: String,
 
-        stdout_cursor: Option<u64>,
-
-        stderr_cursor: Option<u64>,
+        #[schemars(range(min = 0))]
+        cursor: Option<u64>,
 
         #[schemars(range(max = 30))]
         wait_secs: Option<u64>,
@@ -253,15 +252,13 @@ impl From<ExecSessionArgs> for Operation {
             ExecSessionArgs::Read {
                 server_id,
                 session_id,
-                stdout_cursor,
-                stderr_cursor,
+                cursor,
                 wait_secs,
             } => {
                 op.server_id = server_id;
                 op.session_id = session_id;
                 op.session_action = "read".into();
-                op.stdout_cursor = stdout_cursor.unwrap_or(0);
-                op.stderr_cursor = stderr_cursor.unwrap_or(0);
+                op.cursor = cursor.unwrap_or(0);
                 op.wait_secs = wait_secs.unwrap_or(0);
             }
             ExecSessionArgs::Close {

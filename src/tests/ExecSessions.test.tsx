@@ -37,8 +37,7 @@ const running: ExecSessionInfo = {
   exit_code: null,
   error: null,
   duration_ms: 32000,
-  stdout_end_cursor: 0,
-  stderr_end_cursor: 0,
+  output_end_cursor: 0,
 };
 const exited: ExecSessionInfo = {
   ...running,
@@ -103,26 +102,26 @@ test("执行会话 list starts with running sessions and filters retained histor
   expect(screen.queryByText(running.command)).toBeNull();
 });
 
-test("执行会话 output continues from returned cursors and shows the final exit code", async () => {
+test("执行会话 output continues from the returned cursor and shows the final exit code", async () => {
   const user = userEvent.setup();
   const chunks = [
     {
-      stdout: "first\n",
-      stderr: "warn\n",
-      next_stdout_cursor: 6,
-      next_stderr_cursor: 5,
+      output: "first\n",
+      cursor: 6,
+      end_cursor: 13,
+      has_more: true,
+      omitted: 0,
       status: "running",
       exit_code: null,
-      stdout_has_more: true,
     },
     {
-      stdout: "second\n",
-      stderr: "",
-      next_stdout_cursor: 13,
-      next_stderr_cursor: 5,
+      output: "second\n",
+      cursor: 13,
+      end_cursor: 13,
+      has_more: false,
+      omitted: 0,
       status: "exited",
       exit_code: 7,
-      stdout_has_more: false,
     },
   ];
   vi.mocked(api).mockImplementation(async (command, args) => {
@@ -130,13 +129,7 @@ test("执行会话 output continues from returned cursors and shows the final ex
       return { sessions: [running] } as never;
     expect(command).toBe("exec_session");
     expect(args?.action).toBe("read");
-    return {
-      error: null,
-      stdout_truncated: false,
-      stderr_truncated: false,
-      stderr_has_more: false,
-      ...chunks.shift(),
-    } as never;
+    return { error: null, ...chunks.shift() } as never;
   });
   render(<ExecSessions notify={vi.fn()} />);
   await screen.findByText(running.command);
@@ -144,11 +137,10 @@ test("执行会话 output continues from returned cursors and shows the final ex
     screen.getByRole("button", { name: "查看执行会话 exec_running" }),
   );
   await waitFor(() =>
-    expect(screen.getByLabelText("执行会话标准输出").textContent).toBe(
+    expect(screen.getByLabelText("执行会话日志").textContent).toBe(
       "first\nsecond\n",
     ),
   );
-  expect(screen.getByLabelText("执行会话错误输出").textContent).toBe("warn\n");
   expect(
     within(screen.getByRole("dialog")).getByText(/已退出.*7/),
   ).toBeTruthy();
@@ -156,8 +148,7 @@ test("执行会话 output continues from returned cursors and shows the final ex
     serverId: "server-a",
     sessionId: "exec_running",
     action: "read",
-    stdoutCursor: 6,
-    stderrCursor: 5,
+    cursor: 6,
   });
 });
 
@@ -211,17 +202,14 @@ test("incomplete UTF-8 output waits for more bytes instead of spinning on the sa
     if (command === "list_exec_sessions")
       return { sessions: [running] } as never;
     return {
-      stdout: "",
-      stderr: "",
-      next_stdout_cursor: 0,
-      next_stderr_cursor: 0,
+      output: "",
+      cursor: 0,
+      end_cursor: 12,
+      has_more: true,
+      omitted: 0,
       status: "running",
       exit_code: null,
       error: null,
-      stdout_truncated: false,
-      stderr_truncated: false,
-      stdout_has_more: true,
-      stderr_has_more: false,
     } as never;
   });
   render(<ExecSessions notify={vi.fn()} />);

@@ -517,6 +517,8 @@ impl SessionPool {
                     "commands": state.commands,
                     "idle": state.idle.len(),
                     "max_command_connections": MAX_COMMAND_CONNECTIONS,
+                    "command_sent": false,
+                    "outcome_unknown": false,
                 }),
             ),
         }

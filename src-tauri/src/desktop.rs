@@ -450,8 +450,7 @@ async fn exec_session(
     server_id: String,
     session_id: String,
     action: String,
-    stdout_cursor: Option<u64>,
-    stderr_cursor: Option<u64>,
+    cursor: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -460,8 +459,7 @@ async fn exec_session(
             server_id: server_id.clone(),
             session_id,
             session_action: action,
-            stdout_cursor: stdout_cursor.unwrap_or(0),
-            stderr_cursor: stderr_cursor.unwrap_or(0),
+            cursor: cursor.unwrap_or(0),
             ..Default::default()
         };
         let result = shared.exec_sessions.operate_desktop(&op);

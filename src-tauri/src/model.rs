@@ -648,8 +648,6 @@ pub struct Operation {
     pub cols: u32,
     pub rows: u32,
     pub session_action: String,
-    pub stdout_cursor: u64,
-    pub stderr_cursor: u64,
     pub wait_secs: u64,
 
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]

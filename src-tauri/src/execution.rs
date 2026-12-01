@@ -28,8 +28,6 @@ enum Outcome {
     Unknown(String),
 }
 
-const RESERVE_SLOT_WAIT_MS: u64 = 5000;
-
 struct ExecWorker {
     session: Arc<ExecSession>,
     channel: Option<ssh2::Channel>,
@@ -104,24 +102,16 @@ impl ExecWorker {
         let Some(channel) = self.channel.as_mut() else {
             return Ok(true);
         };
-        for stream_id in [0, 1] {
-            let mut stream = channel.stream(stream_id);
-            for _ in 0..16 {
-                match stream.read(bytes) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let mut data = self.session.data.lock().unwrap();
-                        if stream_id == 0 {
-                            data.stdout.append(&bytes[..n]);
-                        } else {
-                            data.stderr.append(&bytes[..n]);
-                        }
-                        drop(data);
-                        self.session.changed.notify_all();
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) => return Err(error),
+        let mut stream = channel.stream(0);
+        for _ in 0..16 {
+            match stream.read(bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.session.data.lock().unwrap().output.append(&bytes[..n]);
+                    self.session.changed.notify_all();
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
             }
         }
         Ok(channel.eof())
@@ -137,6 +127,9 @@ impl ExecWorker {
         self.healthy = healthy;
         self.channel.take();
         self.session.finish(status, code, error);
+        if let Some(lease) = self.lease.take() {
+            lease.release(self.healthy);
+        }
         let mut data = self.session.data.lock().unwrap();
         while !data.decided {
             data = self.session.changed.wait(data).unwrap();
@@ -287,20 +280,17 @@ pub(crate) fn execute(
     let _foreground = Foreground(session.clone(), state.clone());
 
     let retain = settings.retain_exec_session && server.permits_mcp("exec_session");
-    if retain
-        && state
-            .exec_sessions
-            .reserve_slot_waiting(&session, Duration::from_millis(RESERVE_SLOT_WAIT_MS))
-            .is_err()
-    {
-        return Err(error_with_details(
-            "SESSION_LIMIT",
-            "Cannot retain an execution session: this server already has 4 running sessions; the command was not sent",
-            json!({"command_sent":false,"outcome_unknown":false}),
-        ));
-    }
 
     let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
+    if let Err(error) = channel.handle_extended_data(ssh2::ExtendedData::Merge) {
+        let reason = error.to_string();
+        session.finish("closed", None, Some(reason.clone()));
+        return Err(error_with_details(
+            "SSH_CHANNEL_FAILED",
+            "Cannot merge stdout and stderr on this channel; the command was not sent",
+            json!({"session_id":session.id,"command_sent":false,"outcome_unknown":false,"reason":reason}),
+        ));
+    }
     let (worker_tx, worker_rx) = mpsc::sync_channel::<ExecWorker>(1);
     std::thread::Builder::new()
         .name("ssh-exec".into())
@@ -374,11 +364,11 @@ pub(crate) fn execute(
         op.wait_secs.clamp(1, 300)
     });
     let deadline = Instant::now() + timeout;
-    let (mut out, mut err) = (0, 0);
+    let mut cursor = 0;
     let mut last_progress = Instant::now() - Duration::from_millis(100);
     loop {
         if last_progress.elapsed() >= Duration::from_millis(100) {
-            (out, err) = crate::exec_sessions::send_progress(progress, &session, out, err);
+            cursor = crate::exec_sessions::send_progress(progress, &session, cursor);
             last_progress = Instant::now();
         }
         let data = session.data.lock().unwrap();
@@ -392,7 +382,7 @@ pub(crate) fn execute(
                     "Execution session was closed before the command finished",
                 );
             }
-            let mut value = session.snapshot(0, 0, crate::exec_sessions::CAPACITY * 2)?;
+            let mut value = session.final_view(crate::exec_sessions::READ_BUDGET)?;
             value["command_sent"] = json!(true);
             value["outcome_unknown"] = json!(status != "exited");
             if status == "exited" {
@@ -443,12 +433,11 @@ pub(crate) fn execute(
             None
         };
         if let Some((code, reason)) = failure {
-            state.exec_sessions.rollback_retain(&session);
             return close_foreground(&session, code, reason);
         }
         state.exec_sessions.publish(&session);
 
-        let mut value = session.snapshot(0, 0, crate::exec_sessions::READ_BUDGET)?;
+        let mut value = session.snapshot(0, crate::exec_sessions::READ_BUDGET)?;
         value["command_sent"] = json!(true);
         value["outcome_unknown"] = json!(matches!(
             value["status"].as_str(),
@@ -477,7 +466,7 @@ fn close_foreground(
     reason: &'static str,
 ) -> Result<Value> {
     let state = session.close();
-    let mut value = session.snapshot(0, 0, crate::exec_sessions::CAPACITY * 2)?;
+    let mut value = session.final_view(crate::exec_sessions::READ_BUDGET)?;
     value["command_sent"] = json!(true);
     value["outcome_unknown"] = json!(state != CloseState::Exited);
     match state {
@@ -509,7 +498,7 @@ fn audit_final(
         op.kind = "exec_session".into();
         op.session_action = "finish".into();
         op.session_id = session.id.clone();
-        let result = session.snapshot(0, 0, 16384);
+        let result = session.final_view(16384);
         if let Err(error) = state.log_event(
             server,
             source,

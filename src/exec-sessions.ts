@@ -11,21 +11,17 @@ export interface ExecSessionInfo {
   exit_code: number | null;
   error: string | null;
   duration_ms: number;
-  stdout_end_cursor: number;
-  stderr_end_cursor: number;
+  output_end_cursor: number;
 }
 export interface ExecSessionOutput {
   status: ExecSessionStatus;
   exit_code: number | null;
   error: string | null;
-  stdout: string;
-  stderr: string;
-  next_stdout_cursor: number;
-  next_stderr_cursor: number;
-  stdout_truncated: boolean;
-  stderr_truncated: boolean;
-  stdout_has_more: boolean;
-  stderr_has_more: boolean;
+  output: string;
+  cursor: number;
+  end_cursor: number;
+  has_more: boolean;
+  omitted: number;
 }
 export const execSessionStatusLabels: Record<ExecSessionStatus, string> = {
   running: "运行中",

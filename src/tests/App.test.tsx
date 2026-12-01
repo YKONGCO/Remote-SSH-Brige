@@ -689,7 +689,7 @@ test("audit dialog has bounded size and shows saved output or an explicit legacy
   expect(dialog.style.left).toBe("50%");
   await within(dialog).findByText(/Up 2 hours/);
   expect(within(dialog).getByText("退出码 0")).toBeTruthy();
-  expect(within(dialog).getByText("标准输出")).toBeTruthy();
+  expect(within(dialog).getByText("输出")).toBeTruthy();
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const old = screen.getByText("/etc/nginx/nginx.conf").closest("tr")!;

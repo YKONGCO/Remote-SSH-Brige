@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Eye, Search, X, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Copy, Eye, Search, X, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { useRefreshRequest } from "../refresh";
 import {
@@ -305,6 +305,7 @@ export function ExecSessions({
       {selected && (
         <SessionDetails
           session={selected}
+          notify={notify}
           onClose={() => setSelected(null)}
           onCloseSession={() => requestClose(selected)}
         />
@@ -386,44 +387,47 @@ function appendOutput(before: string, chunk: string) {
     text.charCodeAt(start) <= 0xdfff
   )
     start++;
-  return { text: text.slice(start), truncated: start > 0 };
+  return { text: text.slice(start), dropped: start > 0 };
 }
 function SessionDetails({
   session,
+  notify,
   onClose,
   onCloseSession,
 }: {
   session: ExecSessionInfo;
+  notify: (message: string, error?: boolean) => void;
   onClose: () => void;
   onCloseSession: () => void;
 }) {
   const [view, setView] = useState({
-    stdout: "",
-    stderr: "",
+    output: "",
     status: session.status,
     code: session.exit_code,
     connectionError: session.error,
-    truncated: false,
+    omitted: 0,
+    dropped: false,
   });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
+  const [stick, setStick] = useState(true);
+  const log = useRef<HTMLPreElement>(null);
   useEffect(() => {
     let disposed = false;
     let reading = false;
     let more = true;
     let timer: ReturnType<typeof setTimeout>;
-    let out = 0,
-      err = 0;
+    let cursor = 0;
     setLoading(true);
     setError("");
     setView({
-      stdout: "",
-      stderr: "",
+      output: "",
       status: session.status,
       code: session.exit_code,
       connectionError: session.error,
-      truncated: false,
+      omitted: 0,
+      dropped: false,
     });
     const read = async () => {
       if (disposed || reading || !more) return;
@@ -433,42 +437,28 @@ function SessionDetails({
           serverId: session.server_id,
           sessionId: session.session_id,
           action: "read",
-          stdoutCursor: out,
-          stderrCursor: err,
+          cursor,
         });
         if (disposed) return;
-        const advanced =
-          result.next_stdout_cursor > out || result.next_stderr_cursor > err;
-        out = result.next_stdout_cursor;
-        err = result.next_stderr_cursor;
+        const advanced = result.cursor > cursor;
+        cursor = result.cursor;
         setView((previous) => {
-          const stdout = appendOutput(previous.stdout, result.stdout),
-            stderr = appendOutput(previous.stderr, result.stderr);
+          const output = appendOutput(previous.output, result.output);
           return {
-            stdout: stdout.text,
-            stderr: stderr.text,
+            output: output.text,
             status: result.status,
             code: result.exit_code,
             connectionError: result.error,
-            truncated:
-              previous.truncated ||
-              stdout.truncated ||
-              stderr.truncated ||
-              result.stdout_truncated ||
-              result.stderr_truncated,
+            omitted: previous.omitted + result.omitted,
+            dropped: previous.dropped || output.dropped,
           };
         });
         setLoading(false);
-        more =
-          result.stdout_has_more ||
-          result.stderr_has_more ||
-          result.status === "running";
+        more = result.has_more || result.status === "running";
         if (more && !document.hidden)
           timer = setTimeout(
             () => void read(),
-            advanced && (result.stdout_has_more || result.stderr_has_more)
-              ? 0
-              : 1000,
+            advanced && result.has_more ? 0 : 1000,
           );
       } catch (e) {
         more = false;
@@ -492,6 +482,18 @@ function SessionDetails({
       document.removeEventListener("visibilitychange", wake);
     };
   }, [session.session_id, session.server_id, retry]);
+  useEffect(() => {
+    const element = log.current;
+    if (element && stick) element.scrollTop = element.scrollHeight;
+  }, [view.output, stick]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(view.output);
+      notify("已复制输出");
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
   return (
     <ModalFrame width={860} onClose={onClose}>
       <div className="modal-layout exec-session-detail-layout">
@@ -533,29 +535,48 @@ function SessionDetails({
           {view.connectionError && (
             <p className="error-inline">{view.connectionError}</p>
           )}
-          {view.truncated && (
-            <p className="audit-message">
-              较早输出已截断；界面每路最多显示最近 256 Ki 字符。
-            </p>
-          )}
           <section className="audit-section">
-            <h3>标准输出</h3>
+            <div className="audit-section-heading">
+              <h3>输出</h3>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="icon-btn"
+                title="复制输出"
+                aria-label="复制输出"
+                disabled={!view.output}
+                onClick={() => void copy()}
+              >
+                <Copy size={14} />
+              </Button>
+            </div>
+            {view.omitted > 0 && (
+              <p className="audit-message">
+                较早输出已超出缓冲区，
+                {view.omitted.toLocaleString()} 字节被省略。
+              </p>
+            )}
+            {view.dropped && (
+              <p className="audit-message">
+                界面仅保留最近 256 Ki 字符，更早内容已从视图中移除。
+              </p>
+            )}
             <pre
+              ref={log}
               className="audit-code audit-output exec-session-output"
-              aria-label="执行会话标准输出"
+              aria-label="执行会话日志"
               tabIndex={0}
+              onScroll={(e) => {
+                const element = e.currentTarget;
+                setStick(
+                  element.scrollHeight -
+                    element.scrollTop -
+                    element.clientHeight <
+                    24,
+                );
+              }}
             >
-              {view.stdout || (loading ? "正在读取…" : "（无输出）")}
-            </pre>
-          </section>
-          <section className="audit-section">
-            <h3>错误输出</h3>
-            <pre
-              className="audit-code audit-output audit-stderr exec-session-output"
-              aria-label="执行会话错误输出"
-              tabIndex={0}
-            >
-              {view.stderr || "（无输出）"}
+              {view.output || (loading ? "正在读取…" : "（无输出）")}
             </pre>
           </section>
         </div>

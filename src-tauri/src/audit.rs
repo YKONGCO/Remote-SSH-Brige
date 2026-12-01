@@ -49,8 +49,7 @@ pub fn capture(op: &Operation) -> AuditInput {
                 args["session_id"] = text(&op.session_id);
             }
             if op.session_action == "read" {
-                args["stdout_cursor"] = json!(op.stdout_cursor);
-                args["stderr_cursor"] = json!(op.stderr_cursor);
+                args["cursor"] = json!(op.cursor);
                 args["wait_secs"] = json!(op.wait_secs);
             }
         }
@@ -535,20 +534,14 @@ fn audit_response(op: &Operation, result: &Result<Value>) -> AuditResponse {
         Ok(value)
             if op.kind == "exec" || (op.kind == "exec_session" && op.session_action != "list") =>
         {
-            let stdout = clip_text(
-                value["stdout"].as_str().unwrap_or(""),
+            let output = clip_text(
+                value["output"].as_str().unwrap_or(""),
                 16384,
                 &mut truncated,
             );
-            let stderr = clip_text(
-                value["stderr"].as_str().unwrap_or(""),
-                16384,
-                &mut truncated,
-            );
-            truncated |= value["truncated"].as_bool().unwrap_or(false);
-            truncated |= value["stdout_has_more"].as_bool().unwrap_or(false)
-                || value["stderr_has_more"].as_bool().unwrap_or(false);
-            json!({"stdout": stdout, "stderr": stderr, "exit_code":value["exit_code"],"status":value["status"],"session_id":value["session_id"],"action":op.session_action,"error":value["error"],"next_stdout_cursor":value["next_stdout_cursor"],"next_stderr_cursor":value["next_stderr_cursor"],"stdout_truncated":value["stdout_truncated"],"stderr_truncated":value["stderr_truncated"]})
+            truncated |= value["has_more"].as_bool().unwrap_or(false)
+                || value["omitted"].as_u64().is_some_and(|bytes| bytes > 0);
+            json!({"output": output, "exit_code":value["exit_code"],"status":value["status"],"session_id":value["session_id"],"action":op.session_action,"error":value["error"],"cursor":value["cursor"]})
         }
         Ok(value) if op.kind == "read_file" => {
             json!({"bytes": value["content"].as_str().unwrap_or("").len(), "message":"读取完成，文件正文不写入操作记录"})
@@ -610,7 +603,7 @@ mod tests {
             server_id: "s".into(),
             session_action: "read".into(),
             session_id: "session_missing".into(),
-            stdout_cursor: 123,
+            cursor: 123,
             ..Default::default()
         };
         assert!(state::execute(app.clone(), op, "mcp").await.is_err());
@@ -620,7 +613,7 @@ mod tests {
         assert!(audits[1].response.as_ref().unwrap().data["transfers"].is_array());
         let response = audits[2].response.as_ref().unwrap();
         assert_eq!(
-            response.input.as_ref().unwrap().data["arguments"]["stdout_cursor"],
+            response.input.as_ref().unwrap().data["arguments"]["cursor"],
             123
         );
         assert_eq!(response.data["code"], "SESSION_NOT_FOUND");
@@ -648,7 +641,7 @@ mod tests {
                 &server,
                 "mcp",
                 &op,
-                &Ok(json!({"stdout":"test output","stderr":"","exit_code":0})),
+                &Ok(json!({"output":"test output","exit_code":0})),
                 10,
             )
             .unwrap();
@@ -659,7 +652,7 @@ mod tests {
             response.input.unwrap().data["arguments"]["command"],
             op.command
         );
-        assert_eq!(response.data["stdout"], "test output");
+        assert_eq!(response.data["output"], "test output");
         let db = crate::database::Database::open_reader(dir.path()).unwrap();
         let page = db.audit_page(&Default::default()).unwrap();
         assert!(page.entries[0].response.is_none());

@@ -38,6 +38,13 @@ function outcomeOf(detail: Audit): AuditOutcome {
   if (detail.kind === "security_reject") return "rejected";
   return detail.success ? "success" : "failed";
 }
+// New records keep one merged stream; older records stored stdout and stderr separately.
+function recordedOutput(data: Record<string, unknown>): string {
+  if (typeof data.output === "string") return data.output;
+  return [data.stdout, data.stderr]
+    .filter((value): value is string => typeof value === "string" && !!value)
+    .join("\n");
+}
 
 export function AuditDetails({
   entry,
@@ -324,7 +331,8 @@ export function AuditDetails({
                 isExecSession(detail.kind) ||
                 detail.kind === "terminal_read") &&
               data &&
-              typeof data.stdout === "string" ? (
+              (typeof data.output === "string" ||
+                typeof data.stdout === "string") ? (
               <>
                 {sessionReference(data) && (
                   <p className="audit-message">
@@ -335,21 +343,10 @@ export function AuditDetails({
                 {failureMessage && (
                   <p className="error-inline">{failureMessage}</p>
                 )}
-                <div className="audit-output-label">标准输出</div>
+                <div className="audit-output-label">输出</div>
                 <pre className="audit-code audit-output" tabIndex={0}>
-                  {String(data.stdout || "（无输出）")}
+                  {recordedOutput(data) || "（无输出）"}
                 </pre>
-                {Boolean(data.stderr) && (
-                  <>
-                    <div className="audit-output-label danger">错误输出</div>
-                    <pre
-                      className="audit-code audit-output audit-stderr"
-                      tabIndex={0}
-                    >
-                      {String(data.stderr)}
-                    </pre>
-                  </>
-                )}
               </>
             ) : (
               <pre
