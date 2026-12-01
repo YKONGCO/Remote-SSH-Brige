@@ -211,6 +211,9 @@ pub fn save_with_login_path(
     let forward_revoked = previous.as_ref().is_some_and(|old| {
         old.permits_mcp("port_forward_open") && !server.permits_mcp("port_forward_open")
     });
+    let exec_revoked = previous
+        .as_ref()
+        .is_some_and(|old| old.permits_mcp("exec_session") && !server.permits_mcp("exec_session"));
     let connection_changed = identity_changed
         || fingerprint_changed
         || secret.as_deref().is_some_and(|secret| !secret.is_empty())
@@ -267,6 +270,9 @@ pub fn save_with_login_path(
         }
         if forward_revoked {
             state.tunnels.stop_mcp_server(&server.id);
+        }
+        if exec_revoked {
+            state.exec_sessions.close_mcp_server(&server.id);
         }
     }
 
@@ -358,6 +364,7 @@ fn close_capabilities(state: &AppState, server_ids: &[String]) {
     for id in server_ids {
         state.tunnels.stop_server(id);
         crate::terminal::close_server(&state.terminals, id);
+        state.exec_sessions.close_server(id);
     }
 }
 

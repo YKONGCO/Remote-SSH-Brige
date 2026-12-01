@@ -18,21 +18,29 @@ import { SelectField } from "./SelectField";
 function Status({
   status,
   code,
+  signal,
 }: {
   status: ExecSessionStatus;
   code: number | null;
+  signal?: string | null;
 }) {
-  const color =
-    status === "running"
-      ? "green"
-      : status === "disconnected" || (status === "exited" && code !== 0)
-        ? "red"
-        : "gray";
+  const failed =
+    status === "disconnected" ||
+    (status === "exited" && (code !== 0 || Boolean(signal)));
+  const color = status === "running" ? "green" : failed ? "red" : "gray";
+  const detail =
+    status !== "exited"
+      ? null
+      : signal
+        ? signal
+        : code === null
+          ? null
+          : String(code);
   return (
     <span className={`exec-session-status ${color}`}>
       <span className={`status-dot ${color}`} />
       {execSessionStatusLabels[status]}
-      {status === "exited" && code !== null ? ` · ${code}` : ""}
+      {detail === null ? "" : ` · ${detail}`}
     </span>
   );
 }
@@ -215,7 +223,11 @@ export function ExecSessions({
                     {item.source === "mcp" ? "MCP" : "手动操作"}
                   </td>
                   <td>
-                    <Status status={item.status} code={item.exit_code} />
+                    <Status
+                      status={item.status}
+                      code={item.exit_code}
+                      signal={item.exit_signal}
+                    />
                     {item.error && (
                       <p
                         className="exec-session-error-preview"
@@ -404,6 +416,7 @@ function SessionDetails({
     output: "",
     status: session.status,
     code: session.exit_code,
+    signal: session.exit_signal,
     connectionError: session.error,
     omitted: 0,
     dropped: false,
@@ -425,6 +438,7 @@ function SessionDetails({
       output: "",
       status: session.status,
       code: session.exit_code,
+      signal: session.exit_signal,
       connectionError: session.error,
       omitted: 0,
       dropped: false,
@@ -448,6 +462,7 @@ function SessionDetails({
             output: output.text,
             status: result.status,
             code: result.exit_code,
+            signal: result.exit_signal,
             connectionError: result.error,
             omitted: previous.omitted + result.omitted,
             dropped: previous.dropped || output.dropped,
@@ -512,7 +527,11 @@ function SessionDetails({
           <div className="audit-detail-meta">
             <span>{session.server_name || session.server_id}</span>
             <span>{session.source === "mcp" ? "MCP" : "手动操作"}</span>
-            <Status status={view.status} code={view.code} />
+            <Status
+              status={view.status}
+              code={view.code}
+              signal={view.signal}
+            />
             <CompactTime value={session.created_at} />
           </div>
           <pre className="audit-code">

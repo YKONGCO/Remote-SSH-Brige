@@ -24,6 +24,7 @@ pub fn command_with_login_path(server: &Server, command: &str) -> String {
 
 enum Outcome {
     Exited(i32),
+    Signaled(String),
     Closed,
     Unknown(String),
 }
@@ -44,9 +45,12 @@ impl ExecWorker {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.work()))
             .unwrap_or_else(|_| Outcome::Unknown("SSH worker stopped unexpectedly".into()));
         match outcome {
-            Outcome::Exited(code) => self.settle("exited", Some(code), None, true),
-            Outcome::Closed => self.settle("closed", None, None, false),
-            Outcome::Unknown(reason) => self.settle("disconnected", None, Some(reason), false),
+            Outcome::Exited(code) => self.settle("exited", Some(code), None, None, true),
+            Outcome::Signaled(signal) => self.settle("exited", None, None, Some(signal), true),
+            Outcome::Closed => self.settle("closed", None, None, None, false),
+            Outcome::Unknown(reason) => {
+                self.settle("disconnected", None, Some(reason), None, false)
+            }
         }
     }
 
@@ -62,14 +66,13 @@ impl ExecWorker {
                     };
                     match channel.wait_close() {
                         Ok(()) => {
-                            match channel.exit_signal() {
-                                Ok(signal) if signal.exit_signal.is_some() => {
-                                    return Outcome::Unknown(
-                                        "SSH command ended by signal; exit code unknown".into(),
-                                    )
+                            if let Ok(signal) = channel.exit_signal() {
+                                if let Some(signal) = signal.exit_signal {
+                                    return Outcome::Signaled(format!(
+                                        "SIG{}",
+                                        signal.to_uppercase()
+                                    ));
                                 }
-                                Ok(_) => {}
-                                Err(error) => return Outcome::Unknown(error.to_string()),
                             }
                             return match channel.exit_status() {
                                 Ok(code) => Outcome::Exited(code),
@@ -122,11 +125,12 @@ impl ExecWorker {
         status: &'static str,
         code: Option<i32>,
         error: Option<String>,
+        signal: Option<String>,
         healthy: bool,
     ) {
         self.healthy = healthy;
         self.channel.take();
-        self.session.finish(status, code, error);
+        self.session.finish(status, code, signal, error);
         if let Some(lease) = self.lease.take() {
             lease.release(self.healthy);
         }
@@ -200,6 +204,21 @@ fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
     Ok(std::str::from_utf8(&output[start..end])
         .context("Login PATH is not UTF-8")?
         .to_owned())
+}
+
+/// Closes the remote stdin of a submitted command, retrying briefly while the
+/// session is non-blocking. Failures never resend the command.
+fn send_stdin_eof(channel: &mut ssh2::Channel) {
+    for _ in 0..50 {
+        match channel.send_eof() {
+            Ok(()) => return,
+            Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Already sent (-27) or unsupported: the command itself is unaffected.
+            Err(_) => return,
+        }
+    }
 }
 
 fn acquire_channel(
@@ -284,7 +303,7 @@ pub(crate) fn execute(
     let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
     if let Err(error) = channel.handle_extended_data(ssh2::ExtendedData::Merge) {
         let reason = error.to_string();
-        session.finish("closed", None, Some(reason.clone()));
+        session.finish("closed", None, None, Some(reason.clone()));
         return Err(error_with_details(
             "SSH_CHANNEL_FAILED",
             "Cannot merge stdout and stderr on this channel; the command was not sent",
@@ -323,13 +342,15 @@ pub(crate) fn execute(
     }
     if let Err(error) = channel.exec(&command_with_login_path(server, &op.command)) {
         let reason = error.to_string();
-        session.finish("disconnected", None, Some(reason.clone()));
+        session.finish("disconnected", None, None, Some(reason.clone()));
         return Err(error_with_details(
             "SSH_SUBMIT_FAILED",
             "Command submission failed; it was not retried and the remote outcome is unknown",
             json!({"session_id":session.id,"outcome_unknown":true,"reason":reason}),
         ));
     }
+    // Commands run non-interactively: nothing may wait on stdin after submission.
+    send_stdin_eof(&mut channel);
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,
@@ -351,7 +372,12 @@ pub(crate) fn execute(
         source,
     };
     worker_tx.send(worker).map_err(|_| {
-        session.finish("disconnected", None, Some("SSH worker disconnected".into()));
+        session.finish(
+            "disconnected",
+            None,
+            None,
+            Some("SSH worker disconnected".into()),
+        );
         error_with_details(
             "SSH_WORKER_FAILED",
             "Command was sent but the SSH worker disconnected",
@@ -412,7 +438,12 @@ pub(crate) fn execute(
                 "Execution session was closed before the command finished",
             );
         }
-        let failure = if !retain {
+        let failure = if cancel.is_cancelled() {
+            Some((
+                "OPERATION_CANCELLED",
+                "Execution was cancelled before the session was handed off",
+            ))
+        } else if !retain {
             Some(if settings.retain_exec_session {
                 (
                     "SESSION_PERMISSION_DENIED",

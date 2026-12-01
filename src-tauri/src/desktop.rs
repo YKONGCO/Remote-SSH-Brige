@@ -469,7 +469,10 @@ async fn exec_session(
                 name: server_id,
                 ..Default::default()
             });
-            shared.log(&server, "desktop", &op, &result, 0)?;
+            // A failed audit write must not turn a confirmed close into a failure.
+            if let Err(error) = shared.log(&server, "desktop", &op, &result, 0) {
+                eprintln!("Audit write failed after closing an execution session: {error:#}");
+            }
         }
         result
     })

@@ -15,6 +15,7 @@ const HEAD: usize = CAPACITY / 2;
 const TAIL: usize = CAPACITY / 2;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
+const FINISHED_LIMIT: usize = 128;
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
 
@@ -50,75 +51,109 @@ impl Buffer {
             self.head.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
         }
-        if !rest.is_empty() {
-            self.tail.extend(rest);
-            let excess = self.tail.len().saturating_sub(TAIL);
+        if rest.is_empty() {
+            return;
+        }
+        if rest.len() >= TAIL {
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - TAIL..]);
+            return;
+        }
+        let excess = (self.tail.len() + rest.len()).saturating_sub(TAIL);
+        if excess > 0 {
             self.tail.drain(..excess);
         }
+        self.tail.extend(rest);
     }
     fn tail_start(&self) -> u64 {
         self.end - self.tail.len() as u64
     }
-    fn take(&self, start: usize, limit: usize, more: bool) -> Vec<u8> {
-        let mut bytes: Vec<u8> = self.tail.iter().skip(start).take(limit).copied().collect();
-        if more {
-            bytes.truncate(valid_prefix(&bytes));
+    /// Byte at an absolute position, or `None` when it was already evicted.
+    fn byte_at(&self, pos: u64) -> Option<u8> {
+        let head_end = self.head.len() as u64;
+        if pos < head_end {
+            Some(self.head[pos as usize])
+        } else {
+            let offset = usize::try_from(pos.checked_sub(self.tail_start())?).ok()?;
+            self.tail.get(offset).copied()
         }
-        bytes
+    }
+    /// Leading bytes that continue a character started before the given position.
+    fn continuation_run(&self, pos: u64) -> u64 {
+        (0..3)
+            .take_while(|offset| {
+                self.byte_at(pos + *offset as u64)
+                    .is_some_and(|byte| byte & 0xC0 == 0x80)
+            })
+            .count() as u64
+    }
+    fn head_ends_mid_char(&self, pos: u64) -> bool {
+        matches!(std::str::from_utf8(&self.head[pos as usize..]), Err(error) if error.error_len().is_none())
     }
     pub(crate) fn read(&self, cursor: u64, limit: usize, finished: bool) -> Chunk {
         let head_end = self.head.len() as u64;
         let tail_start = self.tail_start();
         let mut pos = cursor.min(self.end);
-        let mut budget = limit;
-        let mut text = String::new();
-        if pos < head_end && budget > 0 {
-            let start = pos as usize;
-            let take = ((head_end - pos) as usize).min(budget);
-            let mut bytes = self.head[start..start + take].to_vec();
-            if !finished || pos + (take as u64) < self.end {
-                bytes.truncate(valid_prefix(&bytes));
-            }
-            budget -= bytes.len();
-            pos += bytes.len() as u64;
-            text.push_str(&String::from_utf8_lossy(&bytes));
+        if limit == 0 {
+            return Chunk {
+                text: String::new(),
+                next: pos,
+                omitted: 0,
+            };
         }
         let mut omitted = 0;
-        if budget > 0 && pos >= head_end && pos < self.end {
-            if pos < tail_start {
-                omitted = tail_start - pos;
-                pos = tail_start;
-            }
-            if omitted > 0 {
-                mark_omitted(&mut text, omitted);
-            }
-            let start = (pos - tail_start) as usize;
-            let take = ((self.end - pos) as usize).min(budget);
-            let bytes = self.take(start, take, !finished || pos + (take as u64) < self.end);
-            pos += bytes.len() as u64;
-            text.push_str(&String::from_utf8_lossy(&bytes));
+        if pos >= head_end && pos < tail_start {
+            omitted = tail_start - pos;
+            pos = tail_start;
         }
+        if pos == tail_start && pos > head_end {
+            let run = self.continuation_run(pos);
+            omitted += run;
+            pos += run;
+        }
+        let mut bytes = Vec::new();
+        while bytes.len() < limit && pos < self.end {
+            let Some(byte) = self.byte_at(pos) else {
+                break;
+            };
+            bytes.push(byte);
+            pos += 1;
+        }
+        if !finished || pos < self.end {
+            let valid = valid_prefix(&bytes);
+            if valid < bytes.len() {
+                pos -= (bytes.len() - valid) as u64;
+                bytes.truncate(valid);
+            }
+        }
+        if bytes.is_empty() && pos < self.end {
+            // Nothing decodable starts here: skip the split character so the cursor moves on.
+            let mut next = if pos < head_end && self.head_ends_mid_char(pos) {
+                tail_start
+            } else {
+                pos
+            };
+            next = (next + self.continuation_run(next)).max(pos + 1);
+            omitted += next - pos;
+            pos = next.min(self.end);
+        }
+        let mut text = String::new();
+        if omitted > 0 {
+            mark_omitted(&mut text, omitted);
+        }
+        text.push_str(&String::from_utf8_lossy(&bytes));
         Chunk {
             text,
             next: pos,
             omitted,
         }
     }
-    /// Last `bytes` bytes of the whole output, spanning the head boundary when needed.
+    /// Last `bytes` bytes of the retained output, starting after any evicted region.
     fn tail_bytes(&self, bytes: usize) -> Vec<u8> {
         let start = self.end - (bytes as u64).min(self.end);
-        let tail_start = self.tail_start();
-        if start >= tail_start {
-            self.tail
-                .iter()
-                .skip((start - tail_start) as usize)
-                .copied()
-                .collect()
-        } else {
-            let mut out = self.head[(start as usize)..].to_vec();
-            out.extend(self.tail.iter().copied());
-            out
-        }
+        (start..self.end)
+            .filter_map(|pos| self.byte_at(pos))
+            .collect()
     }
     /// Keeps the head and the tail of the whole output within one page budget.
     pub(crate) fn head_tail(&self, limit: usize) -> Chunk {
@@ -173,6 +208,7 @@ pub(crate) struct Data {
     pub(crate) output: Buffer,
     pub(crate) status: &'static str,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) exit_signal: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) finished: Option<Instant>,
 
@@ -187,6 +223,7 @@ impl Default for Data {
             output: Buffer::default(),
             status: "running",
             exit_code: None,
+            exit_signal: None,
             error: None,
             finished: None,
             submitted: false,
@@ -232,10 +269,10 @@ impl ExecSession {
             .finished
             .map(|end| end.duration_since(self.started))
             .unwrap_or_else(|| self.started.elapsed());
-        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"output_end_cursor":d.output.end,"connection":*self.connection.lock().unwrap()})
+        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"exit_signal":d.exit_signal,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"output_end_cursor":d.output.end,"connection":*self.connection.lock().unwrap()})
     }
     fn page(&self, d: &Data, chunk: Chunk) -> Value {
-        json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"closing":d.close,
+        json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"exit_signal":d.exit_signal,"error":d.error,"closing":d.close,
             "output":chunk.text,"cursor":chunk.next,"end_cursor":d.output.end,"omitted":chunk.omitted,
             "has_more":chunk.next < d.output.end,
             "connection":*self.connection.lock().unwrap()})
@@ -264,10 +301,17 @@ impl ExecSession {
             })
             .unwrap();
     }
-    pub(crate) fn finish(&self, status: &'static str, code: Option<i32>, error: Option<String>) {
+    pub(crate) fn finish(
+        &self,
+        status: &'static str,
+        code: Option<i32>,
+        signal: Option<String>,
+        error: Option<String>,
+    ) {
         let mut d = self.data.lock().unwrap();
         d.status = status;
         d.exit_code = code;
+        d.exit_signal = signal;
         d.error = error;
         d.finished = Some(Instant::now());
         self.changed.notify_all();
@@ -324,6 +368,23 @@ impl ExecSessionManager {
                 None => d.status == "running" || session.started.elapsed() < RETENTION,
             }
         });
+        let mut finished: Vec<_> = sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                session
+                    .data
+                    .lock()
+                    .unwrap()
+                    .finished
+                    .map(|finished| (finished, id.clone()))
+            })
+            .collect();
+        if finished.len() > FINISHED_LIMIT {
+            finished.sort_by_key(|(finished, _)| *finished);
+            for (_, id) in finished.drain(..finished.len() - FINISHED_LIMIT) {
+                sessions.remove(&id);
+            }
+        }
     }
 
     pub(crate) fn register(&self, session: &Arc<ExecSession>) {
@@ -437,6 +498,32 @@ impl ExecSessionManager {
             .unwrap()
             .values()
             .filter(|session| session.server_id == server_id)
+            .cloned()
+            .collect();
+        Self::stop(&sessions, false);
+    }
+
+    /// Closes the execution sessions an MCP client created, leaving desktop ones alone.
+    pub fn close_mcp(&self) {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|session| session.source == "mcp")
+            .cloned()
+            .collect();
+        Self::stop(&sessions, true);
+    }
+
+    /// Closes the MCP execution sessions of one server after its access was revoked.
+    pub fn close_mcp_server(&self, server_id: &str) {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|session| session.source == "mcp" && session.server_id == server_id)
             .cloned()
             .collect();
         Self::stop(&sessions, false);
@@ -573,7 +660,7 @@ mod tests {
                 ..op.clone()
             })
             .is_err());
-        session.finish("exited", Some(7), None);
+        session.finish("exited", Some(7), None, None);
         let closed = manager
             .operate_desktop(&Operation {
                 session_action: "close".into(),
@@ -590,12 +677,23 @@ mod tests {
         let mut buffer = Buffer::default();
         buffer.append(&vec![b'a'; HEAD + 123]);
         buffer.append(&vec![b'b'; TAIL + 7]);
-        let chunk = buffer.read(0, CAPACITY, true);
-        assert!(chunk.text.starts_with('a'));
-        assert!(chunk.text.ends_with('b'));
-        assert_eq!(chunk.omitted, 130);
-        assert!(chunk.text.contains("[... 130 bytes omitted ...]"));
-        assert_eq!(chunk.next, buffer.end);
+        let mut cursor = 0;
+        let mut text = String::new();
+        let mut omitted = 0;
+        loop {
+            let chunk = buffer.read(cursor, CAPACITY, true);
+            text.push_str(&chunk.text);
+            omitted += chunk.omitted;
+            cursor = chunk.next;
+            if cursor >= buffer.end {
+                break;
+            }
+        }
+        assert!(text.starts_with('a'));
+        assert!(text.ends_with('b'));
+        assert_eq!(omitted, 130);
+        assert!(text.contains("[... 130 bytes omitted ...]"));
+        assert_eq!(cursor, buffer.end);
         assert_eq!(buffer.head.len(), HEAD);
         assert_eq!(buffer.tail.len(), TAIL);
         assert!(buffer.end > CAPACITY as u64);
@@ -623,6 +721,30 @@ mod tests {
     }
 
     #[test]
+    fn chunked_unicode_below_capacity_is_reassembled_exactly() {
+        let expected = "中文🙂ascii-".repeat(400);
+        let bytes = expected.as_bytes();
+        let mut buffer = Buffer::default();
+        let mut written = 0;
+        while written < bytes.len() {
+            let take = (written * 7 % 13 + 1).min(bytes.len() - written);
+            buffer.append(&bytes[written..written + take]);
+            written += take;
+        }
+        let mut cursor = 0;
+        let mut collected = String::new();
+        loop {
+            let chunk = buffer.read(cursor, 97, false);
+            assert!(chunk.next > cursor, "cursor must advance from {cursor}");
+            collected.push_str(&chunk.text);
+            cursor = chunk.next;
+            if cursor >= buffer.end {
+                break;
+            }
+        }
+        assert_eq!(collected, expected);
+    }
+    #[test]
     fn unicode_split_across_reads_is_not_replaced_or_lost() {
         let mut buffer = Buffer::default();
         let bytes = "中🙂".as_bytes();
@@ -637,6 +759,110 @@ mod tests {
     }
 
     #[test]
+    fn unicode_character_split_across_the_head_and_tail_is_read_in_order() {
+        let mut buffer = Buffer::default();
+        let mut expected = vec![b'a'; HEAD - 1];
+        expected.extend_from_slice("中".as_bytes());
+        buffer.append(&expected);
+        assert_eq!(buffer.end, (HEAD + 2) as u64);
+        let mut cursor = 0;
+        let mut collected = String::new();
+        loop {
+            let chunk = buffer.read(cursor, READ_BUDGET, false);
+            assert!(chunk.next > cursor, "cursor must advance from {cursor}");
+            collected.push_str(&chunk.text);
+            cursor = chunk.next;
+            if cursor >= buffer.end {
+                break;
+            }
+        }
+        assert_eq!(collected, String::from_utf8(expected).unwrap());
+    }
+
+    #[test]
+    fn character_cut_by_eviction_is_skipped_and_counted() {
+        let mut buffer = Buffer::default();
+        buffer.append(&vec![b'a'; HEAD - 1]);
+        buffer.append(&[0xE4]);
+        buffer.append(&[0xB8, 0xAD]);
+        buffer.append(&vec![b'z'; TAIL]);
+        assert_eq!((buffer.head.len(), buffer.tail.len()), (HEAD, TAIL));
+        assert!(buffer.tail_start() > buffer.head.len() as u64);
+        let mut cursor = 0;
+        let mut output = String::new();
+        let mut omitted = 0;
+        loop {
+            let chunk = buffer.read(cursor, READ_BUDGET, true);
+            assert!(chunk.next > cursor, "cursor must advance from {cursor}");
+            output.push_str(&chunk.text);
+            omitted += chunk.omitted;
+            cursor = chunk.next;
+            if cursor >= buffer.end {
+                break;
+            }
+        }
+        assert_eq!(cursor, buffer.end);
+        assert_eq!(omitted, 3);
+        assert!(output.contains("[... 3 bytes omitted ...]"));
+        assert!(output.ends_with('z'));
+        assert!(!output.contains('中'));
+    }
+
+    #[test]
+    fn finished_sessions_are_capped_while_running_ones_survive() {
+        let manager = ExecSessionManager::default();
+        let mut finished = Vec::new();
+        for index in 0..(FINISHED_LIMIT + 5) {
+            let session = Arc::new(ExecSession::new("server"));
+            manager.publish(&session);
+            session.finish("exited", Some(0), None, None);
+            session.data.lock().unwrap().finished =
+                Some(Instant::now() - Duration::from_millis((FINISHED_LIMIT + 5 - index) as u64));
+            finished.push(session);
+        }
+        let running = Arc::new(ExecSession::new("server"));
+        manager.publish(&running);
+        let list = manager.list();
+        assert_eq!(list.len(), FINISHED_LIMIT + 1);
+        assert!(list
+            .iter()
+            .any(|item| item["session_id"] == running.id.as_str()));
+        for session in &finished[..5] {
+            assert!(!list
+                .iter()
+                .any(|item| item["session_id"] == session.id.as_str()));
+        }
+        assert!(list
+            .iter()
+            .any(|item| item["session_id"] == finished[5].id.as_str()));
+    }
+
+    #[test]
+    fn stopping_mcp_only_closes_mcp_sessions() {
+        let manager = ExecSessionManager::default();
+        let mut item = ExecSession::new("server");
+        item.source = "mcp".into();
+        let mcp = Arc::new(item);
+        manager.publish(&mcp);
+        let mut item = ExecSession::new("server");
+        item.source = "desktop".into();
+        let desktop = Arc::new(item);
+        manager.publish(&desktop);
+        manager.close_mcp_server("server");
+        assert!(mcp.data.lock().unwrap().close);
+        assert!(!desktop.data.lock().unwrap().close);
+    }
+
+    #[test]
+    fn exit_signal_is_kept_without_an_exit_code() {
+        let session = ExecSession::new("server");
+        session.finish("exited", None, Some("SIGTERM".into()), None);
+        let value = session.snapshot(0, READ_BUDGET).unwrap();
+        assert_eq!(value["status"], "exited");
+        assert_eq!(value["exit_signal"], "SIGTERM");
+        assert!(value["exit_code"].is_null());
+    }
+    #[test]
     fn retention_limits_expiry_and_server_isolation() {
         let manager = ExecSessionManager::default();
         let sessions: Vec<_> = (0..4)
@@ -646,7 +872,7 @@ mod tests {
             manager.publish(session);
         }
         assert!(manager.get("other", &sessions[0].id).is_err());
-        sessions[0].finish("exited", Some(7), None);
+        sessions[0].finish("exited", Some(7), None, None);
         assert!(manager.get("server", &sessions[0].id).is_ok());
         sessions[0].data.lock().unwrap().finished = Some(Instant::now() - RETENTION);
         manager.prune_expired();
@@ -811,7 +1037,7 @@ mod tests {
         let session = Arc::new(ExecSession::new("server"));
         session.data.lock().unwrap().output.append(b"already read");
         manager.publish(&session);
-        session.finish("exited", Some(0), None);
+        session.finish("exited", Some(0), None, None);
         let value = manager
             .operate(
                 &Operation {
@@ -837,7 +1063,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             assert!(worker.data.lock().unwrap().close);
-            worker.finish("closed", None, None);
+            worker.finish("closed", None, None, None);
         });
         let value = manager
             .operate(
@@ -865,6 +1091,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             worker.finish(
                 "disconnected",
+                None,
                 None,
                 Some("SSH execution session disconnected".into()),
             );
@@ -926,7 +1153,7 @@ mod tests {
         let immediate = manager.operate(&read(10), &None).unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(immediate["status"], "running");
-        session.finish("exited", Some(0), None);
+        session.finish("exited", Some(0), None, None);
         assert_eq!(waiting.join().unwrap().unwrap()["status"], "exited");
     }
 
@@ -945,7 +1172,7 @@ mod tests {
         let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            writer.finish("disconnected", None, Some("network lost".into()));
+            writer.finish("disconnected", None, None, Some("network lost".into()));
         });
         session.wait(5, Duration::from_secs(2));
         thread.join().unwrap();

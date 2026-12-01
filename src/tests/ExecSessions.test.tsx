@@ -35,6 +35,7 @@ const running: ExecSessionInfo = {
   created_at: "2026-11-01T10:00:00Z",
   status: "running",
   exit_code: null,
+  exit_signal: null,
   error: null,
   duration_ms: 32000,
   output_end_cursor: 0,
@@ -102,6 +103,15 @@ test("执行会话 list starts with running sessions and filters retained histor
   expect(screen.queryByText(running.command)).toBeNull();
 });
 
+test("执行会话 状态显示终止信号而不是退出码", async () => {
+  vi.mocked(api).mockResolvedValue({
+    sessions: [{ ...exited, exit_code: null, exit_signal: "SIGTERM" }],
+  });
+  const user = userEvent.setup();
+  render(<ExecSessions notify={vi.fn()} />);
+  await user.click(await screen.findByRole("tab", { name: "全部" }));
+  expect(screen.getByText(/已退出 · SIGTERM/)).toBeTruthy();
+});
 test("执行会话 output continues from the returned cursor and shows the final exit code", async () => {
   const user = userEvent.setup();
   const chunks = [

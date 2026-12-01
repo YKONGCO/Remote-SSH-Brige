@@ -298,7 +298,14 @@ async fn execute_exec(
                     ),
                 );
             }
-            let fresh = crate::security::policy::assess(&op.command, &settings);
+            // Approval may have taken a while: re-check the live policy before committing.
+            let live_settings = state.settings.lock().unwrap().clone();
+            if let Err(error) = crate::security::check(&live_settings, &op, source)
+                .map_err(|error| crate::error::with_stage(error, "policy"))
+            {
+                return exec_failure(&state, &server, &op, source, start, error);
+            }
+            let fresh = crate::security::policy::assess(&op.command, &live_settings);
             if fresh.decision == crate::security::policy::Decision::Deny {
                 return exec_failure(
                     &state,

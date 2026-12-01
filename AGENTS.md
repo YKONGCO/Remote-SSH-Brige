@@ -11,6 +11,7 @@
 - Preserve server permissions, host-key verification, credential protection, read-only restrictions, command safeguards, and audit behavior. Never bypass authorization to make an operation succeed.
 - Keep SSH connection lifecycles, execution, execution sessions, and file transfers clearly separated. Reuse shared connection primitives without coupling unrelated operations or adding remote resident services unnecessarily.
 - Keep remote process lifecycle outside the runtime: the runtime owns connections, execution channels and output, while long-running work uses native remote mechanisms such as `nohup` or `tmux` driven by the agent. Closing an execution session releases its channel; it does not guarantee remote process termination.
+- Command execution is non-interactive: stdin is closed as soon as the command is submitted, so interactive input belongs to the PTY terminal tool and never to `exec`.
 - Preserve safe retry semantics: do not automatically replay a command when execution may already have started; do not sacrifice transfer integrity or atomicity for speed.
 
 ## Code Quality

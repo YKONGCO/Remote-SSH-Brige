@@ -280,18 +280,27 @@ fn classify_tool_call(op: &Operation, value: &Value) -> (AuditOutcome, Option<St
         "security_approve" => (AuditOutcome::Success, None),
         "security_reject" => (AuditOutcome::Rejected, Some("APPROVAL_REJECTED".into())),
         "exec" => {
-            if value.get("session_id").is_some() {
-                return (AuditOutcome::Running, None);
+            // A handed-off command may already have exited: its real state wins over
+            // the fact that a session id is present.
+            match value["status"].as_str() {
+                Some("disconnected") => {
+                    return (AuditOutcome::Unknown, Some("SSH_DISCONNECTED".into()))
+                }
+                Some("closed") => return (AuditOutcome::Cancelled, Some("SESSION_CLOSED".into())),
+                _ => {}
             }
-            if value["status"] == "disconnected" {
-                return (AuditOutcome::Unknown, Some("SSH_DISCONNECTED".into()));
+            if let Some(signal) = value["exit_signal"].as_str() {
+                return (AuditOutcome::NonzeroExit, Some(signal.to_owned()));
             }
             if let Some(code) = value["exit_code"].as_i64() {
-                if code == 0 {
+                return if code == 0 {
                     (AuditOutcome::Success, None)
                 } else {
                     (AuditOutcome::NonzeroExit, Some(format!("EXIT_{code}")))
-                }
+                };
+            }
+            if value.get("session_id").is_some() && value["status"] == "running" {
+                (AuditOutcome::Running, None)
             } else {
                 (AuditOutcome::Success, None)
             }
@@ -386,11 +395,20 @@ fn classify_audit(
         }
         Ok(value) => match event_kind {
             AuditEventKind::ExecSessionFinished => match value["status"].as_str() {
-                Some("exited") => match value["exit_code"].as_i64() {
-                    Some(0) => (AuditOutcome::Success, None),
-                    Some(code) => (AuditOutcome::NonzeroExit, Some(format!("EXIT_{code}"))),
-                    None => (AuditOutcome::Unknown, Some("EXIT_UNKNOWN".into())),
-                },
+                Some("exited") => {
+                    if let Some(signal) = value["exit_signal"].as_str() {
+                        return (
+                            AuditOutcome::NonzeroExit,
+                            Some(signal.to_owned()),
+                            related_id,
+                        );
+                    }
+                    match value["exit_code"].as_i64() {
+                        Some(0) => (AuditOutcome::Success, None),
+                        Some(code) => (AuditOutcome::NonzeroExit, Some(format!("EXIT_{code}"))),
+                        None => (AuditOutcome::Unknown, Some("EXIT_UNKNOWN".into())),
+                    }
+                }
                 Some("closed") => (AuditOutcome::Cancelled, Some("SESSION_CLOSED".into())),
                 Some("disconnected") => {
                     (AuditOutcome::Unknown, Some("SESSION_DISCONNECTED".into()))
@@ -425,15 +443,10 @@ fn audit_summary(
     if event_kind == AuditEventKind::ExecSessionFinished {
         return match outcome {
             AuditOutcome::Success => format!("执行会话 {}: 正常结束", op.session_id),
-            AuditOutcome::NonzeroExit => format!(
-                "执行会话 {}: 非零退出 (Exit {})",
-                op.session_id,
-                result
-                    .as_ref()
-                    .ok()
-                    .and_then(|value| value["exit_code"].as_i64())
-                    .unwrap_or_default()
-            ),
+            AuditOutcome::NonzeroExit => match exit_of(result) {
+                Some(code) => format!("执行会话 {}: 非零退出 (Exit {code})", op.session_id),
+                None => format!("执行会话 {}: 未能正常退出", op.session_id),
+            },
             AuditOutcome::Cancelled => format!("执行会话 {}: 已关闭", op.session_id),
             AuditOutcome::Unknown => format!("执行会话 {}: 结果未知", op.session_id),
             _ => format!("执行会话 {}: 失败", op.session_id),
@@ -471,7 +484,13 @@ fn audit_summary(
         }
         Ok(v) if op.kind == "exec" => match outcome {
             AuditOutcome::Success => "exit: 0".into(),
-            AuditOutcome::NonzeroExit => format!("非零退出: {}", v["exit_code"]),
+            AuditOutcome::NonzeroExit => match exit_of(result) {
+                Some(code) => format!("非零退出: {code}"),
+                None => match v["exit_signal"].as_str() {
+                    Some(signal) => format!("被 {signal} 终止"),
+                    None => "非零退出".into(),
+                },
+            },
             AuditOutcome::Unknown => "结果未知".into(),
             _ => "完成".into(),
         },
@@ -490,6 +509,14 @@ fn audit_summary(
             _ => crate::error::error_message(e).chars().take(1000).collect(),
         },
     }
+}
+
+/// Exit code reported by an execution result, if it exited normally.
+fn exit_of(result: &Result<Value>) -> Option<i64> {
+    result
+        .as_ref()
+        .ok()
+        .and_then(|value| value["exit_code"].as_i64())
 }
 
 fn clip_text(text: &str, max_bytes: usize, truncated: &mut bool) -> String {
@@ -541,7 +568,7 @@ fn audit_response(op: &Operation, result: &Result<Value>) -> AuditResponse {
             );
             truncated |= value["has_more"].as_bool().unwrap_or(false)
                 || value["omitted"].as_u64().is_some_and(|bytes| bytes > 0);
-            json!({"output": output, "exit_code":value["exit_code"],"status":value["status"],"session_id":value["session_id"],"action":op.session_action,"error":value["error"],"cursor":value["cursor"]})
+            json!({"output": output, "exit_code":value["exit_code"],"exit_signal":value["exit_signal"],"status":value["status"],"session_id":value["session_id"],"action":op.session_action,"error":value["error"],"cursor":value["cursor"]})
         }
         Ok(value) if op.kind == "read_file" => {
             json!({"bytes": value["content"].as_str().unwrap_or("").len(), "message":"读取完成，文件正文不写入操作记录"})

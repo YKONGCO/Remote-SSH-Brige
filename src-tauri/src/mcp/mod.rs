@@ -297,7 +297,7 @@ impl RemoteMcp {
         self.call(&kind, op).await
     }
     #[tool(
-        description = "List, read or close temporary SSH execution sessions. Read returns output after cursor plus the cursor to continue from; set wait_secs to wait for new output. Output is a single merged stream; skipped bytes are reported when buffered output was already evicted. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running. A command that already exited keeps its exit status."
+        description = "List, read or close temporary SSH execution sessions. Read returns output after cursor plus the cursor to continue from; set wait_secs to wait for new output. Output is a single merged stream; skipped bytes are reported when buffered output was already evicted. Every read reports the final state, including [Exited 0] and [Terminated by SIGTERM], so an empty page still tells you how the command ended. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running."
     )]
     async fn exec_session(
         &self,
@@ -525,7 +525,7 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use exec for remote commands and exec_session to continue reading unfinished executions. Command output combines stdout and stderr; use the returned cursor to read subsequent output. Large outputs may be truncated to the head and the tail, so redirect output to a remote file when complete logs are required. Use list_servers for IDs; local paths belong to the app host. Follow continuation notices for paginated results. Use exec_approved with identical arguments when approval is required. For persistent tasks use nohup or tmux with redirected I/O and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
+        .with_instructions("Use exec for remote commands and exec_session to continue reading unfinished executions. Commands run non-interactively: stdin is closed after submission, so use the terminal tool for interactive sessions. Command output combines stdout and stderr; use the returned cursor to read subsequent output. Large outputs may be truncated to the head and the tail, so redirect output to a remote file when complete logs are required. Use list_servers for IDs; local paths belong to the app host. Follow continuation notices for paginated results. Use exec_approved with identical arguments when approval is required. For persistent tasks use nohup or tmux with redirected I/O and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
     }
 }
 async fn authorize(
@@ -682,8 +682,13 @@ pub async fn stop(state: Arc<AppState>) -> Result<()> {
     if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }
+    // Nothing new may reach a remote host and pending approvals are withdrawn;
+    // sessions already created by MCP release their channels before the service ends.
+    state.approvals.cancel_all();
     state.tunnels.stop_mcp();
     crate::terminal::stop_mcp(&state.terminals);
+    let sessions = state.clone();
+    let _ = tokio::task::spawn_blocking(move || sessions.exec_sessions.close_mcp()).await;
 
     for _ in 0..100 {
         if !state.mcp.lock().unwrap().running {

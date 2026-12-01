@@ -119,13 +119,14 @@ const ssh = new Server(
             (executionCounts.get(info.command) || 0) + 1,
           );
           stream.on("error", () => {});
+          stream.stderr.on("error", () => {});
           if (info.command === "fixture:session-count") {
             stream.write(String(openedSessions) + "\n");
             stream.exit(0);
             stream.end();
             return;
           }
-          if (info.command.startsWith("fixture:job")) {
+          if (info.command.startsWith("fixture:session")) {
             heldExecutions.set(info.command, { stream, client });
             stream.write("before ✓\n");
             stream.stderr.write("error before ✓\n");
@@ -427,7 +428,7 @@ const configServer = {
     "edit_file",
     "remove_path",
     "exec",
-    "job",
+    "exec_session",
     "list_terminals",
     "terminal_open",
     "terminal_read",
@@ -447,7 +448,7 @@ const gateway = {
 };
 const configServers = [
   configServer,
-  { ...configServer, id: "no-job-host", mcp_permissions: ["exec"] },
+  { ...configServer, id: "no-session-host", mcp_permissions: ["exec"] },
   {
     ...configServer,
     id: "limited-host",
@@ -546,26 +547,36 @@ settingsDB
   .prepare("INSERT INTO metadata(key,value) VALUES('runtime_settings',?)")
   .run(
     JSON.stringify({
+      settings_version: 5,
+      close_to_tray: true,
+      mcp_auto_start: true,
+      mcp_host: "127.0.0.1",
+      mcp_port: 18920,
       deletion_protection: false,
-      block_dangerous_commands: true,
       command_policy: {
-        diagnostic_only: false,
+        protected_commands: [],
         allow_pipes: true,
         allow_redirection: true,
         allow_compound: true,
         allow_scripts: true,
         allow_substitution: true,
+        exec_disabled: false,
       },
-      advanced_mcp_tools: { terminal: true, port_forward: true },
       remote_read_only: false,
-      approval_mode: "off",
+      approval_mode: true,
+      approval_timeout_secs: 120,
+      advanced_mcp_tools: { terminal: true, port_forward: true },
       upload_limit_mib: 4,
       download_limit_mib: 1,
+      local_upload_roots: [],
+      local_download_roots: [],
       connect_timeout_secs: 8,
       io_timeout_secs: 15,
-      command_timeout_secs: 1,
-      exec_timeout_to_job: jobsEnabled,
+      handshake_timeout_secs: 15,
+      command_wait_secs: 1,
+      retain_exec_session: jobsEnabled,
       max_terminals: 1,
+      transfers: {},
     }),
   );
 settingsDB.close();
@@ -689,7 +700,7 @@ try {
           "server_info",
           "exec",
           "exec_approved",
-          "job",
+          "exec_session",
           "port_forward",
           "upload_file",
           "download_file",
@@ -735,17 +746,62 @@ try {
     Number(
       (await value("exec", { command: "fixture:session-count" })).output.trim(),
     );
+  const sessionNotice = (blocks) =>
+    blocks.find((block) =>
+      /^\[(Running|Closing|Exited|Terminated by|Execution session closed|Disconnected)/.test(
+        block,
+      ),
+    ) ?? "";
+  const handoffSessionId = (result) =>
+    [result.value, ...result.notices]
+      .join("\n")
+      .match(/session_id=(exec_[0-9a-f]+)/)?.[1];
+  const sessionRead = (r) => {
+    const blocks = [r.value, ...r.notices];
+    const notice = sessionNotice(blocks);
+    const output = r.value && r.value !== notice ? r.value : "";
+    const cursor = notice.match(/cursor=(\d+)/)?.[1];
+    const code = notice.match(/Exited (\d+)/)?.[1];
+    return {
+      output,
+      notices: r.notices,
+      notice,
+      session_id: notice.match(/session_id=(exec_[0-9a-f]+)/)?.[1],
+      cursor: cursor === undefined ? undefined : Number(cursor),
+      exit_code: code === undefined ? undefined : Number(code),
+      exit_signal: notice.match(/Terminated by (\w+)/)?.[1],
+      has_more: notice.includes("more output available"),
+      status: notice.startsWith("[Running")
+        ? "running"
+        : notice.startsWith("[Closing")
+          ? "running"
+          : notice.startsWith("[Exited") || notice.startsWith("[Terminated")
+            ? "exited"
+            : notice.startsWith("[Execution session closed")
+              ? "closed"
+              : notice.startsWith("[Disconnected")
+                ? "disconnected"
+                : undefined,
+    };
+  };
   const value = async (name, args) => {
     const r = await call(name, args);
     assert.ok(!r.error, r.value);
     if (name === "read_file") return { content: r.value, ...r.metadata };
     if (name === "terminal" && args?.action === "read")
       return { stdout: r.value, ...r.metadata };
-    if (name === "exec" || (name === "job" && args.action !== "list"))
+    if (name === "exec")
       return { output: r.value, notices: r.notices, ...r.metadata };
+    if (name === "exec_session") {
+      if (args.action === "list") return JSON.parse(r.value);
+      if (args.action === "close") return r.value;
+      return sessionRead(r);
+    }
     return /^[{\[]/.test(r.value) ? JSON.parse(r.value) : r.value;
   };
-  const jobSchema = tools.tools.find((t) => t.name === "job").inputSchema;
+  const execSessionSchema = tools.tools.find(
+    (t) => t.name === "exec_session",
+  ).inputSchema;
   const blockedFindCommand =
     "find /tmp -maxdepth 1 -name 'wlx*' -exec rm -rf {} ';'";
   const blockedFind = await call("exec", { command: blockedFindCommand });
@@ -762,20 +818,21 @@ try {
   );
   await runForwardChecks({ call, value, check, tools });
   check(
-    "Job schema exposes exactly list/read/close",
-    jobSchema.type === "object" &&
-      jobSchema.oneOf.length === 3 &&
-      jobSchema.oneOf.every((s) => s.additionalProperties === false),
+    "Execution session schema exposes exactly list/read/close",
+    execSessionSchema.type === "object" &&
+      execSessionSchema.oneOf.length === 3 &&
+      execSessionSchema.oneOf.every((s) => s.additionalProperties === false),
   );
   for (const args of [
     { action: "status" },
     { action: "read" },
-    { action: "list", job_id: "irrelevant" },
-    { action: "close", job_id: "missing", wait_secs: 1 },
+    { action: "list", session_id: "irrelevant" },
+    { action: "close", session_id: "missing", wait_secs: 1 },
   ]) {
     check(
-      "Job rejects invalid action fields: " + JSON.stringify(args),
-      (await call("job", args)).error,
+      "Execution session rejects invalid action fields: " +
+        JSON.stringify(args),
+      (await call("exec_session", args)).error,
     );
   }
   for (const [name, expected] of Object.entries({
@@ -785,8 +842,8 @@ try {
     stat_file: ["server_id", "path"],
     write_file: ["server_id", "path", "content", "mode", "create_parents"],
     edit_file: ["server_id", "path", "edits"],
-    exec: ["server_id", "command", "timeout_secs"],
-    exec_approved: ["server_id", "command", "timeout_secs"],
+    exec: ["server_id", "command", "wait_secs", "timeout_secs"],
+    exec_approved: ["server_id", "command", "wait_secs", "timeout_secs"],
     upload_file: [
       "server_id",
       "items",
@@ -824,8 +881,8 @@ try {
     ["terminal", { action: "write", session_id: "s" }],
     ["terminal", { action: "read", session_id: "s", content: "irrelevant" }],
     ["terminal", { action: "resize", session_id: "s", cols: 100 }],
-    ["exec", { command: "pwd", timeout_secs: 301 }],
-    ["exec_approved", { command: "pwd", timeout_secs: 301 }],
+    ["exec", { command: "pwd", wait_secs: 301 }],
+    ["exec_approved", { command: "pwd", wait_secs: 301 }],
     ["edit_file", { path: "/workspace/hello.txt", edits: [] }],
     ["remove_path", {}],
     ["remove_path", { path: "/workspace/file", recursive: "true" }],
@@ -854,6 +911,7 @@ try {
     "remove",
     "upload",
     "download",
+    "job",
     "list_terminals",
     "terminal_open",
     "terminal_read",
@@ -1038,12 +1096,11 @@ try {
   );
   const exec = await value("exec", { command: "fixture:streams" });
   check(
-    "Real SSH exec captures stdout, stderr and nonzero exit",
-    exec.exit_code === 7 &&
-      exec.output.startsWith("stdout:\n") &&
-      exec.output.includes("SSH stdout ✓") &&
-      exec.output.includes("stderr:\n") &&
+    "Real SSH exec merges stdout, stderr and nonzero exit",
+    exec.output.includes("SSH stdout ✓") &&
       exec.output.includes("SSH stderr ✓") &&
+      !exec.output.includes("stdout:\n") &&
+      !exec.output.includes("stderr:\n") &&
       exec.notices.some((notice) => notice.includes("Exited 7")),
     exec,
   );
@@ -1077,8 +1134,8 @@ try {
     { beforeAlternating, afterAlternating },
   );
   check(
-    "Foreground commands are removed from the job list after completion",
-    (await value("job", { action: "list" })).jobs.length === 0,
+    "Foreground commands leave no execution sessions after completion",
+    (await value("exec_session", { action: "list" })).sessions.length === 0,
   );
   const text = await value("read_file", { path: "/workspace/hello.txt" });
   check("Read remote UTF-8 file", text.content === "hello SSH\n");
@@ -1109,7 +1166,6 @@ try {
     "Read returns raw text with continuation metadata",
     !page.error &&
       page.value === "一\r\n二\r\n" &&
-      page.metadata.next_offset === 3 &&
       page.notices[0].includes("Showing lines 1-2") &&
       page.notices[0].includes("offset=3"),
   );
@@ -1479,22 +1535,21 @@ try {
   if (!jobsEnabled) {
     check(
       "Command timeout enforced",
-      (await call("exec", { command: "fixture:timeout", timeout_secs: 1 }))
-        .error,
+      (await call("exec", { command: "fixture:timeout", wait_secs: 1 })).error,
     );
     check(
       "Configured default command timeout applies when omitted",
       (await call("exec", { command: "fixture:timeout" })).error,
     );
     const timed = await call("exec", {
-      command: "fixture:job-disabled",
-      timeout_secs: 1,
+      command: "fixture:session-disabled",
+      wait_secs: 1,
     });
     check(
       "Timeout reports why retention was disabled and any partial output",
       timed.error &&
-        timed.value.includes("job") &&
-        timed.value.includes("Outcome unknown") &&
+        timed.value.includes("retention is disabled") &&
+        timed.value.includes("may still be running") &&
         timed.notices.some((part) => part.includes("before ✓")),
     );
   } else {
@@ -1504,8 +1559,8 @@ try {
         name: "exec",
         arguments: {
           server_id: "test-host",
-          command: "fixture:job-incremental",
-          timeout_secs: 1,
+          command: "fixture:session-incremental",
+          wait_secs: 1,
         },
       },
       undefined,
@@ -1513,25 +1568,23 @@ try {
     );
     check("Timeout handoff is a successful tool result", !result.isError);
 
-    const handoffText = result.content[0].text;
-    const jobId = handoffText.match(
-      /Command still running: (job_[^\s.]+)/,
-    )?.[1];
-    check("Handoff text names the retained job", !!jobId);
-    const retained = await value("job", {
+    const sessionId = handoffSessionId({
+      value: result.content[0].text,
+      notices: result.content.slice(1).map((block) => block.text),
+    });
+    check("Handoff annotation names the retained session", !!sessionId);
+    const retained = await value("exec_session", {
       action: "read",
-      job_id: jobId,
-      stdout_cursor: 0,
-      stderr_cursor: 0,
+      session_id: sessionId,
+      cursor: 0,
       wait_secs: 0,
     });
-    retained.job_id = jobId;
     check(
-      "Retained execution returns output, byte cursors and running state",
+      "Retained execution returns merged output, byte cursor and running state",
       retained.status === "running" &&
         retained.output.includes("before ✓\n") &&
         retained.output.includes("error before ✓\n") &&
-        retained.stdout_cursor === Buffer.byteLength("before ✓\n"),
+        retained.cursor === Buffer.byteLength("before ✓\nerror before ✓\n"),
       retained,
     );
     check(
@@ -1540,49 +1593,49 @@ try {
         notifications.every((p) => p.message.length < 60000),
     );
     const progressCount = notifications.length;
-    const held = heldExecutions.get("fixture:job-incremental");
+    const held = heldExecutions.get("fixture:session-incremental");
     setTimeout(() => {
       held.stream.write("after ✓\n");
       held.stream.stderr.write("error after ✓\n");
     }, 100);
     const readStarted = Date.now();
-    const incremental = await value("job", {
+    const incremental = await value("exec_session", {
       action: "read",
-      job_id: retained.job_id,
-      stdout_cursor: retained.stdout_cursor,
-      stderr_cursor: retained.stderr_cursor,
+      session_id: sessionId,
+      cursor: retained.cursor,
       wait_secs: 10,
     });
     check(
-      "job.read wakes early and returns only incremental bytes",
+      "exec_session.read wakes early and returns only incremental bytes",
       Date.now() - readStarted < 2000 &&
-        incremental.output === "stdout:\nafter ✓\n\n\nstderr:\nerror after ✓\n",
+        incremental.output.includes("after ✓") &&
+        incremental.output.includes("error after ✓") &&
+        !incremental.output.includes("before ✓"),
+      incremental,
     );
     held.stream.exit(9);
     held.stream.end();
-    const final = await value("job", {
+    const final = await value("exec_session", {
       action: "read",
-      job_id: retained.job_id,
-      stdout_cursor: incremental.stdout_cursor,
-      stderr_cursor: incremental.stderr_cursor,
+      session_id: sessionId,
+      cursor: incremental.cursor,
       wait_secs: 10,
     });
     check(
       "Final nonzero exit code remains available without repeated execution",
-      final.exit_code === 9 &&
-        [final.output, ...final.notices].join("\n").includes("Exited 9") &&
-        final.stdout_cursor === undefined &&
-        executionCounts.get("fixture:job-incremental") === 1,
+      final.status === "exited" &&
+        final.exit_code === 9 &&
+        executionCounts.get("fixture:session-incremental") === 1,
       final,
     );
-    const beforeJobReuse = await sessionCount();
+    const beforeSessionReuse = await sessionCount();
     await value("exec", { command: "pwd" });
     await value("exec", { command: "pwd" });
-    const afterJobReuse = await sessionCount();
+    const afterSessionReuse = await sessionCount();
     check(
-      "Completed job session is reused by later foreground commands",
-      afterJobReuse === beforeJobReuse,
-      { beforeJobReuse, afterJobReuse },
+      "Completed execution session is reused by later foreground commands",
+      afterSessionReuse === beforeSessionReuse,
+      { beforeSessionReuse, afterSessionReuse },
     );
     check(
       "Original exec progress stops at handoff",
@@ -1590,86 +1643,81 @@ try {
     );
     check(
       "Finished sessions remain listed",
-      (await value("job", { action: "list" })).jobs.some(
-        (j) => j.job_id === retained.job_id && j.status === "exited",
+      (await value("exec_session", { action: "list" })).sessions.some(
+        (s) => s.session_id === sessionId && s.status === "exited",
       ),
     );
     check(
       "Future cursors are rejected",
       (
-        await call("job", {
+        await call("exec_session", {
           action: "read",
-          job_id: retained.job_id,
-          stdout_cursor: incremental.stdout_cursor + 1,
+          session_id: sessionId,
+          cursor: 1_000_000_000,
         })
       ).error,
     );
     check(
-      "Job access checks server permission",
+      "Execution session access checks server permission",
       (
-        await call("job", {
-          server_id: "no-job-host",
+        await call("exec_session", {
+          server_id: "no-session-host",
           action: "read",
-          job_id: retained.job_id,
+          session_id: sessionId,
         })
       ).error,
     );
     check(
-      "Job IDs cannot be accessed through another server",
+      "Execution session IDs cannot be accessed through another server",
       (
-        await call("job", {
+        await call("exec_session", {
           server_id: "wrong-fingerprint",
           action: "read",
-          job_id: retained.job_id,
+          session_id: sessionId,
         })
       ).error,
     );
     check(
       "Invalid wait duration is rejected",
       (
-        await call("job", {
+        await call("exec_session", {
           action: "read",
-          job_id: retained.job_id,
+          session_id: sessionId,
           wait_secs: 31,
         })
       ).error,
     );
     const denied = await call("exec", {
-      server_id: "no-job-host",
-      command: "fixture:job-denied",
-      timeout_secs: 1,
+      server_id: "no-session-host",
+      command: "fixture:session-denied",
+      wait_secs: 1,
     });
     check(
-      "Handoff without job authorization closes with explicit reason",
-      denied.error && denied.value.includes("job"),
+      "Handoff without exec_session permission closes with explicit reason",
+      denied.error && denied.value.includes("SESSION_PERMISSION_DENIED"),
     );
     const highHandoff = await call("exec", {
-      command: "fixture:job-high",
-      timeout_secs: 1,
+      command: "fixture:session-high",
+      wait_secs: 1,
     });
-    const highJobId = highHandoff.value.match(
-      /Command still running: (job_[^\s.]+)/,
-    )?.[1];
-    check("High-volume handoff retains a job id", !!highJobId);
-    const high = await value("job", {
+    const highSessionId = handoffSessionId(highHandoff);
+    check("High-volume handoff retains a session id", !!highSessionId);
+    const high = await value("exec_session", {
       action: "read",
-      job_id: highJobId,
-      stdout_cursor: 0,
-      stderr_cursor: 0,
+      session_id: highSessionId,
+      cursor: 0,
       wait_secs: 0,
     });
-    const highStream = heldExecutions.get("fixture:job-high").stream;
-    const block = Buffer.alloc(5 * 1024 * 1024, "x");
+    const highStream = heldExecutions.get("fixture:session-high").stream;
+    const block = Buffer.alloc(6 * 1024 * 1024, "x");
     const write = (stream, bytes) =>
       new Promise((resolve) => stream.write(bytes, resolve));
     let highTimer;
     await Promise.race([
       (async () => {
         for (let offset = 0; offset < block.length; offset += 8192) {
-          const chunk = block.subarray(offset, offset + 8192);
-          await write(highStream, chunk);
-          await write(highStream.stderr, chunk);
-          await new Promise((resolve) => setTimeout(resolve, 2));
+          await write(highStream, block.subarray(offset, offset + 8192));
+          await new Promise((resolve) => setTimeout(resolve, 1));
         }
       })(),
       new Promise((_, reject) => {
@@ -1678,7 +1726,9 @@ try {
             reject(
               new Error(
                 "High output write stalled: " +
-                  JSON.stringify(await value("job", { action: "list" })),
+                  JSON.stringify(
+                    await value("exec_session", { action: "list" }),
+                  ),
               ),
             ),
           15000,
@@ -1687,101 +1737,119 @@ try {
     ]).finally(() => clearTimeout(highTimer));
     highStream.exit(0);
     highStream.end();
+    let collected = "";
+    let cursor = 0;
     let highFinal;
-    for (let i = 0; i < 100; i++) {
-      highFinal = await value("job", {
+    for (let i = 0; i < 200; i++) {
+      highFinal = await value("exec_session", {
         action: "read",
-        job_id: highJobId,
-        stdout_cursor: 0,
-        stderr_cursor: 0,
+        session_id: highSessionId,
+        cursor,
+        wait_secs: 10,
       });
-      if (highFinal.status !== "running") break;
-      await new Promise((r) => setTimeout(r, 20));
+      collected += highFinal.output;
+      cursor = highFinal.cursor;
+      if (highFinal.status !== "running" && !highFinal.has_more) break;
     }
-    const retainedStreams = highFinal.output.match(/x+/g);
     check(
-      "Both streams drain without readers and bounded MCP reads keep the tail",
-      highFinal.status === undefined &&
-        highFinal.output.startsWith("stdout:\n") &&
-        retainedStreams?.length === 2 &&
-        retainedStreams.every((stream) => stream.length === 16 * 1024) &&
-        highFinal.notices[0].includes("Earlier stdout lost") &&
-        highFinal.notices[0].includes("Earlier stderr lost") &&
-        highFinal.stdout_cursor > (high.stdout_cursor ?? 0),
+      "Bounded reads keep the head and tail when merged output exceeds the buffer",
+      highFinal.status === "exited" &&
+        highFinal.exit_code === 0 &&
+        collected.startsWith("before ✓") &&
+        collected.includes("[... ") &&
+        collected.includes(" bytes omitted ...]") &&
+        collected.endsWith("x") &&
+        collected.length > 900 * 1024 &&
+        collected.length < 1.1 * 1024 * 1024 &&
+        high.cursor > 0,
       {
         status: highFinal.status,
-        cursors: [highFinal.stdout_cursor, high.stdout_cursor],
-        streams: retainedStreams?.map((s) => s.length),
-        notices: highFinal.notices?.slice(0, 2),
-        bytes: highFinal.output.length,
+        exit: highFinal.exit_code,
+        bytes: collected.length,
+        head: collected.slice(0, 16),
+        tail: collected.slice(-16),
       },
     );
     const active = await Promise.all(
-      Array.from({ length: 4 }, async (_, i) => {
+      Array.from({ length: 6 }, async (_, i) => {
         const handoff = await call("exec", {
-          command: "fixture:job-active-" + i,
-          timeout_secs: 1,
+          command: "fixture:session-active-" + i,
+          wait_secs: 1,
         });
-        const jobId = handoff.value.match(
-          /Command still running: (job_[^\s.]+)/,
-        )?.[1];
-        assert.ok(jobId, handoff.value);
-        const initial = await value("job", {
+        const id = handoffSessionId(handoff);
+        assert.ok(id, handoff.value);
+        const initial = await value("exec_session", {
           action: "read",
-          job_id: jobId,
-          stdout_cursor: 0,
-          stderr_cursor: 0,
+          session_id: id,
+          cursor: 0,
           wait_secs: 0,
         });
-        return {
-          job_id: jobId,
-          stdout_cursor: initial.stdout_cursor ?? 0,
-          stderr_cursor: initial.stderr_cursor ?? 0,
-        };
+        return { session_id: id, cursor: initial.cursor ?? 0 };
       }),
     );
-    const full = await call("exec", {
-      command: "fixture:job-over-limit",
-      timeout_secs: 1,
+    const queued = call("exec", {
+      command: "fixture:capacity-seven",
+      wait_secs: 5,
+    });
+    let queuedSettled = false;
+    queued.then(() => {
+      queuedSettled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    check(
+      "Seventh concurrent command waits for a shared connection instead of being rejected",
+      !queuedSettled,
+    );
+    await call("exec_session", {
+      action: "close",
+      session_id: active[0].session_id,
     });
     check(
-      "Per-server active job limit is enforced with reason",
-      full.error && full.value.includes("4"),
+      "Queued command runs once a shared connection is released",
+      !(await queued).error,
     );
-    await call("job", { action: "close", job_id: active[0].job_id });
-    const closed = await value("job", {
+    check(
+      "Close confirms a running session may still be running",
+      (await value("exec_session", {
+        action: "close",
+        session_id: active[2].session_id,
+      })) === "Execution session closed.\nRemote process may still be running.",
+    );
+    const closed = await value("exec_session", {
       action: "read",
-      job_id: active[0].job_id,
-      stdout_cursor: 0,
-      stderr_cursor: 0,
+      session_id: active[2].session_id,
+      cursor: 0,
       wait_secs: 0,
     });
     check(
-      "Close confirms closed with unknown exit code and preserves output",
+      "Closed session keeps its output and reports no invented exit code",
       closed.status === "closed" &&
         closed.exit_code === undefined &&
         closed.output.includes("before ✓\n"),
     );
-    await call("job", { action: "close", job_id: retained.job_id });
-    const closedRetained = await value("job", {
+    const completedClose = await value("exec_session", {
+      action: "close",
+      session_id: sessionId,
+    });
+    const closedRetained = await value("exec_session", {
       action: "read",
-      job_id: retained.job_id,
-      stdout_cursor: 0,
-      stderr_cursor: 0,
+      session_id: sessionId,
+      cursor: 0,
       wait_secs: 0,
     });
     check(
       "Closing a completed session preserves its result",
-      closedRetained.exit_code === 9,
+      completedClose === "Execution session already exited with code 9." &&
+        closedRetained.status === "exited" &&
+        closedRetained.exit_code === 9,
     );
-    const disconnectedPromise = value("job", {
+    const disconnectedPromise = value("exec_session", {
       action: "read",
-      job_id: active[1].job_id,
-      stdout_cursor: active[1].stdout_cursor,
-      stderr_cursor: active[1].stderr_cursor,
+      session_id: active[1].session_id,
+      cursor: active[1].cursor,
       wait_secs: 10,
     });
-    heldExecutions.get("fixture:job-active-1").client.end();
+    heldExecutions.get("fixture:session-active-1").client.end();
     const disconnected = await disconnectedPromise;
     check(
       "SSH disconnect has unknown final result",
@@ -1789,14 +1857,16 @@ try {
         disconnected.exit_code === undefined &&
         [disconnected.output, ...disconnected.notices]
           .join("\n")
-          .includes("execution outcome unknown"),
+          .includes("outcome unknown"),
     );
     await Promise.all(
       active
-        .slice(2)
-        .map((j) => call("job", { action: "close", job_id: j.job_id })),
+        .slice(3)
+        .map((s) =>
+          call("exec_session", { action: "close", session_id: s.session_id }),
+        ),
     );
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const auditDB = new DatabaseSync(resolve(work, "remote-desk.sqlite3"), {
     readOnly: true,
@@ -1838,21 +1908,22 @@ try {
     (entry) => entry.kind === "exec" && entry.response?.data?.exit_code === 7,
   );
   check(
-    "Audit persists SSH stdout, stderr and exit code",
-    recordedExec?.response.data.stdout.includes("stdout ✓") &&
-      recordedExec?.response.data.stderr.includes("stderr ✓"),
+    "Audit persists merged SSH output and exit code",
+    recordedExec?.response.data.output.includes("SSH stdout ✓") &&
+      recordedExec?.response.data.output.includes("SSH stderr ✓") &&
+      recordedExec?.response.data.exit_code === 7,
   );
   if (jobsEnabled) {
     const handoff = logs.find(
       (l) =>
         l.kind === "exec" &&
-        l.response?.data?.job_id &&
-        l.detail === "fixture:job-incremental",
+        l.response?.data?.session_id &&
+        l.detail === "fixture:session-incremental",
     );
     const finished = logs.find(
       (l) =>
-        l.kind === "job" &&
-        l.response?.data?.job_id === handoff?.response?.data?.job_id &&
+        l.kind === "exec_session" &&
+        l.response?.data?.session_id === handoff?.response?.data?.session_id &&
         l.response?.data?.status === "exited",
     );
     check(
@@ -1867,7 +1938,7 @@ try {
       ["closed", "disconnected"].every((status) =>
         logs.some(
           (l) =>
-            l.kind === "job" &&
+            l.kind === "exec_session" &&
             l.response?.data?.status === status &&
             l.response.data.exit_code === null,
         ),

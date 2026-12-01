@@ -150,10 +150,15 @@ fn exec_session_close(value: &Value) -> CallToolResult {
     if field(value, "status") != "exited" {
         return text("Execution session closed.\nRemote process may still be running.");
     }
-    text(match value["exit_code"].as_i64() {
-        Some(code) => format!("Execution session already exited with code {code}."),
-        None => "Execution session already exited.".into(),
-    })
+    text(
+        match (value["exit_code"].as_i64(), field(value, "exit_signal")) {
+            (Some(code), _) => format!("Execution session already exited with code {code}."),
+            (None, signal) if !signal.is_empty() => {
+                format!("Execution session already ended with {signal}.")
+            }
+            _ => "Execution session already exited.".into(),
+        },
+    )
 }
 
 fn read_file(value: &Value) -> CallToolResult {
@@ -195,9 +200,13 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     let handoff = foreground && !session_id.is_empty();
     let body = field(value, "output");
     let status = field(value, "status");
+    let signal = field(value, "exit_signal");
+    let code = value["exit_code"].as_i64();
     let running = status == "running";
     let more = value["has_more"] == true;
     let cursor = value["cursor"].as_u64().unwrap_or(0);
+    // A handed-off session is only worth naming while something is still readable.
+    let resume = handoff && (running || more);
     let mut parts: Vec<String> = Vec::new();
     if running {
         parts.push(
@@ -208,34 +217,29 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             }
             .into(),
         );
-        if handoff {
-            parts.push(format!("session_id={session_id}"));
-        }
-        parts.push(format!("cursor={cursor}"));
     } else if status == "closed" {
         parts.push("Execution session closed; remote process may still be running".into());
-        if more {
-            parts.push("more output available".into());
-            parts.push(format!("cursor={cursor}"));
-        }
     } else if status == "disconnected" {
         parts.push(
             "Disconnected; execution outcome unknown. Inspect remote state before retrying".into(),
         );
-        if more {
-            parts.push("more output available".into());
-            parts.push(format!("cursor={cursor}"));
-        }
-    } else if let Some(code) = value["exit_code"].as_i64() {
-        if code != 0 || more {
+    } else if !signal.is_empty() {
+        parts.push(format!("Terminated by {signal}"));
+    } else if let Some(code) = code {
+        if code != 0 || more || resume || !foreground {
             parts.push(format!("Exited {code}"));
-        }
-        if more {
-            parts.push("more output available".into());
-            parts.push(format!("cursor={cursor}"));
         }
     } else if status == "exited" {
         parts.push("Exited".into());
+    }
+    if resume {
+        parts.push(format!("session_id={session_id}"));
+    }
+    if more {
+        parts.push("more output available".into());
+    }
+    if resume || running || (more && !foreground) {
+        parts.push(format!("cursor={cursor}"));
     }
     let mut blocks = Vec::new();
     if !parts.is_empty() {
@@ -253,7 +257,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
         notice_blocks(blocks),
     )
 }
-
 pub fn progress(value: &Value) -> Option<String> {
     let output = field(value, "output");
     (!output.is_empty()).then_some(output.to_string())
@@ -674,6 +677,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_reads_always_report_the_final_state() {
+        assert_eq!(
+            blocks(&command_output(
+                &json!({"output":"", "status":"exited", "exit_code":0, "cursor":64}),
+                false
+            )),
+            ["[Exited 0]"]
+        );
+        assert_eq!(
+            blocks(&command_output(
+                &json!({"output":"", "status":"exited", "exit_signal":"SIGTERM", "cursor":64}),
+                false
+            )),
+            ["[Terminated by SIGTERM]"]
+        );
+        assert_eq!(
+            blocks(&command_output(
+                &json!({"output":"tail", "status":"exited", "exit_signal":"SIGKILL", "cursor":64}),
+                false
+            )),
+            ["tail", "[Terminated by SIGKILL]"]
+        );
+    }
+
+    #[test]
+    fn a_handoff_that_already_exited_still_names_the_session_when_output_remains() {
+        let result = present(
+            "exec",
+            json!({"session_id":"exec_123","status":"exited","exit_code":0,"output":"head","has_more":true,"cursor":32768}),
+        );
+        assert_eq!(
+            blocks(&result),
+            [
+                "head",
+                "[Exited 0; session_id=exec_123; more output available; cursor=32768]"
+            ]
+        );
+        let done = present(
+            "exec",
+            json!({"session_id":"exec_123","status":"exited","exit_code":0,"output":"all","has_more":false,"cursor":3}),
+        );
+        assert_eq!(blocks(&done), ["all"]);
+    }
     #[test]
     fn session_reads_keep_buffered_output_reachable_after_the_task_stopped() {
         let result = command_output(

@@ -9,6 +9,7 @@ export interface ExecSessionInfo {
   created_at: string;
   status: ExecSessionStatus;
   exit_code: number | null;
+  exit_signal: string | null;
   error: string | null;
   duration_ms: number;
   output_end_cursor: number;
@@ -16,6 +17,7 @@ export interface ExecSessionInfo {
 export interface ExecSessionOutput {
   status: ExecSessionStatus;
   exit_code: number | null;
+  exit_signal: string | null;
   error: string | null;
   output: string;
   cursor: number;

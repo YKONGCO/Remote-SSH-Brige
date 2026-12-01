@@ -281,6 +281,9 @@ export function AuditDetails({
               {data && typeof data.exit_code === "number" && (
                 <span>退出码 {data.exit_code}</span>
               )}
+              {data && typeof data.exit_signal === "string" && (
+                <span>终止信号 {data.exit_signal}</span>
+              )}
               <Button
                 variant="ghost"
                 size="icon"
