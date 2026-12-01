@@ -14,7 +14,24 @@ pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
 pub(crate) const MAX_JOBS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
+/// How long a close request waits for the worker's verified result. The worker
+/// itself spends a bounded time terminating the remote task group.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
+
+/// Result of a close request. Only the worker's own observation of the remote
+/// task may settle a job, so a close request never declares a task terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseState {
+    /// The managed remote task was terminated and confirmed.
+    Closed,
+    /// The task had already ended on its own; exit state is preserved.
+    Exited,
+    /// Close was requested and not yet settled.
+    Pending,
+    /// The connection is gone or termination could not be verified.
+    Unconfirmed,
+}
 
 #[derive(Default)]
 pub(crate) struct Buffer {
@@ -71,6 +88,9 @@ pub(crate) struct Data {
     pub(crate) finished: Option<Instant>,
     pub(crate) retained: bool,
 
+    /// Whether the remote command was actually submitted. A job that never
+    /// reached the remote host has no remote lifetime to manage.
+    pub(crate) submitted: bool,
     pub(crate) hidden: bool,
     pub(crate) close: bool,
     pub(crate) decided: bool,
@@ -85,6 +105,7 @@ impl Default for Data {
             error: None,
             finished: None,
             retained: false,
+            submitted: false,
             hidden: false,
             close: false,
             decided: false,
@@ -180,17 +201,34 @@ impl Job {
         d.finished = Some(Instant::now());
         self.changed.notify_all();
     }
-    pub(crate) fn close(&self) -> bool {
-        let mut d = self.data.lock().unwrap();
-        if d.status == "running" {
-            d.close = true;
-            self.changed.notify_all();
+
+    /// Request termination and wait for the worker to report the verified
+    /// result. Keeping the decision here means close, emergency stop, timeout
+    /// fallback and application exit all share one state transition.
+    pub(crate) fn close(&self) -> CloseState {
+        {
+            let mut d = self.data.lock().unwrap();
+            if d.status == "running" {
+                d.close = true;
+                self.changed.notify_all();
+            }
         }
-        let (d, _) = self
-            .changed
-            .wait_timeout_while(d, Duration::from_secs(2), |d| d.status == "running")
-            .unwrap();
-        d.status != "running"
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        let mut d = self.data.lock().unwrap();
+        while d.status == "running" {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = self.changed.wait_timeout(d, remaining).unwrap();
+            d = next;
+        }
+        match d.status {
+            "closed" => CloseState::Closed,
+            "exited" => CloseState::Exited,
+            "running" => CloseState::Pending,
+            _ => CloseState::Unconfirmed,
+        }
     }
 }
 
@@ -212,11 +250,14 @@ impl JobManager {
     }
     fn prune(jobs: &mut HashMap<String, Arc<Job>>) {
         jobs.retain(|_, j| {
-            j.data
-                .lock()
-                .unwrap()
-                .finished
-                .is_none_or(|t| t.elapsed() < RETENTION)
+            let d = j.data.lock().unwrap();
+            match d.finished {
+                Some(finished) => finished.elapsed() < RETENTION,
+                // A retained task keeps running; an abandoned hidden record
+                // that never settled is kept for the same window so it stays
+                // traceable before expiring.
+                None => d.retained || j.started.elapsed() < RETENTION,
+            }
         });
     }
 
@@ -319,16 +360,23 @@ impl JobManager {
         }
         let job = self.get(&op.server_id, &op.job_id)?;
         if op.job_action == "close" {
-            let status = if job.close() {
-                job.data.lock().unwrap().status
-            } else {
-                return Err(error_with_details(
+            return match job.close() {
+                CloseState::Closed => Ok(json!({"job_id":job.id,"status":"closed","closed":true})),
+                CloseState::Exited => {
+                    let exit_code = job.data.lock().unwrap().exit_code;
+                    Ok(json!({"job_id":job.id,"status":"exited","exit_code":exit_code,"closed":true}))
+                }
+                CloseState::Pending => Err(error_with_details(
                     "JOB_CLOSE_PENDING",
                     "Close not yet confirmed.\nUse job.read to check the final state.",
                     json!({"job_id":job.id,"status":"running","close_pending":true}),
-                ));
+                )),
+                CloseState::Unconfirmed => Err(error_with_details(
+                    "SSH_DISCONNECTED",
+                    "Remote termination could not be confirmed.\nInspect remote state before retrying.",
+                    json!({"job_id":job.id,"status":"disconnected","closed":false,"terminated":false,"outcome_unknown":true}),
+                )),
             };
-            return Ok(json!({"job_id":job.id,"status":status,"closed":true}));
         }
         let deadline = Instant::now() + Duration::from_secs(op.wait_secs);
         loop {
@@ -349,22 +397,53 @@ impl JobManager {
             );
         }
     }
+    /// Ask every tracked task to terminate and wait a bounded time for the
+    /// workers' verified results. Used when the application exits.
     pub fn close_all(&self) {
-        for job in self.jobs.lock().unwrap().values() {
-            job.data.lock().unwrap().close = true;
-            job.changed.notify_all();
-        }
+        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
+        Self::stop(&jobs, true);
     }
 
+    /// Emergency stop for one server: request termination only. The job state
+    /// is settled by the worker that verifies the remote task, so a disabled,
+    /// deleted or untrusted server never appears to have killed its commands
+    /// before that is actually confirmed. Termination keeps running in the
+    /// background; callers are not blocked on it.
     pub fn close_server(&self, server_id: &str) {
-        for job in self.jobs.lock().unwrap().values() {
-            if job.server_id == server_id {
-                let mut data = job.data.lock().unwrap();
-                if data.status == "running" {
-                    data.close = true;
-                    data.status = "cancelled";
-                }
+        let jobs: Vec<_> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|job| job.server_id == server_id)
+            .cloned()
+            .collect();
+        Self::stop(&jobs, false);
+    }
+
+    fn stop(jobs: &[Arc<Job>], wait: bool) {
+        let mut running = Vec::new();
+        for job in jobs {
+            let mut data = job.data.lock().unwrap();
+            if data.status == "running" {
+                data.close = true;
+                running.push(job.clone());
                 job.changed.notify_all();
+            }
+        }
+        if !wait {
+            return;
+        }
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        for job in running {
+            let mut data = job.data.lock().unwrap();
+            while data.status == "running" {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = job.changed.wait_timeout(data, remaining).unwrap();
+                data = next;
             }
         }
     }
@@ -382,7 +461,11 @@ impl JobManager {
 }
 impl Drop for JobManager {
     fn drop(&mut self) {
-        self.close_all();
+        // Shutting the manager down only requests termination: the application
+        // shutdown path calls `close_all`, which waits a bounded time for the
+        // workers' verified results.
+        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
+        Self::stop(&jobs, false);
     }
 }
 
@@ -642,6 +725,73 @@ mod tests {
         assert_eq!(value["closed"], true);
         assert_eq!(value["status"], "exited");
         assert!(value.get("stdout").is_none());
+    }
+
+    #[test]
+    fn close_reports_the_state_the_worker_verified() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        manager.retain(&job).unwrap();
+        let worker = job.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(worker.data.lock().unwrap().close);
+            worker.finish("closed", None, None);
+        });
+        let value = manager
+            .operate(
+                &Operation {
+                    server_id: "server".into(),
+                    job_id: job.id.clone(),
+                    job_action: "close".into(),
+                    ..Default::default()
+                },
+                &None,
+            )
+            .unwrap();
+        thread.join().unwrap();
+        assert_eq!(value["status"], "closed");
+        assert_eq!(value["closed"], true);
+    }
+
+    #[test]
+    fn close_of_an_unconfirmed_termination_is_reported_as_unknown() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        manager.retain(&job).unwrap();
+        let worker = job.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            worker.finish(
+                "disconnected",
+                None,
+                Some("Remote termination could not be confirmed".into()),
+            );
+        });
+        let error = manager
+            .operate(
+                &Operation {
+                    server_id: "server".into(),
+                    job_id: job.id.clone(),
+                    job_action: "close".into(),
+                    ..Default::default()
+                },
+                &None,
+            )
+            .unwrap_err();
+        thread.join().unwrap();
+        assert_eq!(crate::error::error_code(&error), "SSH_DISCONNECTED");
+    }
+
+    #[test]
+    fn emergency_stop_only_requests_termination() {
+        let manager = JobManager::default();
+        let job = Arc::new(Job::new("server"));
+        manager.retain(&job).unwrap();
+        manager.close_server("server");
+        let data = job.data.lock().unwrap();
+        assert!(data.close);
+        assert_eq!(data.status, "running");
     }
 
     #[test]

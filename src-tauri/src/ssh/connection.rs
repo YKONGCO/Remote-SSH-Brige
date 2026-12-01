@@ -524,16 +524,17 @@ fn hop_connect_error(
     server: &Server,
     is_jump: bool,
     hop: usize,
+    stage: &'static str,
 ) -> anyhow::Error {
     if !is_jump {
-        return crate::error::with_stage(error, "connection");
+        return crate::error::with_stage(error, stage);
     }
     jump_error(
         "SSH_JUMP_CONNECT_FAILED",
         "Cannot establish SSH session through jump server",
         server,
         hop,
-        "connection",
+        stage,
         json!({"reason": crate::error::error_message(&error)}),
     )
 }
@@ -585,23 +586,32 @@ fn connect_route_inner(
         let mut handshake_stats = HandshakeStats::default();
         let next_transport = match transport.take() {
             Some(existing) => existing,
-            None => Transport::Direct(connect_direct_transport(
-                server,
-                settings,
-                deadline,
-                &mut handshake_stats,
-            )?),
+            None => Transport::Direct(
+                connect_direct_transport(server, settings, deadline, &mut handshake_stats)
+                    .map_err(|error| {
+                        hop_connect_error(error, server, is_jump, hop, "connection")
+                    })?,
+            ),
         };
         let session =
             handshake_over_transport(next_transport, settings, deadline, &mut handshake_stats)
-                .map_err(|error| hop_connect_error(error, server, is_jump, hop))?;
+                .map_err(|error| hop_connect_error(error, server, is_jump, hop, "handshake"))?;
         stats.dns_resolve_ms += handshake_stats.dns_resolve_ms;
         stats.tcp_connect_ms += handshake_stats.tcp_connect_ms;
         stats.handshake_ms += handshake_stats.handshake_ms;
 
         if is_jump || mode == TargetMode::Authenticated {
             verify_host_key(&session, server, is_jump, hop)?;
-            authenticate_session(&session, server, is_jump, hop, &mut stats)?;
+            // The failed phase is recorded locally so an unreachable or
+            // throttled endpoint can be told apart from a provider that closes
+            // the connection before the banner.
+            authenticate_session(&session, server, is_jump, hop, &mut stats).map_err(|error| {
+                if is_jump {
+                    error
+                } else {
+                    crate::error::with_stage(error, "authentication")
+                }
+            })?;
         }
         if !is_jump {
             if !route.is_current() {

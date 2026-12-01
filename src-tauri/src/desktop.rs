@@ -244,6 +244,7 @@ async fn upload_paths(
     Ok(batch_result(result))
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn transfer(
     state: Shared<'_>,
     server_id: String,

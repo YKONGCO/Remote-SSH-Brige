@@ -833,6 +833,7 @@ fn connect_with_retry(
     retries: u32,
     deadline: Instant,
 ) -> Result<(Session, crate::ssh::ConnectionStats)> {
+    let started = Instant::now();
     let mut attempt = 0u32;
     loop {
         if cancelled.is_some_and(|cancel| cancel()) {
@@ -851,7 +852,20 @@ fn connect_with_retry(
                     || !crate::error::retryable(&error)
                     || Instant::now() >= deadline
                 {
-                    return Err(error.context("Cannot establish SSH session"));
+                    // Connection diagnostics stay local: attempt count, elapsed
+                    // time and the failing phase are reported once, with the
+                    // error, instead of on every command.
+                    let attempts = attempt + 1;
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    eprintln!(
+                        "SSH connect to {}:{} failed after {attempts} attempt(s) in {elapsed} ms: {}",
+                        route.target().host,
+                        route.target().port,
+                        crate::error::error_message(&error),
+                    );
+                    return Err(error
+                        .context(format!("after {attempts} attempt(s) in {elapsed} ms"))
+                        .context("Cannot establish SSH session"));
                 }
                 attempt += 1;
                 let base = 250u64 << (attempt - 1);

@@ -432,7 +432,9 @@ impl TransferManager {
             .iter()
             .filter(|(_, h)| {
                 let v = h.snapshot();
-                v.status == "completed"
+                // Failed and paused tasks are kept: they still carry retry or
+                // resume value. Cancelled ones are as final as completed.
+                matches!(v.status.as_str(), "completed" | "cancelled")
                     && chrono::DateTime::parse_from_rfc3339(
                         v.finished_at.as_deref().unwrap_or(&v.created_at),
                     )

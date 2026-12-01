@@ -297,7 +297,7 @@ impl RemoteMcp {
         self.call(&kind, op).await
     }
     #[tool(
-        description = "List, read or close retained commands. Read returns only output after stdout_cursor/stderr_cursor and the cursors needed to continue. Use wait_secs=10 while monitoring; a running job with no new output returns a short status."
+        description = "List, read or close retained commands. Read returns only output after stdout_cursor/stderr_cursor and the cursors needed to continue. Use wait_secs=10 while monitoring; a running job with no new output returns a short status. Close terminates the retained command's remote process group and reports the verified state; a job that already finished keeps its exit status."
     )]
     async fn job(
         &self,

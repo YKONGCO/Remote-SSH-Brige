@@ -376,6 +376,37 @@ fn close_capabilities(state: &AppState, server_ids: &[String]) {
     }
 }
 
+/// Compensation rollback for credential saving: restore the previous keyring
+/// secret (or remove the newly written one) after a persistence failure.
+/// Returns a description of any restoration error; it is logged internally and
+/// surfaced to the caller. No cross-storage transaction is attempted.
+fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
+    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            return Some(message);
+        }
+    };
+    let restored = match previous_secret {
+        Some(password) => entry.set_password(password),
+        None => match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    match restored {
+        Ok(()) => None,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            Some(message)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,36 +491,5 @@ mod tests {
         changed.enabled = false;
         guard.state.save_server(changed, None).unwrap();
         assert!(!target_route.is_current());
-    }
-}
-
-/// Compensation rollback for credential saving: restore the previous keyring
-/// secret (or remove the newly written one) after a persistence failure.
-/// Returns a description of any restoration error; it is logged internally and
-/// surfaced to the caller. No cross-storage transaction is attempted.
-fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
-    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
-        Ok(entry) => entry,
-        Err(error) => {
-            let message = format!("Cannot restore previous credential: {error:#}");
-            eprintln!("{message}");
-            return Some(message);
-        }
-    };
-    let restored = match previous_secret {
-        Some(password) => entry.set_password(password),
-        None => match entry.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error),
-        },
-    };
-    match restored {
-        Ok(()) => None,
-        Err(error) => {
-            let message = format!("Cannot restore previous credential: {error:#}");
-            eprintln!("{message}");
-            Some(message)
-        }
     }
 }

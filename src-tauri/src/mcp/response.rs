@@ -13,21 +13,16 @@ fn text(body: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(body)])
 }
 
-fn report(body: String, notice: String, metadata: Value) -> CallToolResult {
-    let mut result = if body.is_empty() {
-        text(notice)
-    } else {
-        let mut result = text(body);
-        if !notice.is_empty() {
-            result.content.push(ContentBlock::text(notice));
-        }
-        result
-    };
-    if metadata
-        .as_object()
-        .is_some_and(|fields| !fields.is_empty())
-    {
-        result.structured_content = Some(metadata);
+/// Body tools report through the text channel only. A second structured
+/// channel made clients hide the actual body, so responses keep a single
+/// carrier while text tools stay verbatim and data tools stay compact JSON.
+fn report(body: String, notice: String) -> CallToolResult {
+    if body.is_empty() {
+        return text(notice);
+    }
+    let mut result = text(body);
+    if !notice.is_empty() {
+        result.content.push(ContentBlock::text(notice));
     }
     result
 }
@@ -64,7 +59,7 @@ pub fn success(op: &Operation, value: &Value) -> CallToolResult {
                 item["command"] = json!(bounded(field(job, "command"), 200));
                 item
             })}),
-            "close" => return text("Job closed."),
+            "close" => return job_close(value),
             _ => return command_output(value, false),
         },
         "read_file" => return read_file(value),
@@ -90,7 +85,6 @@ pub fn success(op: &Operation, value: &Value) -> CallToolResult {
                 return report(
                     page.to_string(),
                     format!("[More entries available. Use offset={offset} to continue.]"),
-                    json!({}),
                 );
             }
             page
@@ -155,6 +149,16 @@ fn tunnel(value: &Value) -> Value {
     item
 }
 
+fn job_close(value: &Value) -> CallToolResult {
+    if field(value, "status") != "exited" {
+        return text("Job closed.");
+    }
+    text(match value["exit_code"].as_i64() {
+        Some(code) => format!("Job already exited with code {code}."),
+        None => "Job already exited.".into(),
+    })
+}
+
 fn read_file(value: &Value) -> CallToolResult {
     let body = field(value, "content");
     if value["has_more"] != true {
@@ -177,14 +181,7 @@ fn read_file(value: &Value) -> CallToolResult {
         "the scan budget prevents reading the next line. Use download_file for the full file."
             .into()
     };
-    report(
-        body.into(),
-        format!("[{range}{continuation}]"),
-        select(
-            value,
-            &["start_line", "end_line", "next_offset", "truncated_by"],
-        ),
-    )
+    report(body.into(), format!("[{range}{continuation}]"))
 }
 
 fn streams(value: &Value) -> String {
@@ -225,6 +222,17 @@ fn lost_notice(value: &Value, name: &str, readable: bool) -> Option<String> {
     Some(text)
 }
 
+fn more_cursors(value: &Value, parts: &mut Vec<String>) {
+    for name in ["stdout", "stderr"] {
+        if value[format!("{name}_has_more")] != true {
+            continue;
+        }
+        if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
+            parts.push(format!("{name}_cursor={cursor}"));
+        }
+    }
+}
+
 fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     let job_id = field(value, "job_id");
     if foreground && !job_id.is_empty() {
@@ -243,7 +251,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     let running = status == "running";
     let readable = !foreground;
     let more = value["stdout_has_more"] == true || value["stderr_has_more"] == true;
-    let mut metadata = json!({});
     let mut blocks = Vec::new();
     for name in ["stdout", "stderr"] {
         if let Some(notice) = lost_notice(value, name, readable) {
@@ -252,7 +259,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     }
     let mut status_parts = Vec::new();
     if running {
-        metadata["status"] = json!(status);
         status_parts.push(
             if value["closing"] == true {
                 "Closing"
@@ -275,7 +281,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
                 if advanced {
                     if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
                         status_parts.push(format!("{name}_cursor={cursor}"));
-                        metadata[format!("{name}_cursor")] = json!(cursor);
                     }
                 }
             }
@@ -288,27 +293,16 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             if code != 0 || !foreground {
                 status_parts.push(format!("Exited {code}"));
             }
-            if code != 0 {
-                metadata["exit_code"] = json!(code);
-            }
         } else {
             status_parts.push("Exited".into());
         }
         if more {
             status_parts.push("more output available".into());
             if readable {
-                for name in ["stdout", "stderr"] {
-                    if value[format!("{name}_has_more")] == true {
-                        if let Some(cursor) = value[format!("next_{name}_cursor")].as_u64() {
-                            status_parts.push(format!("{name}_cursor={cursor}"));
-                            metadata[format!("{name}_cursor")] = json!(cursor);
-                        }
-                    }
-                }
+                more_cursors(value, &mut status_parts);
             }
         }
     } else if !status.is_empty() {
-        metadata["status"] = json!(status);
         status_parts.push(
             if status == "disconnected" {
                 "Disconnected; execution outcome unknown. Inspect remote state before retrying"
@@ -319,6 +313,14 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             }
             .into(),
         );
+        // Buffered output may still be readable after the task stopped
+        // running; keep the drain cursor available in those states too.
+        if more {
+            status_parts.push("more output available".into());
+            if readable {
+                more_cursors(value, &mut status_parts);
+            }
+        }
     }
     if !status_parts.is_empty() {
         blocks.insert(0, status_parts.join("; "));
@@ -333,7 +335,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             body
         },
         notice_blocks(blocks),
-        metadata,
     )
 }
 
@@ -356,7 +357,6 @@ fn terminal_read(value: &Value) -> CallToolResult {
     let more = value["has_more"] == true;
     let lost = value["truncated"] == true;
     let mut parts = Vec::new();
-    let mut metadata = json!({});
     if lost {
         parts.push("Earlier terminal output lost".into());
     }
@@ -366,51 +366,33 @@ fn terminal_read(value: &Value) -> CallToolResult {
     if alive || more || lost {
         if let Some(cursor) = value["cursor"].as_u64() {
             parts.push(format!("cursor={cursor}"));
-            metadata["cursor"] = json!(cursor);
         }
     }
     let state = field(value, "state");
     if !alive || state == "closing" {
         parts.push(format!("Terminal {state}"));
-        metadata["state"] = json!(state);
     } else if body.is_empty() {
         parts.push("No new output".into());
     }
-    report(body.into(), notice(parts), metadata)
+    report(body.into(), notice(parts))
 }
 
 fn transfer_start(value: &Value) -> CallToolResult {
     if let Some(id) = value["transfer_id"].as_str() {
-        return report(
-            format!("Queued: {id}"),
-            String::new(),
-            json!({"transfer_id":id}),
-        );
+        return text(json!({ "transfer_id": id }).to_string());
     }
-    let mut counts = json!({});
-    let rejected = value["rejected"].as_u64().unwrap_or(0);
-    let skipped = value["skipped"].as_u64().unwrap_or(0);
-    let summary = format!(
-        "Queued {} files: {}",
-        value["queued"],
-        field(value, "group_id")
-    );
-    if rejected > 0 {
-        counts["rejected"] = json!(rejected);
-        counts["failures"] = failures(&value["tasks"]);
+    let mut summary = json!({"group_id":value["group_id"],"queued":value["queued"]});
+    let mut has_failures = false;
+    for key in ["rejected", "skipped"] {
+        if let Some(count) = value[key].as_u64().filter(|count| *count > 0) {
+            summary[key] = json!(count);
+            has_failures |= key == "rejected";
+        }
     }
-    if skipped > 0 {
-        counts["skipped"] = json!(skipped);
+    if has_failures {
+        summary["failures"] = failures(&value["tasks"]);
     }
-    report(
-        summary,
-        if rejected + skipped == 0 {
-            String::new()
-        } else {
-            counts.to_string()
-        },
-        select(value, &["group_id", "queued"]),
-    )
+    text(summary.to_string())
 }
 
 fn failures(tasks: &Value) -> Value {
@@ -589,6 +571,30 @@ fn error_text(error: &Value) -> String {
         lines.join("\n")
     };
     let mut result = format!("{code}: {}", bounded(&message, 4096));
+    if matches!(
+        code,
+        "SSH_ERROR"
+            | "SSH_CONNECT_FAILED"
+            | "SSH_CHANNEL_FAILED"
+            | "SSH_TIMEOUT"
+            | "SSH_JUMP_CONNECT_FAILED"
+            | "SSH_JUMP_FORWARD_FAILED"
+            | "SSH_JUMP_AUTH_FAILED"
+    ) {
+        // Connection failures are only actionable when the failing phase is
+        // visible: TCP, handshake (for example a missing banner) or auth.
+        let stage = details["stage"]
+            .as_str()
+            .or_else(|| error["stage"].as_str());
+        if let Some(stage) = stage.filter(|stage| {
+            matches!(
+                *stage,
+                "connection" | "handshake" | "authentication" | "forwarding" | "host_verification"
+            )
+        }) {
+            result.push_str(&format!("\nStage: {stage}"));
+        }
+    }
     if let Some(path) = details["failed_path"].as_str() {
         result.push_str(&format!("\nFailed path: {}", bounded(path, 1024)));
     }
@@ -596,7 +602,10 @@ fn error_text(error: &Value) -> String {
         result.push_str(&format!("\nRemoved entries: {removed}"));
     }
     if details["outcome_unknown"] == true || code == "COMMIT_STATUS_UNKNOWN" {
-        if !["outcome unknown", "outcome is unknown", "status is unknown"]
+        if details["terminated"] == false && !message.contains("termination could not be confirmed")
+        {
+            result.push_str("\nRemote termination could not be confirmed.");
+        } else if !["outcome unknown", "outcome is unknown", "status is unknown"]
             .iter()
             .any(|phrase| message.contains(phrase))
         {
@@ -605,6 +614,10 @@ fn error_text(error: &Value) -> String {
         if !message.contains("before retrying") {
             result.push_str("\nInspect remote state before retrying.");
         }
+    } else if details["terminated"] == true {
+        // The task was terminated, but its side effects before that point are
+        // not undone and must not be implied as such.
+        result.push_str("\nThe command was started and has been terminated.");
     } else if details["partial"] == true && !message.contains("before retrying") {
         result.push_str("\nInspect the target before retrying.");
     }
@@ -668,11 +681,9 @@ mod tests {
             }),
         );
         assert_eq!(blocks(&result), ["  ready\r\n"]);
-        assert!(result.structured_content.is_none());
         let result = present("exec", json!({"exit_code":2,"stderr":"missing\n"}));
         assert_eq!(blocks(&result), ["stderr:\nmissing\n", "[Exited 2]"]);
         assert_ne!(result.is_error, Some(true));
-        assert_eq!(result.structured_content, Some(json!({"exit_code":2})));
         assert_eq!(blocks(&present("exec", json!({"exit_code":0}))), ["OK"]);
         assert_eq!(
             blocks(&present("exec", json!({"stdout":"out","stderr":"warn"}))),
@@ -684,7 +695,6 @@ mod tests {
                 "stdout_truncated":true,"next_stdout_cursor":900}),
         );
         assert_eq!(blocks(&result), ["tail", "[Earlier stdout lost.]"]);
-        assert!(result.structured_content.is_none());
     }
 
     #[test]
@@ -697,7 +707,6 @@ mod tests {
             blocks(&result),
             ["Command still running: job_123.\nUse job.read with stdout_cursor=0, stderr_cursor=0, wait_secs=10."]
         );
-        assert!(result.structured_content.is_none());
         let result = present(
             "exec",
             json!({"job_id":"job_123","server_id":"server-1","status":"exited"}),
@@ -716,10 +725,6 @@ mod tests {
             false,
         );
         assert_eq!(blocks(&result), ["loading\n", "[Running; stdout_cursor=8]"]);
-        assert_eq!(
-            result.structured_content,
-            Some(json!({"status":"running","stdout_cursor":8}))
-        );
         assert_eq!(
             blocks(&command_output(
                 &json!({"status":"running","stdout_advanced":false,"stderr_advanced":false}),
@@ -741,10 +746,6 @@ mod tests {
                 "[Exited 1; more output available; stdout_cursor=400]"
             ]
         );
-        assert_eq!(
-            result.structured_content,
-            Some(json!({"exit_code":1,"stdout_cursor":400}))
-        );
         let result = command_output(
             &json!({
                 "stdout":"resumed", "status":"exited", "exit_code":0,
@@ -762,19 +763,42 @@ mod tests {
     }
 
     #[test]
-    fn job_close_returns_only_the_close_confirmation() {
+    fn job_reads_keep_buffered_output_reachable_after_the_task_stopped() {
+        let result = command_output(
+            &json!({
+                "stdout":"buffered", "status":"closed",
+                "stdout_has_more":true, "next_stdout_cursor":8,
+                "stderr_has_more":true, "next_stderr_cursor":4
+            }),
+            false,
+        );
+        assert_eq!(
+            blocks(&result),
+            [
+                "buffered",
+                "[Job closed; more output available; stdout_cursor=8; stderr_cursor=4]"
+            ]
+        );
+    }
+
+    #[test]
+    fn job_close_reports_the_actual_state_instead_of_a_fixed_confirmation() {
         let op = Operation {
             kind: "job".into(),
             job_action: "close".into(),
             job_id: "job_1".into(),
             ..Default::default()
         };
-        let result = success(
+        let closed = success(
             &op,
             &json!({"job_id":"job_1","status":"closed","closed":true}),
         );
-        assert_eq!(blocks(&result), ["Job closed."]);
-        assert!(result.structured_content.is_none());
+        assert_eq!(blocks(&closed), ["Job closed."]);
+        let exited = success(
+            &op,
+            &json!({"job_id":"job_1","status":"exited","exit_code":7,"closed":true}),
+        );
+        assert_eq!(blocks(&exited), ["Job already exited with code 7."]);
     }
 
     #[test]
@@ -805,6 +829,36 @@ mod tests {
             "SSH_DISCONNECTED: Final exit status is unknown\nInspect remote state before retrying.",
             "partial output",
         ]);
+    }
+
+    #[test]
+    fn termination_results_are_reported_without_implying_a_clean_run() {
+        let op = Operation {
+            kind: "exec".into(),
+            ..Default::default()
+        };
+        let terminated = error::error_with_details(
+            "JOB_LIMIT",
+            "Cannot retain session: server already has 4 active jobs",
+            json!({"command_sent":true,"terminated":true,"outcome_unknown":false}),
+        );
+        assert_eq!(
+            blocks(&failure(&op, &terminated)),
+            [
+                "JOB_LIMIT: Cannot retain session: server already has 4 active jobs\nThe command was started and has been terminated."
+            ]
+        );
+        let unknown = error::error_with_details(
+            "JOB_LIMIT",
+            "Cannot retain session: server already has 4 active jobs",
+            json!({"command_sent":true,"terminated":false,"outcome_unknown":true}),
+        );
+        assert_eq!(
+            blocks(&failure(&op, &unknown)),
+            [
+                "JOB_LIMIT: Cannot retain session: server already has 4 active jobs\nRemote termination could not be confirmed.\nInspect remote state before retrying."
+            ]
+        );
     }
 
     #[test]
@@ -862,7 +916,7 @@ mod tests {
                 "[Exited 0; more output available; stdout_cursor=400]\n[Earlier stdout lost.\nContinuing from stdout_cursor=400.]"
             ]
         );
-        assert_eq!(job.structured_content, Some(json!({"stdout_cursor":400})));
+        assert_eq!(job.structured_content, None);
         let terminal = present(
             "terminal_read",
             json!({
@@ -882,7 +936,40 @@ mod tests {
                 "stdout":"tail", "cursor":95, "alive":false, "state":"closed"
             }),
         );
-        assert_eq!(terminal.structured_content, Some(json!({"state":"closed"})));
+        assert_eq!(terminal.structured_content, None);
+    }
+
+    #[test]
+    fn transfer_start_returns_compact_json_without_extra_fields() {
+        let single = present("upload_file", json!({"transfer_id":"transfer_123"}));
+        assert_eq!(blocks(&single), [r#"{"transfer_id":"transfer_123"}"#]);
+        let batch = present(
+            "download_file",
+            json!({
+                "group_id":"group_123","queued":5,"rejected":0,"skipped":0,"tasks":[]
+            }),
+        );
+        assert_eq!(blocks(&batch), [r#"{"group_id":"group_123","queued":5}"#]);
+        let partial = present(
+            "download_file",
+            json!({
+                "group_id":"group_123","queued":3,"rejected":1,"skipped":1,
+                "tasks":[
+                    {"status":"queued","remote_path":"/ok"},
+                    {"status":"failed","remote_path":"/data/example.txt","error":{
+                        "code":"NOT_FOUND","message":"Path not found"
+                    }}
+                ]
+            }),
+        );
+        let body: Value = serde_json::from_str(blocks(&partial)[0]).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "group_id":"group_123","queued":3,"rejected":1,"skipped":1,
+                "failures":[{"remote_path":"/data/example.txt","error":"NOT_FOUND: Path not found"}]
+            })
+        );
     }
 
     #[test]
