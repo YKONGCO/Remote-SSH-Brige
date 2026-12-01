@@ -395,9 +395,6 @@ fn open(
             )
         }
         terminals.insert(session_id.clone(), handle.clone());
-        // Creation and MCP stop are serialized by this map lock: the stop path
-        // cancels the request token before scanning, so either the scan sees
-        // this handle or this check sees the cancellation.
         if source == "mcp" && cancel.is_cancelled() {
             terminals.remove(&session_id);
             return Err(crate::error::error(

@@ -140,12 +140,10 @@ impl Drop for ActiveConnectionPermit {
     }
 }
 
-/// Number of live SSH connections currently holding an `ActiveConnectionPermit`.
 pub(crate) fn active_connection_count() -> usize {
     active_limiter().0.lock().unwrap().active
 }
 
-/// Global cap on live SSH connections.
 pub(crate) fn max_active_connections() -> usize {
     MAX_ACTIVE_CONNECTIONS
 }
@@ -158,9 +156,6 @@ fn active_full_error(limiter: &ActiveConnectionLimiter) -> anyhow::Error {
     )
 }
 
-/// Acquire a global live-connection permit. The wait shares `deadline` with the
-/// rest of connection establishment and honours the existing `cancelled`
-/// mechanism; connections in use are never disturbed.
 pub(crate) fn acquire_active_connection(
     deadline: Instant,
     cancelled: Option<&dyn Fn() -> bool>,
@@ -602,9 +597,6 @@ fn connect_route_inner(
 
         if is_jump || mode == TargetMode::Authenticated {
             verify_host_key(&session, server, is_jump, hop)?;
-            // The failed phase is recorded locally so an unreachable or
-            // throttled endpoint can be told apart from a provider that closes
-            // the connection before the banner.
             authenticate_session(&session, server, is_jump, hop, &mut stats).map_err(|error| {
                 if is_jump {
                     error

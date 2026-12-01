@@ -7,14 +7,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Cancellation token observed by one request for its whole lifetime.
-///
-/// The token is captured once when the request starts, so a request keeps
-/// observing the token it was admitted under. Stopping the MCP service
-/// replaces the shared slot with `None`; without this snapshot, in-flight
-/// requests would read the missing token as "not cancelled" and keep waiting.
-/// Desktop operations are not part of the MCP service lifecycle and are never
-/// cancelled through it.
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Option<CancellationToken>);
 
@@ -54,8 +46,6 @@ pub async fn execute_with_progress(
         let start = std::time::Instant::now();
         let result = state.transfers.operate(&state, &op, source).await;
         if source == "mcp" {
-            // Audit is recorded separately; an audit write failure must not
-            // override the real operation result.
             let server = state.server(&op.server_id);
             let audit_result = match &server {
                 Ok(server) => state.log(
@@ -99,10 +89,6 @@ pub async fn execute_with_progress(
                 validate_operation(&state, &live, &op, source)?;
                 return state.jobs.operate(&op, &progress);
             }
-            // One configuration snapshot: authorization, SSH path and the
-            // server object used by the operation are read once and reused for
-            // the whole task, so the permission decision and the connection
-            // target cannot come from different configurations.
             let (live, route) = state.route_and_server(&op.server_id)?;
             let settings = validate_operation(&state, &live, &op, source)?;
             if op.kind.starts_with("port_forward_") {
@@ -123,8 +109,6 @@ pub async fn execute_with_progress(
                             Some(&|| cancel.is_cancelled()),
                         )
                         .map_err(|error| crate::error::with_stage(error, "connection"))?;
-                    // Commit boundary: checked on the connection that is about
-                    // to be used, immediately before the file operation runs.
                     if let Err(error) = guard_commit(&state, &route, &cancel) {
                         lease.release(false);
                         return Err(error);
@@ -160,8 +144,6 @@ pub async fn execute_with_progress(
             }
         })();
         if source == "mcp" {
-            // Audit is recorded separately; an audit write failure must not
-            // override the real operation result.
             if let Err(error) = state.log(
                 &server,
                 source,
@@ -185,8 +167,6 @@ async fn execute_exec(
     start: std::time::Instant,
     cancel: Cancel,
 ) -> Result<Value> {
-    // Permission checks and SSH path resolution use one consistent server
-    // snapshot.
     let (server, route) = match state.route_and_server(&op.server_id) {
         Ok(pair) => pair,
         Err(error) => {
@@ -493,14 +473,6 @@ pub(crate) fn validate_operation(
     Ok(settings)
 }
 
-/// Emergency safety boundary before committing a remote action for an already
-/// authorized task.
-///
-/// Authorization is decided once, when the task is admitted, and is not
-/// re-evaluated here: ordinary permission or settings changes must not abort a
-/// task that was already approved. Only genuine safety events do — the server
-/// is gone or disabled, the SSH connection path changed (host, credentials,
-/// jump chain, trust fingerprint), or the task was cancelled.
 pub(crate) fn guard_commit(
     state: &AppState,
     route: &crate::ssh::ConnectionRoute,

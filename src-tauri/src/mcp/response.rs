@@ -13,9 +13,6 @@ fn text(body: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(body)])
 }
 
-/// Body tools report through the text channel only. A second structured
-/// channel made clients hide the actual body, so responses keep a single
-/// carrier while text tools stay verbatim and data tools stay compact JSON.
 fn report(body: String, notice: String) -> CallToolResult {
     if body.is_empty() {
         return text(notice);
@@ -313,8 +310,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             }
             .into(),
         );
-        // Buffered output may still be readable after the task stopped
-        // running; keep the drain cursor available in those states too.
         if more {
             status_parts.push("more output available".into());
             if readable {
@@ -581,8 +576,6 @@ fn error_text(error: &Value) -> String {
             | "SSH_JUMP_FORWARD_FAILED"
             | "SSH_JUMP_AUTH_FAILED"
     ) {
-        // Connection failures are only actionable when the failing phase is
-        // visible: TCP, handshake (for example a missing banner) or auth.
         let stage = details["stage"]
             .as_str()
             .or_else(|| error["stage"].as_str());
@@ -615,8 +608,6 @@ fn error_text(error: &Value) -> String {
             result.push_str("\nInspect remote state before retrying.");
         }
     } else if details["terminated"] == true {
-        // The task was terminated, but its side effects before that point are
-        // not undone and must not be implied as such.
         result.push_str("\nThe command was started and has been terminated.");
     } else if details["partial"] == true && !message.contains("before retrying") {
         result.push_str("\nInspect the target before retrying.");

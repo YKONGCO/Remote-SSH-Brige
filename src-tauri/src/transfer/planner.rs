@@ -307,7 +307,6 @@ pub async fn start(
     let result = start_inner(state.clone(), direction, request, options, source).await;
     if result.is_err() && source == "mcp" {
         if let Ok(server) = state.server(&op.server_id) {
-            // Audit write failure must not override the real operation result.
             if let Err(error) = state.log(&server, source, &op, &result, 0) {
                 eprintln!("Audit write failed for transfer start: {error:#}");
             }

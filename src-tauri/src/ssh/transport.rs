@@ -325,7 +325,6 @@ pub(crate) fn relay_channel(
         TcpStream::connect(address).context("Cannot connect to internal jump transport")?;
     let expected_peer = relay_socket.local_addr()?;
     listener.set_nonblocking(true)?;
-    // Share the overall connection time budget; honour cancellation.
     let accept_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
     let (session_socket, _) = loop {
         if cancelled.is_some_and(|cancel| cancel()) {

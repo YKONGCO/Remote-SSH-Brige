@@ -14,22 +14,14 @@ pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
 pub(crate) const MAX_JOBS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
-/// How long a close request waits for the worker's verified result. The worker
-/// itself spends a bounded time terminating the remote task group.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
 
-/// Result of a close request. Only the worker's own observation of the remote
-/// task may settle a job, so a close request never declares a task terminated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseState {
-    /// The managed remote task was terminated and confirmed.
     Closed,
-    /// The task had already ended on its own; exit state is preserved.
     Exited,
-    /// Close was requested and not yet settled.
     Pending,
-    /// The connection is gone or termination could not be verified.
     Unconfirmed,
 }
 
@@ -88,8 +80,6 @@ pub(crate) struct Data {
     pub(crate) finished: Option<Instant>,
     pub(crate) retained: bool,
 
-    /// Whether the remote command was actually submitted. A job that never
-    /// reached the remote host has no remote lifetime to manage.
     pub(crate) submitted: bool,
     pub(crate) hidden: bool,
     pub(crate) close: bool,
@@ -202,9 +192,6 @@ impl Job {
         self.changed.notify_all();
     }
 
-    /// Request termination and wait for the worker to report the verified
-    /// result. Keeping the decision here means close, emergency stop, timeout
-    /// fallback and application exit all share one state transition.
     pub(crate) fn close(&self) -> CloseState {
         {
             let mut d = self.data.lock().unwrap();
@@ -253,9 +240,6 @@ impl JobManager {
             let d = j.data.lock().unwrap();
             match d.finished {
                 Some(finished) => finished.elapsed() < RETENTION,
-                // A retained task keeps running; an abandoned hidden record
-                // that never settled is kept for the same window so it stays
-                // traceable before expiring.
                 None => d.retained || j.started.elapsed() < RETENTION,
             }
         });
@@ -275,8 +259,6 @@ impl JobManager {
         Ok(())
     }
 
-    /// Reserve a background-job slot (slot acquisition) without exposing the
-    /// job publicly yet. Conversion failure rolls back via `rollback_retain`.
     pub(crate) fn reserve_slot(&self, job: &Arc<Job>) -> Result<()> {
         let mut jobs = self.jobs.lock().unwrap();
         Self::prune(&mut jobs);
@@ -301,14 +283,10 @@ impl JobManager {
         Ok(())
     }
 
-    /// Expose the job publicly. Only called after slot acquisition, connection
-    /// role conversion and task-state update have all succeeded.
     pub(crate) fn publish(&self, job: &Arc<Job>) {
         job.data.lock().unwrap().hidden = false;
     }
 
-    /// Roll back a failed conversion: restore resource counts/flags but keep
-    /// the job tracked internally while it is still unfinished.
     pub(crate) fn rollback_retain(&self, job: &Arc<Job>) {
         let mut data = job.data.lock().unwrap();
         data.retained = false;
@@ -397,18 +375,11 @@ impl JobManager {
             );
         }
     }
-    /// Ask every tracked task to terminate and wait a bounded time for the
-    /// workers' verified results. Used when the application exits.
     pub fn close_all(&self) {
         let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
         Self::stop(&jobs, true);
     }
 
-    /// Emergency stop for one server: request termination only. The job state
-    /// is settled by the worker that verifies the remote task, so a disabled,
-    /// deleted or untrusted server never appears to have killed its commands
-    /// before that is actually confirmed. Termination keeps running in the
-    /// background; callers are not blocked on it.
     pub fn close_server(&self, server_id: &str) {
         let jobs: Vec<_> = self
             .jobs
@@ -461,9 +432,6 @@ impl JobManager {
 }
 impl Drop for JobManager {
     fn drop(&mut self) {
-        // Shutting the manager down only requests termination: the application
-        // shutdown path calls `close_all`, which waits a bounded time for the
-        // workers' verified results.
         let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
         Self::stop(&jobs, false);
     }

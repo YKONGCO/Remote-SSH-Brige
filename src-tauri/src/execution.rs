@@ -15,11 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Private directory holding per-task identity files on the remote host. The
-/// wrapper writes it and the termination script removes it; nothing is added
-/// to the command's own output.
 const TASK_DIR: &str = ".remotessh-bridge";
-/// Time the worker spends draining output after a confirmed termination.
 const DRAIN_AFTER_TERMINATION: Duration = Duration::from_millis(200);
 
 pub fn command_with_login_path(server: &Server, command: &str) -> String {
@@ -33,13 +29,6 @@ fn escape_single(value: &str) -> String {
     value.replace('\'', "'\\''")
 }
 
-/// Queue the command behind a small remote wrapper.
-///
-/// The wrapper runs the command in its own session/process group (when
-/// `setsid` exists) and records `pid starttime grouped` in a private file, so a
-/// later close can verify the identity before signalling it. The shell, PATH,
-/// working directory, environment, stdout, stderr and exit status of the user
-/// command are unchanged.
 fn wrapped_command(server: &Server, command: &str, token: &str) -> String {
     let inner = concat!(
         "p=$$; s=; ",
@@ -62,11 +51,6 @@ fn wrapped_command(server: &Server, command: &str, token: &str) -> String {
     )
 }
 
-/// Terminate only the task recorded for `token`.
-///
-/// Exit status: 0 terminated, 3 no longer running, 4 identity mismatch,
-/// 5 still alive after SIGKILL. A refusal (4) is deliberate: a reused pid must
-/// never be signalled.
 fn terminate_script(token: &str) -> String {
     format!(
         "d=\"${{TMPDIR:-/tmp}}/{TASK_DIR}\"; [ -O \"$d\" ] 2>/dev/null || d=\"$HOME/{TASK_DIR}\"; f=\"$d/{token}\"; \
@@ -88,17 +72,12 @@ fn terminate_script(token: &str) -> String {
 }
 
 enum Termination {
-    /// The managed task group was signalled and is gone.
     Terminated,
-    /// The task had already ended; its exit status can still be read.
     AlreadyGone,
-    /// The identity could not be verified or the connection failed.
     Unconfirmed(String),
 }
 
 fn terminate_remote(session: &mut ssh2::Session, token: &str) -> Termination {
-    // The control channel needs blocking I/O; the worker restores the
-    // non-blocking mode used for stream polling afterwards.
     session.set_blocking(true);
     let outcome = run_terminate(session, token);
     session.set_blocking(false);
@@ -145,10 +124,6 @@ enum Outcome {
     Unknown(String),
 }
 
-/// Owns the connection and channel of a submitted command. It is responsible
-/// for ending the remote task, reading its final output and releasing the
-/// lease; dropping it without `run` (thread creation failure) still closes the
-/// channel and records that termination could not be confirmed.
 struct JobWorker {
     job: Arc<Job>,
     channel: Option<ssh2::Channel>,
@@ -176,9 +151,6 @@ impl JobWorker {
 
     fn work(&mut self) -> Outcome {
         let mut bytes = [0; 8192];
-        // Termination is attempted a bounded number of times: a missing
-        // identity file is also what a just-finished task looks like, and a
-        // close request must not turn into a remote command loop.
         let mut close_attempts = 0;
         loop {
             let closing = self.job.data.lock().unwrap().close;
@@ -232,7 +204,6 @@ impl JobWorker {
         }
     }
 
-    /// Read whatever is available; `true` means the remote side reached EOF.
     fn pump(&mut self, bytes: &mut [u8]) -> std::io::Result<bool> {
         let Some(channel) = self.channel.as_mut() else {
             return Ok(true);
@@ -287,16 +258,12 @@ impl JobWorker {
     ) {
         self.healthy = healthy;
         self.job.finish(status, code, error);
-        // Hold the lease until the foreground handler records its decision, so
-        // a retained job keeps its connection and a released one is not
-        // recycled while the request is still finishing.
         let mut data = self.job.data.lock().unwrap();
         while !data.decided {
             data = self.job.changed.wait(data).unwrap();
         }
         let retained = data.retained;
         drop(data);
-        // A task that ended without a verified result stays traceable.
         if retained || !matches!(status, "exited" | "closed") {
             audit_final(
                 self.state.clone(),
@@ -426,9 +393,6 @@ pub(crate) fn execute(
     let job = Arc::new(execution);
 
     job.data.lock().unwrap().hidden = true;
-    // Register before any connection work: an emergency stop (server disable,
-    // delete, trust revocation) can then find and close this task instead of
-    // racing a command that is already being submitted.
     state.jobs.register(&job);
 
     struct Foreground(Arc<Job>, Arc<AppState>);
@@ -440,9 +404,6 @@ pub(crate) fn execute(
             if !retained {
                 data.close = true;
             }
-            // Keep the record while a submitted command has not reached a
-            // verified end: dropping it would hide a task that may still be
-            // running on the remote host.
             let settled = matches!(data.status, "exited" | "closed");
             let tracked = retained || (data.submitted && !settled);
             self.0.changed.notify_all();
@@ -455,18 +416,11 @@ pub(crate) fn execute(
     let _foreground = Foreground(job.clone(), state.clone());
 
     let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
-    // Synchronization boundary: re-confirm that the server is still enabled,
-    // the SSH path unchanged and the task not cancelled before committing.
     crate::operation::guard_commit(state, route, cancel)?;
     let reused = lease.reused();
     let handoff = lease.handle();
 
     {
-        // Commit boundary: the close/cancel state is re-read on the live job
-        // immediately before submission. The job state lock is not held across
-        // the blocking SSH call; if an emergency stop lands between this check
-        // and the submission, the worker terminates the managed remote task and
-        // the command is never reported as cleanly cancelled.
         let data = job.data.lock().unwrap();
         anyhow::ensure!(
             !data.close,
@@ -514,9 +468,6 @@ pub(crate) fn execute(
         .name("ssh-exec".into())
         .spawn(move || worker.run())
         .map_err(|error| {
-            // The closure is dropped without running, so the job is finished as
-            // unconfirmed and the channel is closed instead of losing the
-            // management path of an already submitted command.
             error_with_details(
                 "SSH_WORKER_FAILED",
                 "Command was sent but its worker could not start; remote termination was not attempted",
@@ -577,8 +528,6 @@ pub(crate) fn execute(
         }
         drop(data);
         if closing {
-            // Emergency stop or an earlier close request: wait for the worker's
-            // verified result instead of reporting a state we have not observed.
             let (message, unknown) = match job.close() {
                 CloseState::Closed => ("Command was terminated before it completed", false),
                 CloseState::Exited => ("Command finished before cancellation was applied", false),
@@ -600,12 +549,6 @@ pub(crate) fn execute(
                 "Command timed out; missing job permission prevents retention",
             ))
         } else {
-            // Ordering (must all succeed before the job is exposed):
-            //   1. acquire the background slot,
-            //   2. convert the connection role,
-            //   3. update task state,
-            //   4. publish. Conversion failure rolls back counts and keeps
-            //      the unfinished task tracked internally.
             match state.jobs.reserve_slot(&job) {
                 Err(_) => Some((
                     "JOB_LIMIT",
@@ -626,8 +569,6 @@ pub(crate) fn execute(
             }
         };
         if let Some((code, reason)) = failure {
-            // The command already ran: the same termination path decides
-            // whether the remote task is really gone.
             let confirmed = matches!(job.close(), CloseState::Closed | CloseState::Exited);
             let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
             value["command_sent"] = json!(true);
@@ -727,8 +668,6 @@ mod remote_task_tests {
             escape_single(&command_with_login_path(&server, command))
         )));
         assert!(wrapped.contains("\"$d/job_1\""));
-        // The wrapper records the task identity before running the command and
-        // removes it afterwards, without touching the command's own streams.
         assert!(wrapped.contains("rm -f \"$0\""));
         assert!(wrapped.contains("printf \"%s %s %s"));
     }

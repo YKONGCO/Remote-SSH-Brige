@@ -128,8 +128,6 @@ impl SessionHandle {
             return false;
         }
         let mut state = self.core.pool.state.lock().unwrap();
-        // The background-job limit cannot be bypassed by connection reuse:
-        // refuse the conversion without mutating any resource counts.
         if state.foreground == 0 || state.jobs >= MAX_JOBS {
             return false;
         }
@@ -239,9 +237,6 @@ pub struct SessionPool {
 }
 
 impl SessionPool {
-    /// Acquire a global live-connection permit. When global capacity is
-    /// insufficient, reclaim the least-recently-used idle connection first;
-    /// connections currently in use are never affected.
     pub(crate) fn acquire_permit(
         &self,
         deadline: Instant,
@@ -257,8 +252,6 @@ impl SessionPool {
         crate::ssh::acquire_active_connection(deadline, cancelled)
     }
 
-    /// Evict the single least-recently-used idle connection (by `since`),
-    /// returning whether one was reclaimed. Only idle connections are touched.
     fn evict_lru_idle(&self) -> bool {
         let pools: Vec<_> = self.pools.lock().unwrap().values().cloned().collect();
         let mut chosen: Option<Arc<Pool>> = None;
@@ -379,10 +372,6 @@ impl SessionPool {
                 prune_idle(&mut state, &signature, purpose, io_timeout_secs);
                 let role = role_for(purpose);
 
-                // Concurrency order (must not be bypassed by connection reuse):
-                //   1. reject when the active-task concurrency limit is reached,
-                //   2. otherwise reuse a matching idle connection,
-                //   3. otherwise create a new connection only if capacity allows.
                 if active_over_limit(&state, purpose, settings) {
                     Step::Wait
                 } else if let Some((session, permit)) =
@@ -756,9 +745,6 @@ fn transfer_limit(settings: &RuntimeSettings) -> usize {
         .clamp(2, 10)
 }
 
-/// Active-task concurrency limit, checked before any connection reuse so it
-/// cannot be bypassed by an idle session. Connection reuse does not consume a
-/// new slot, but it still counts toward the active-task total.
 fn active_over_limit(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
     match purpose {
         Purpose::Command => state.foreground + state.connecting >= MAX_FOREGROUND,
@@ -772,8 +758,6 @@ fn active_over_limit(state: &PoolState, purpose: Purpose, settings: &RuntimeSett
     }
 }
 
-/// Whether a brand-new connection may be created. Evaluated only after no
-/// matching idle connection is available.
 fn creation_allowed(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
     match purpose {
         Purpose::Command => {
@@ -845,16 +829,10 @@ fn connect_with_retry(
                 if cancelled.is_some_and(|cancel| cancel()) {
                     return Err(SessionPool::cancelled_error());
                 }
-                // Retry is safe only before any remote operation is committed
-                // (this is connection establishment) and only for retryable
-                // errors; the retry shares the same overall time budget.
                 if attempt >= retries
                     || !crate::error::retryable(&error)
                     || Instant::now() >= deadline
                 {
-                    // Connection diagnostics stay local: attempt count, elapsed
-                    // time and the failing phase are reported once, with the
-                    // error, instead of on every command.
                     let attempts = attempt + 1;
                     let elapsed = started.elapsed().as_millis() as u64;
                     eprintln!(
@@ -875,7 +853,6 @@ fn connect_with_retry(
                     .unwrap_or(0);
                 let sleep = Duration::from_millis(base + jitter)
                     .min(deadline.saturating_duration_since(Instant::now()));
-                // Cancellable backoff sharing the overall time budget.
                 let sleep_until = Instant::now() + sleep;
                 while Instant::now() < sleep_until {
                     if cancelled.is_some_and(|cancel| cancel()) {

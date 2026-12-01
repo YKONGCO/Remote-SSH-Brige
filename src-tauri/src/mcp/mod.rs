@@ -445,7 +445,6 @@ impl RemoteMcp {
             kind: kind.into(),
             ..Default::default()
         };
-        // Audit write failure must not override the real operation result.
         if let Err(error) = self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
             eprintln!("Audit log write failed: {error:#}");
         }
@@ -680,9 +679,6 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
 }
 pub async fn stop(state: Arc<AppState>) -> Result<()> {
     let _guard = state.service_lock.lock().await;
-    // Keep the cancelled token in place instead of replacing it with `None`:
-    // in-flight requests that observe the shared slot must still see the
-    // cancellation rather than a missing token.
     if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }

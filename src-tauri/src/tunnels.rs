@@ -262,9 +262,6 @@ pub(crate) fn operate(
     let worker_route = route.clone();
     let worker_settings = settings.clone();
     entries.insert(id.clone(), tunnel.clone());
-    // Creation and MCP stop are serialized by this map lock: the stop path
-    // cancels the request token before scanning, so either the scan sees this
-    // tunnel or this check sees the cancellation.
     if source == "mcp" && cancel.is_cancelled() {
         entries.remove(&id);
         drop(entries);

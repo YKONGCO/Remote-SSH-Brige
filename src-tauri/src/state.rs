@@ -107,15 +107,6 @@ impl AppState {
         crate::config::route_impact(self, server_id)
     }
 
-    /// Close every SSH-backed capability of a server: idle connections,
-    /// tunnels, terminals, running jobs and pending transfers.
-    ///
-    /// Used when a server is disabled, deleted or loses host trust. Ordinary
-    /// configuration and permission changes do not call this: admitted tasks
-    /// keep running on the connection they were authorized with. Running jobs
-    /// only receive a termination request here; their state is settled by the
-    /// worker that verifies the remote task, so a disabled server never looks
-    /// like it killed its commands before that is confirmed.
     pub(crate) fn disconnect_server(&self, server_id: &str) {
         self.sessions.remove(server_id);
         self.tunnels.stop_server(server_id);
