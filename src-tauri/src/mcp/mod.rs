@@ -525,7 +525,7 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Use nohup or tmux with redirected standard streams and track the PID or session name for persistent remote tasks. Closing a job releases its SSH session and does not guarantee remote process termination. Inspect remote state before retrying an unknown outcome.")
+        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Use exec for short-lived commands and job for temporary long-running commands that need live output. For training, experiments and persistent services use nohup, tmux or another native remote background mechanism with redirected standard streams and track the PID or session name. Closing a job releases its SSH session and does not guarantee remote process termination. Inspect remote state before retrying an unknown outcome.")
     }
 }
 async fn authorize(

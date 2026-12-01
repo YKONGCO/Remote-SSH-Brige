@@ -597,11 +597,18 @@ fn error_text(error: &Value) -> String {
     if details["channel_closed"] == true {
         result.push_str("\nSSH execution session closed. Remote process may still be running.");
     }
+    if code == "JOB_CLOSE_PENDING" {
+        if let Some(job_id) = details["job_id"].as_str() {
+            result.push_str(&format!("\nJob ID: {job_id}"));
+        }
+    }
     if details["outcome_unknown"] == true || code == "COMMIT_STATUS_UNKNOWN" {
-        if !["outcome unknown", "outcome is unknown", "status is unknown"]
-            .iter()
-            .any(|phrase| message.contains(phrase))
-        {
+        let described = message.contains("may still be running")
+            || details["channel_closed"] == true
+            || ["outcome unknown", "outcome is unknown", "status is unknown"]
+                .iter()
+                .any(|phrase| message.contains(phrase));
+        if !described {
             result.push_str("\nOutcome unknown.");
         }
         if let Some(job_id) = details["job_id"].as_str() {
@@ -842,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             blocks(&failure(&op, &error)),
-            ["EXEC_TIMEOUT: Command exceeded the wait; session retention is disabled\nSSH execution session closed. Remote process may still be running.\nOutcome unknown.\nInspect remote state before retrying."]
+            ["EXEC_TIMEOUT: Command exceeded the wait; session retention is disabled\nSSH execution session closed. Remote process may still be running.\nInspect remote state before retrying."]
         );
     }
 

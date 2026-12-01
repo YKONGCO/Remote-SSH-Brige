@@ -54,17 +54,6 @@ impl JobWorker {
         let mut bytes = [0; 8192];
         loop {
             let closing = self.job.data.lock().unwrap().close;
-            if closing {
-                if let Some(channel) = self.channel.as_mut() {
-                    let _ = channel.close();
-                }
-                if let Some(lease) = self.lease.as_mut() {
-                    let _ = lease
-                        .session()
-                        .disconnect(None, "Execution session closed", None);
-                }
-                return Outcome::Closed;
-            }
             match self.pump(&mut bytes) {
                 Ok(false) => {}
                 Ok(true) => {
@@ -92,6 +81,18 @@ impl JobWorker {
                     }
                 }
                 Err(error) => return Outcome::Unknown(error.to_string()),
+            }
+            if closing {
+                let _ = self.pump(&mut bytes);
+                if let Some(channel) = self.channel.as_mut() {
+                    let _ = channel.close();
+                }
+                if let Some(lease) = self.lease.as_mut() {
+                    let _ = lease
+                        .session()
+                        .disconnect(None, "Execution session closed", None);
+                }
+                return Outcome::Closed;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
