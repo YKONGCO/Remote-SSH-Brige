@@ -21,8 +21,7 @@ pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
 pub(crate) enum CloseState {
     Closed,
     Exited,
-    Pending,
-    Unconfirmed,
+    Unknown,
 }
 
 #[derive(Default)]
@@ -213,8 +212,7 @@ impl Job {
         match d.status {
             "closed" => CloseState::Closed,
             "exited" => CloseState::Exited,
-            "running" => CloseState::Pending,
-            _ => CloseState::Unconfirmed,
+            _ => CloseState::Unknown,
         }
     }
 }
@@ -342,17 +340,14 @@ impl JobManager {
                 CloseState::Closed => Ok(json!({"job_id":job.id,"status":"closed","closed":true})),
                 CloseState::Exited => {
                     let exit_code = job.data.lock().unwrap().exit_code;
-                    Ok(json!({"job_id":job.id,"status":"exited","exit_code":exit_code,"closed":true}))
+                    Ok(
+                        json!({"job_id":job.id,"status":"exited","exit_code":exit_code,"closed":true}),
+                    )
                 }
-                CloseState::Pending => Err(error_with_details(
+                CloseState::Unknown => Err(error_with_details(
                     "JOB_CLOSE_PENDING",
                     "Close not yet confirmed.\nUse job.read to check the final state.",
-                    json!({"job_id":job.id,"status":"running","close_pending":true}),
-                )),
-                CloseState::Unconfirmed => Err(error_with_details(
-                    "SSH_DISCONNECTED",
-                    "Remote termination could not be confirmed.\nInspect remote state before retrying.",
-                    json!({"job_id":job.id,"status":"disconnected","closed":false,"terminated":false,"outcome_unknown":true}),
+                    json!({"job_id":job.id,"status":job.data.lock().unwrap().status,"close_pending":true}),
                 )),
             };
         }
@@ -723,18 +718,14 @@ mod tests {
     }
 
     #[test]
-    fn close_of_an_unconfirmed_termination_is_reported_as_unknown() {
+    fn close_that_is_not_confirmed_reports_the_pending_state() {
         let manager = JobManager::default();
         let job = Arc::new(Job::new("server"));
         manager.retain(&job).unwrap();
         let worker = job.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            worker.finish(
-                "disconnected",
-                None,
-                Some("Remote termination could not be confirmed".into()),
-            );
+            worker.finish("disconnected", None, Some("SSH channel is gone".into()));
         });
         let error = manager
             .operate(
@@ -748,11 +739,11 @@ mod tests {
             )
             .unwrap_err();
         thread.join().unwrap();
-        assert_eq!(crate::error::error_code(&error), "SSH_DISCONNECTED");
+        assert_eq!(crate::error::error_code(&error), "JOB_CLOSE_PENDING");
     }
 
     #[test]
-    fn emergency_stop_only_requests_termination() {
+    fn emergency_stop_only_requests_the_close() {
         let manager = JobManager::default();
         let job = Arc::new(Job::new("server"));
         manager.retain(&job).unwrap();

@@ -297,7 +297,7 @@ impl RemoteMcp {
         self.call(&kind, op).await
     }
     #[tool(
-        description = "List, read or close retained commands. Read returns only output after stdout_cursor/stderr_cursor and the cursors needed to continue. Use wait_secs=10 while monitoring; a running job with no new output returns a short status. Close terminates the retained command's remote process group and reports the verified state; a job that already finished keeps its exit status."
+        description = "List, read or close retained commands. Read returns only output after stdout_cursor/stderr_cursor and the cursors needed to continue. Use wait_secs=10 while monitoring; a running job with no new output returns a short status. Close releases the job's SSH channel and buffers; it stops collecting output but does not guarantee the remote process stopped. A job that already finished keeps its exit status."
     )]
     async fn job(
         &self,
@@ -525,7 +525,7 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Inspect remote state before retrying an unknown outcome.")
+        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Use exec for short-lived commands and job for temporary long-running commands that need live output. For training, experiments and persistent services use nohup, tmux or another native remote background mechanism, redirect output to log files and track the process PID. Closing a job releases its SSH channel but does not guarantee remote process termination. Inspect remote process state before retrying a command with an unknown outcome.")
     }
 }
 async fn authorize(

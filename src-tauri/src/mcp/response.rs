@@ -148,7 +148,7 @@ fn tunnel(value: &Value) -> Value {
 
 fn job_close(value: &Value) -> CallToolResult {
     if field(value, "status") != "exited" {
-        return text("Job closed.");
+        return text("Job channel closed. Remote process may still be running.");
     }
     text(match value["exit_code"].as_i64() {
         Some(code) => format!("Job already exited with code {code}."),
@@ -595,20 +595,16 @@ fn error_text(error: &Value) -> String {
         result.push_str(&format!("\nRemoved entries: {removed}"));
     }
     if details["outcome_unknown"] == true || code == "COMMIT_STATUS_UNKNOWN" {
-        if details["terminated"] == false && !message.contains("termination could not be confirmed")
-        {
-            result.push_str("\nRemote termination could not be confirmed.");
-        } else if !["outcome unknown", "outcome is unknown", "status is unknown"]
-            .iter()
-            .any(|phrase| message.contains(phrase))
-        {
+        let described = message.contains("may still be running")
+            || ["outcome unknown", "outcome is unknown", "status is unknown"]
+                .iter()
+                .any(|phrase| message.contains(phrase));
+        if !described {
             result.push_str("\nOutcome unknown.");
         }
         if !message.contains("before retrying") {
             result.push_str("\nInspect remote state before retrying.");
         }
-    } else if details["terminated"] == true {
-        result.push_str("\nThe command was started and has been terminated.");
     } else if details["partial"] == true && !message.contains("before retrying") {
         result.push_str("\nInspect the target before retrying.");
     }
@@ -784,7 +780,10 @@ mod tests {
             &op,
             &json!({"job_id":"job_1","status":"closed","closed":true}),
         );
-        assert_eq!(blocks(&closed), ["Job closed."]);
+        assert_eq!(
+            blocks(&closed),
+            ["Job channel closed. Remote process may still be running."]
+        );
         let exited = success(
             &op,
             &json!({"job_id":"job_1","status":"exited","exit_code":7,"closed":true}),
@@ -823,31 +822,20 @@ mod tests {
     }
 
     #[test]
-    fn termination_results_are_reported_without_implying_a_clean_run() {
+    fn a_started_command_is_reported_as_possibly_still_running() {
         let op = Operation {
             kind: "exec".into(),
             ..Default::default()
         };
-        let terminated = error::error_with_details(
-            "JOB_LIMIT",
-            "Cannot retain session: server already has 4 active jobs",
-            json!({"command_sent":true,"terminated":true,"outcome_unknown":false}),
-        );
-        assert_eq!(
-            blocks(&failure(&op, &terminated)),
-            [
-                "JOB_LIMIT: Cannot retain session: server already has 4 active jobs\nThe command was started and has been terminated."
-            ]
-        );
         let unknown = error::error_with_details(
             "JOB_LIMIT",
-            "Cannot retain session: server already has 4 active jobs",
-            json!({"command_sent":true,"terminated":false,"outcome_unknown":true}),
+            "Cannot retain session: server already has 4 active jobs. The command was sent and may still be running remotely",
+            json!({"command_sent":true,"outcome_unknown":true}),
         );
         assert_eq!(
             blocks(&failure(&op, &unknown)),
             [
-                "JOB_LIMIT: Cannot retain session: server already has 4 active jobs\nRemote termination could not be confirmed.\nInspect remote state before retrying."
+                "JOB_LIMIT: Cannot retain session: server already has 4 active jobs. The command was sent and may still be running remotely\nInspect remote state before retrying."
             ]
         );
     }
