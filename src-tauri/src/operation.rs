@@ -32,7 +32,7 @@ pub async fn execute_with_progress(
     state: Arc<AppState>,
     mut op: Operation,
     source: &'static str,
-    progress: crate::jobs::Progress,
+    progress: crate::exec_sessions::Progress,
 ) -> Result<Value> {
     let cancel = Cancel::observe(&state, source);
     if op.kind == "port_forward_open" {
@@ -84,10 +84,10 @@ pub async fn execute_with_progress(
                 None
             };
             let _guard = file_lock.as_ref().map(|lock| lock.lock().unwrap());
-            if op.kind == "job" {
+            if op.kind == "exec_session" {
                 let live = state.server(&op.server_id)?;
                 validate_operation(&state, &live, &op, source)?;
-                return state.jobs.operate(&op, &progress);
+                return state.exec_sessions.operate(&op, &progress);
             }
             let (live, route) = state.route_and_server(&op.server_id)?;
             let settings = validate_operation(&state, &live, &op, source)?;
@@ -163,7 +163,7 @@ async fn execute_exec(
     state: Arc<AppState>,
     op: Operation,
     source: &'static str,
-    progress: crate::jobs::Progress,
+    progress: crate::exec_sessions::Progress,
     start: std::time::Instant,
     cancel: Cancel,
 ) -> Result<Value> {
@@ -240,7 +240,7 @@ async fn execute_exec(
                             "matched_rules": assessment.matched_rules,
                             "uncertain": assessment.uncertain,
                             "next_tool": "exec_approved",
-                            "next_action": "Call exec_approved with the same server_id, command and timeout_secs",
+                            "next_action": "Call exec_approved with the same server_id, command and wait_secs",
                             "command_sent": false,
                             "outcome_unknown": false,
                         }),
@@ -331,7 +331,7 @@ async fn execute_exec(
         let handed_off = result
             .as_ref()
             .ok()
-            .is_some_and(|value| value.get("job_id").is_some());
+            .is_some_and(|value| value.get("session_id").is_some());
         if source == "mcp" && !handed_off {
             if let Err(error) = state.log(
                 &server,
@@ -426,8 +426,8 @@ pub(crate) fn validate_operation(
         }
         if op.kind == "exec" {
             anyhow::ensure!(
-                !op.command.trim().is_empty() && op.timeout_secs <= 300,
-                "INVALID_ARGUMENT: command is required; timeout_secs must be 0-300"
+                !op.command.trim().is_empty() && op.wait_secs <= 300,
+                "INVALID_ARGUMENT: command is required; wait_secs must be 0-300"
             );
         }
         if matches!(op.kind.as_str(), "terminal_open" | "terminal_resize") {
@@ -456,14 +456,15 @@ pub(crate) fn validate_operation(
             && op.session_id.len() <= 128,
         "Operation arguments exceed size limits"
     );
-    if op.kind == "job" {
+    if op.kind == "exec_session" {
         anyhow::ensure!(
-            matches!(op.job_action.as_str(), "list" | "read" | "close") && op.wait_secs <= 30,
-            "INVALID_ARGUMENT: job action must be list/read/close; wait_secs must be 0-30"
+            matches!(op.session_action.as_str(), "list" | "read" | "close") && op.wait_secs <= 30,
+            "INVALID_ARGUMENT: exec_session action must be list/read/close; wait_secs must be 0-30"
         );
         anyhow::ensure!(
-            op.job_action == "list" || (!op.job_id.is_empty() && op.job_id.len() <= 128),
-            "INVALID_ARGUMENT: job_id is required (max 128 bytes)"
+            op.session_action == "list"
+                || (!op.session_id.is_empty() && op.session_id.len() <= 128),
+            "INVALID_ARGUMENT: session_id is required (max 128 bytes)"
         );
     }
     let settings = state.settings.lock().unwrap().clone();

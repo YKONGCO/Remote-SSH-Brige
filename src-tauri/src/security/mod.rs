@@ -86,7 +86,7 @@ pub struct ApprovalView {
     pub server_sha256: String,
 
     pub revision_value: u64,
-    pub timeout_secs: u64,
+    pub wait_secs: u64,
     pub created_at: String,
     pub expires_at: String,
 }
@@ -189,7 +189,7 @@ impl ApprovalQueue {
         let digest = sha256_hex(
             format!(
                 "{}\0{}\0{}\0{}\0{}\0{}",
-                server.id, server_sha256, op.command, op.timeout_secs, source, revision_value
+                server.id, server_sha256, op.command, op.wait_secs, source, revision_value
             )
             .as_bytes(),
         );
@@ -211,7 +211,7 @@ impl ApprovalQueue {
             command_sha256: sha256_hex(op.command.as_bytes()),
             server_sha256,
             revision_value,
-            timeout_secs: op.timeout_secs,
+            wait_secs: op.wait_secs,
             created_at: chrono::Utc::now().to_rfc3339(),
             expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
                 .to_rfc3339(),

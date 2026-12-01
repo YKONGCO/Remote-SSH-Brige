@@ -110,7 +110,7 @@ into_op!(ReadArgs, a, {path: a.path, file_request: Some(FileRequest::Read {offse
 into_op!(ListArgs, a, {path:a.path, file_request: Some(FileRequest::List {offset:a.offset.unwrap_or(0),limit:a.limit.unwrap_or(200)})});
 into_op!(WriteArgs, a, {path:a.path, content:a.content, file_request:Some(FileRequest::Write {mode:a.mode.unwrap_or_default(),create_parents:a.create_parents.unwrap_or(false)})});
 into_op!(EditArgs, a, {path:a.path, file_request:Some(FileRequest::Edit {edits:a.edits})});
-into_op!(ExecArgs, a, {command:a.command, timeout_secs:a.wait_secs.or(a.timeout_secs).unwrap_or(0)});
+into_op!(ExecArgs, a, {command:a.command, wait_secs:a.wait_secs.or(a.timeout_secs).unwrap_or(0)});
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -215,7 +215,7 @@ into_op!(RemoveArgs, a, {path:a.path, file_request:Some(FileRequest::Remove {rec
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(extend("type" = "object"))]
-pub enum JobArgs {
+pub enum ExecSessionArgs {
     List {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
@@ -225,7 +225,7 @@ pub enum JobArgs {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
         #[schemars(length(min = 1, max = 128))]
-        job_id: String,
+        session_id: String,
 
         stdout_cursor: Option<u64>,
 
@@ -239,35 +239,38 @@ pub enum JobArgs {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
         #[schemars(length(min = 1, max = 128))]
-        job_id: String,
+        session_id: String,
     },
 }
-impl From<JobArgs> for Operation {
-    fn from(args: JobArgs) -> Self {
+impl From<ExecSessionArgs> for Operation {
+    fn from(args: ExecSessionArgs) -> Self {
         let mut op = Self::default();
         match args {
-            JobArgs::List { server_id } => {
+            ExecSessionArgs::List { server_id } => {
                 op.server_id = server_id;
-                op.job_action = "list".into();
+                op.session_action = "list".into();
             }
-            JobArgs::Read {
+            ExecSessionArgs::Read {
                 server_id,
-                job_id,
+                session_id,
                 stdout_cursor,
                 stderr_cursor,
                 wait_secs,
             } => {
                 op.server_id = server_id;
-                op.job_id = job_id;
-                op.job_action = "read".into();
+                op.session_id = session_id;
+                op.session_action = "read".into();
                 op.stdout_cursor = stdout_cursor.unwrap_or(0);
                 op.stderr_cursor = stderr_cursor.unwrap_or(0);
                 op.wait_secs = wait_secs.unwrap_or(0);
             }
-            JobArgs::Close { server_id, job_id } => {
+            ExecSessionArgs::Close {
+                server_id,
+                session_id,
+            } => {
                 op.server_id = server_id;
-                op.job_id = job_id;
-                op.job_action = "close".into();
+                op.session_id = session_id;
+                op.session_action = "close".into();
             }
         }
         op

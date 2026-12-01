@@ -46,7 +46,7 @@ fn audit_recognizes_successful_port_forward_close_without_hiding_failures() {
         ("port_forward_close", "disconnected", false),
         ("port_forward_close", "cancelled", false),
         ("port_forward_open", "closed", false),
-        ("job", "failed", false),
+        ("exec_session", "failed", false),
         ("transfer", "cancelled", false),
     ] {
         let op = Operation {
@@ -85,7 +85,7 @@ fn audit_recognizes_successful_port_forward_close_without_hiding_failures() {
 }
 
 #[test]
-fn job_queries_succeed_independently_of_the_remote_task_outcome() {
+fn session_queries_succeed_independently_of_the_remote_task_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::open(dir.path().into()).unwrap();
     let saved = state.save_server(server(), None).unwrap();
@@ -128,9 +128,9 @@ fn job_queries_succeed_independently_of_the_remote_task_outcome() {
         ),
     ] {
         let op = Operation {
-            kind: "job".into(),
-            job_action: action.into(),
-            job_id: "job_1".into(),
+            kind: "exec_session".into(),
+            session_action: action.into(),
+            session_id: "session_1".into(),
             ..Default::default()
         };
         state.log(&saved, "mcp", &op, &Ok(value), 5).unwrap();
@@ -140,9 +140,9 @@ fn job_queries_succeed_independently_of_the_remote_task_outcome() {
         assert_eq!(entry.duration_ms, 5);
     }
     let op = Operation {
-        kind: "job".into(),
-        job_action: "read".into(),
-        job_id: "missing".into(),
+        kind: "exec_session".into(),
+        session_action: "read".into(),
+        session_id: "missing".into(),
         ..Default::default()
     };
     state
@@ -150,7 +150,9 @@ fn job_queries_succeed_independently_of_the_remote_task_outcome() {
             &saved,
             "mcp",
             &op,
-            &Err(anyhow::anyhow!("JOB_NOT_FOUND: Job does not exist")),
+            &Err(anyhow::anyhow!(
+                "SESSION_NOT_FOUND: ExecSession does not exist"
+            )),
             5,
         )
         .unwrap();
@@ -241,14 +243,14 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
             &saved,
             "mcp",
             &Operation {
-                kind: "job".into(),
-                job_action: "finish".into(),
-                job_id: "job_1".into(),
+                kind: "exec_session".into(),
+                session_action: "finish".into(),
+                session_id: "session_1".into(),
                 ..Default::default()
             },
             &Ok(serde_json::json!({"status":"exited","exit_code":2})),
             10,
-            remote_ssh_brige_lib::model::AuditEventKind::JobFinished,
+            remote_ssh_brige_lib::model::AuditEventKind::ExecSessionFinished,
         )
         .unwrap();
     let entries = state.audit.lock().unwrap().clone();
@@ -272,7 +274,7 @@ fn audit_outcome_filters_separate_failures_from_nonzero_exits_and_rejections() {
         remote_ssh_brige_lib::model::AuditOutcome::Unknown
     );
     assert_eq!(
-        outcome("job_1"),
+        outcome("session_1"),
         remote_ssh_brige_lib::model::AuditOutcome::NonzeroExit
     );
     let total = |category: &str| {
@@ -702,8 +704,8 @@ fn runtime_settings_persist_and_reject_invalid_updates() {
         download_limit_mib: 237,
         connect_timeout_secs: 12,
         io_timeout_secs: 60,
-        command_timeout_secs: 90,
-        exec_timeout_to_job: true,
+        command_wait_secs: 90,
+        retain_exec_session: true,
         max_terminals: 4,
         ..Default::default()
     };
@@ -721,11 +723,11 @@ fn runtime_settings_persist_and_reject_invalid_updates() {
     legacy_settings
         .as_object_mut()
         .unwrap()
-        .remove("exec_timeout_to_job");
+        .remove("retain_exec_session");
     assert!(
         !serde_json::from_value::<RuntimeSettings>(legacy_settings.clone())
             .unwrap()
-            .exec_timeout_to_job
+            .retain_exec_session
     );
     legacy_settings
         .as_object_mut()
@@ -767,7 +769,7 @@ fn runtime_settings_persist_and_reject_invalid_updates() {
             ..settings.clone()
         },
         RuntimeSettings {
-            command_timeout_secs: 301,
+            command_wait_secs: 301,
             ..settings.clone()
         },
         RuntimeSettings {

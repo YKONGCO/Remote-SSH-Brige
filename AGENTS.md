@@ -6,11 +6,11 @@
 - Inspect relevant code and tests before editing. Fix root causes, remove obsolete code when safe, and avoid unrelated changes or compatibility layers without a real need.
 
 ## Architecture and Security
-- Keep SSH, SFTP, MCP, command policy, approvals, transfers, and jobs in their owning Rust modules under `src-tauri/`. Keep React UI and styles under `src/` following existing conventions.
+- Keep SSH, SFTP, MCP, command policy, approvals, transfers, and execution sessions in their owning Rust modules under `src-tauri/`. Keep React UI and styles under `src/` following existing conventions.
 - Route frontend/native interactions through existing Tauri commands and typed interfaces. Do not duplicate business rules between Rust and React.
 - Preserve server permissions, host-key verification, credential protection, read-only restrictions, command safeguards, and audit behavior. Never bypass authorization to make an operation succeed.
-- Keep SSH connection lifecycles, execution, jobs, and file transfers clearly separated. Reuse shared connection primitives without coupling unrelated operations or adding remote resident services unnecessarily.
-- Keep remote process lifecycle outside the runtime: the runtime owns connections, execution channels and output, while long-running work uses native remote mechanisms such as `nohup` or `tmux` driven by the agent. Closing a job releases its channel; it does not guarantee remote process termination.
+- Keep SSH connection lifecycles, execution, execution sessions, and file transfers clearly separated. Reuse shared connection primitives without coupling unrelated operations or adding remote resident services unnecessarily.
+- Keep remote process lifecycle outside the runtime: the runtime owns connections, execution channels and output, while long-running work uses native remote mechanisms such as `nohup` or `tmux` driven by the agent. Closing an execution session releases its channel; it does not guarantee remote process termination.
 - Preserve safe retry semantics: do not automatically replay a command when execution may already have started; do not sacrifice transfer integrity or atomicity for speed.
 
 ## Code Quality

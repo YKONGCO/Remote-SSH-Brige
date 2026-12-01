@@ -63,7 +63,7 @@ import {
   Network,
 } from "lucide-react";
 import { api, desktop, operate } from "./api";
-import { newServer, labels } from "./types";
+import { newServer, labels, isExecSession } from "./types";
 import { formatJumpPath } from "./jump";
 import type {
   Server,
@@ -82,7 +82,7 @@ import { ServerModal } from "./components/ServerModal";
 import { mcpPermissionSummary } from "./mcp-permissions";
 import appIcon from "./assets/app-icon.svg";
 import { Files } from "./components/Files";
-import { Jobs } from "./components/Jobs";
+import { ExecSessions } from "./components/ExecSessions";
 import { PortForwards } from "./components/PortForwards";
 const Terminals = lazy(() =>
   import("./components/Terminal").then((m) => ({ default: m.Terminals })),
@@ -93,7 +93,7 @@ type Page =
   | "servers"
   | "files"
   | "terminals"
-  | "jobs"
+  | "exec-sessions"
   | "tunnels"
   | "audit"
   | "mcp"
@@ -103,14 +103,14 @@ const navigation = [
   { id: "files", label: "远程文件", icon: FolderOpen },
   { id: "terminals", label: "终端会话", icon: TerminalSquare },
   { id: "tunnels", label: "端口转发", icon: Plug },
-  { id: "jobs", label: "后台任务", icon: Play },
+  { id: "exec-sessions", label: "执行会话", icon: Play },
   { id: "audit", label: "操作记录", icon: Activity },
 ] as const;
 const titles: Record<Page, string> = {
   servers: "服务器",
   files: "远程文件",
   terminals: "终端会话",
-  jobs: "后台任务",
+  "exec-sessions": "执行会话",
   tunnels: "端口转发",
   audit: "操作记录",
   mcp: "MCP 服务",
@@ -591,21 +591,21 @@ export default function App() {
         dependent_servers: string[];
         terminals: number;
         tunnels: number;
-        jobs: number;
+        sessions: number;
         transfers: number;
       }>("route_impact", { id: s.id });
       const affected =
         impact.dependent_servers.length +
         impact.terminals +
         impact.tunnels +
-        impact.jobs +
+        impact.sessions +
         impact.transfers;
       if (
         affected > 0 &&
         !window.confirm(
           `修改 ${s.name} 的连接配置将影响 ${impact.dependent_servers.length} 台依赖服务器、` +
             `${impact.terminals} 个终端、${impact.tunnels} 个端口转发、` +
-            `${impact.jobs} 个后台任务和 ${impact.transfers} 个传输任务。继续保存将断开相关连接。`,
+            `${impact.sessions} 个执行会话和 ${impact.transfers} 个传输任务。继续保存将断开相关连接。`,
         )
       ) {
         throw new Error("已取消保存");
@@ -827,7 +827,7 @@ export default function App() {
         <main
           className={
             "page-content " +
-            (page === "audit" || page === "jobs" || page === "tunnels"
+            (page === "audit" || page === "exec-sessions" || page === "tunnels"
               ? "audit-page"
               : page === "terminals"
                 ? "terminal-page"
@@ -1115,7 +1115,7 @@ export default function App() {
               />
             </Suspense>
           )}
-          {page === "jobs" && <Jobs notify={notify} />}
+          {page === "exec-sessions" && <ExecSessions notify={notify} />}
           {page === "tunnels" && (
             <PortForwards servers={data.servers} notify={notify} />
           )}
@@ -1270,7 +1270,7 @@ export default function App() {
                                 <span>
                                   {a.source === "mcp" ? "MCP" : "手动操作"}
                                 </span>
-                                {a.kind === "job" && a.summary && (
+                                {isExecSession(a.kind) && a.summary && (
                                   <span>{a.summary}</span>
                                 )}
                               </div>

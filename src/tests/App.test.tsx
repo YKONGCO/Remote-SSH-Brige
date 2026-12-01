@@ -213,21 +213,21 @@ test("server PATH synchronization refreshes its timestamp and preserves state on
   }
 });
 
-test("后台任务 navigation appears immediately above operation history and opens the 后台任务 list", async () => {
+test("执行会话 navigation appears immediately above operation history and opens the 执行会话 list", async () => {
   localStorage.clear();
   const user = userEvent.setup();
   render(<App />);
   await screen.findByText("生产服务器");
   const navigation = screen.getByRole("navigation", { name: "主导航" });
   const buttons = within(navigation).getAllByRole("button");
-  const jobIndex = buttons.findIndex(
-    (button) => button.getAttribute("aria-label") === "后台任务",
+  const sessionIndex = buttons.findIndex(
+    (button) => button.getAttribute("aria-label") === "执行会话",
   );
-  expect(buttons[jobIndex + 1].getAttribute("aria-label")).toBe("操作记录");
+  expect(buttons[sessionIndex + 1].getAttribute("aria-label")).toBe("操作记录");
   await user.click(
-    within(navigation).getByRole("button", { name: "后台任务" }),
+    within(navigation).getByRole("button", { name: "执行会话" }),
   );
-  await screen.findByRole("tablist", { name: "后台任务状态" });
+  await screen.findByRole("tablist", { name: "执行会话状态" });
   expect(await screen.findByText("tail -f /var/log/app.log")).toBeTruthy();
 });
 test("audit loads on scroll, virtualizes rows and exports the full active filter", async () => {

@@ -12,7 +12,7 @@ use std::{
 
 pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BUDGET: usize = 32 * 1024;
-pub(crate) const MAX_JOBS: usize = 4;
+pub(crate) const MAX_SESSIONS: usize = 4;
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Progress = Option<tokio::sync::mpsc::Sender<Value>>;
@@ -22,7 +22,7 @@ pub(crate) enum CloseState {
     Closed,
     Exited,
     Pending,
-    Unconfirmed,
+    Disconnected,
 }
 
 #[derive(Default)]
@@ -102,7 +102,7 @@ impl Default for Data {
         }
     }
 }
-pub struct Job {
+pub struct ExecSession {
     pub(crate) id: String,
     server_id: String,
     pub(crate) server_name: String,
@@ -114,10 +114,10 @@ pub struct Job {
     pub(crate) changed: Condvar,
     connection: Mutex<Value>,
 }
-impl Job {
+impl ExecSession {
     pub(crate) fn new(server_id: &str) -> Self {
         Self {
-            id: format!("job_{}", uuid::Uuid::new_v4().simple()),
+            id: format!("exec_{}", uuid::Uuid::new_v4().simple()),
             server_id: server_id.into(),
             server_name: String::new(),
             command: String::new(),
@@ -138,7 +138,7 @@ impl Job {
             .finished
             .map(|end| end.duration_since(self.started))
             .unwrap_or_else(|| self.started.elapsed());
-        json!({"job_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"stdout_end_cursor":d.stdout.end,"stderr_end_cursor":d.stderr.end,"connection":*self.connection.lock().unwrap()})
+        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"stdout_end_cursor":d.stdout.end,"stderr_end_cursor":d.stderr.end,"connection":*self.connection.lock().unwrap()})
     }
     pub(crate) fn snapshot(&self, out: u64, err: u64, limit: usize) -> Result<Value> {
         let d = self.data.lock().unwrap();
@@ -163,7 +163,7 @@ impl Job {
         let out_lost = out_start.saturating_sub(out);
         let err_lost = err_start.saturating_sub(err);
         Ok(
-            json!({"job_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"closing":d.close,
+            json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"error":d.error,"closing":d.close,
             "stdout":stdout,"stderr":stderr,"next_stdout_cursor":next_out,"next_stderr_cursor":next_err,
             "stdout_advanced":next_out != out,"stderr_advanced":next_err != err,
             "stdout_start_cursor":out_start,"stderr_start_cursor":err_start,
@@ -214,111 +214,138 @@ impl Job {
             "closed" => CloseState::Closed,
             "exited" => CloseState::Exited,
             "running" => CloseState::Pending,
-            _ => CloseState::Unconfirmed,
+            _ => CloseState::Disconnected,
         }
     }
 }
 
 #[derive(Default)]
-pub struct JobManager {
-    jobs: Mutex<HashMap<String, Arc<Job>>>,
+pub struct ExecSessionManager {
+    sessions: Mutex<HashMap<String, Arc<ExecSession>>>,
 }
-impl JobManager {
+impl ExecSessionManager {
     pub fn list(&self) -> Vec<Value> {
-        let mut jobs = self.jobs.lock().unwrap();
-        Self::prune(&mut jobs);
-        let mut items: Vec<_> = jobs
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune(&mut sessions);
+        let mut items: Vec<_> = sessions
             .values()
-            .filter(|job| !job.data.lock().unwrap().hidden)
-            .map(|j| j.info())
+            .filter(|session| !session.data.lock().unwrap().hidden)
+            .map(|session| session.info())
             .collect();
         items.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
         items
     }
-    fn prune(jobs: &mut HashMap<String, Arc<Job>>) {
-        jobs.retain(|_, j| {
-            let d = j.data.lock().unwrap();
+    fn prune(sessions: &mut HashMap<String, Arc<ExecSession>>) {
+        sessions.retain(|_, session| {
+            let d = session.data.lock().unwrap();
             match d.finished {
                 Some(finished) => finished.elapsed() < RETENTION,
-                None => true,
+                None => {
+                    d.retained || d.status == "running" || session.started.elapsed() < RETENTION
+                }
             }
         });
     }
 
-    pub(crate) fn register(&self, job: &Arc<Job>) {
-        self.jobs
+    pub(crate) fn register(&self, session: &Arc<ExecSession>) {
+        self.sessions
             .lock()
             .unwrap()
-            .insert(job.id.clone(), job.clone());
+            .insert(session.id.clone(), session.clone());
     }
 
     #[cfg(test)]
-    pub(crate) fn retain(&self, job: &Arc<Job>) -> Result<()> {
-        self.reserve_slot(job)?;
-        self.publish(job);
+    pub(crate) fn retain(&self, session: &Arc<ExecSession>) -> Result<()> {
+        self.reserve_slot(session)?;
+        self.publish(session);
         Ok(())
     }
 
-    pub(crate) fn reserve_slot(&self, job: &Arc<Job>) -> Result<()> {
-        let mut jobs = self.jobs.lock().unwrap();
-        Self::prune(&mut jobs);
-        let active = jobs
+    pub(crate) fn reserve_slot(&self, session: &Arc<ExecSession>) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune(&mut sessions);
+        let active = sessions
             .values()
-            .filter(|j| {
-                j.server_id == job.server_id
-                    && j.data.lock().unwrap().retained
-                    && j.data.lock().unwrap().status == "running"
+            .filter(|item| {
+                item.server_id == session.server_id
+                    && item.data.lock().unwrap().retained
+                    && item.data.lock().unwrap().status == "running"
             })
             .count();
-        if active >= MAX_JOBS && job.data.lock().unwrap().status == "running" {
+        if active >= MAX_SESSIONS && session.data.lock().unwrap().status == "running" {
             return Err(error(
-                "JOB_LIMIT",
-                "Cannot retain session: server already has 4 active jobs",
+                "SESSION_LIMIT",
+                "Cannot retain an execution session: this server already has 4 running sessions",
             ));
         }
-        let mut data = job.data.lock().unwrap();
+        let mut data = session.data.lock().unwrap();
         data.retained = true;
         drop(data);
-        jobs.insert(job.id.clone(), job.clone());
+        sessions.insert(session.id.clone(), session.clone());
         Ok(())
     }
 
-    pub(crate) fn publish(&self, job: &Arc<Job>) {
-        job.data.lock().unwrap().hidden = false;
+    pub(crate) fn reserve_slot_waiting(
+        &self,
+        session: &Arc<ExecSession>,
+        wait: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.reserve_slot(session) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
     }
 
-    pub(crate) fn rollback_retain(&self, job: &Arc<Job>) {
-        let mut data = job.data.lock().unwrap();
+    pub(crate) fn publish(&self, session: &Arc<ExecSession>) {
+        session.data.lock().unwrap().hidden = false;
+    }
+
+    pub(crate) fn rollback_retain(&self, session: &Arc<ExecSession>) {
+        let mut data = session.data.lock().unwrap();
         data.retained = false;
         data.hidden = true;
     }
 
     pub(crate) fn remove(&self, id: &str) {
-        self.jobs.lock().unwrap().remove(id);
+        self.sessions.lock().unwrap().remove(id);
     }
 
-    fn get(&self, server: &str, id: &str) -> Result<Arc<Job>> {
-        let mut jobs = self.jobs.lock().unwrap();
-        Self::prune(&mut jobs);
-        jobs.get(id)
+    fn get(&self, server: &str, id: &str) -> Result<Arc<ExecSession>> {
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune(&mut sessions);
+        sessions
+            .get(id)
             .filter(|j| j.server_id == server)
             .cloned()
-            .ok_or_else(|| error("JOB_NOT_FOUND", "Job does not exist or has expired"))
+            .ok_or_else(|| {
+                error(
+                    "SESSION_NOT_FOUND",
+                    "Execution session does not exist or has expired",
+                )
+            })
     }
     pub fn prune_expired(&self) {
-        Self::prune(&mut self.jobs.lock().unwrap());
+        Self::prune(&mut self.sessions.lock().unwrap());
     }
     pub fn operate(&self, op: &Operation, progress: &Progress) -> Result<Value> {
         self.operate_with_limit(op, progress, READ_BUDGET)
     }
     pub fn operate_desktop(&self, op: &Operation) -> Result<Value> {
         anyhow::ensure!(
-            matches!(op.job_action.as_str(), "read" | "close")
+            matches!(op.session_action.as_str(), "read" | "close")
                 && !op.server_id.is_empty()
                 && op.server_id.len() <= 128
-                && !op.job_id.is_empty()
-                && op.job_id.len() <= 128,
-            "INVALID_ARGUMENT: server_id, job_id and read/close action are required"
+                && !op.session_id.is_empty()
+                && op.session_id.len() <= 128,
+            "INVALID_ARGUMENT: server_id, session_id and read/close action are required"
         );
         self.operate_with_limit(op, &None, 64 * 1024)
     }
@@ -328,47 +355,47 @@ impl JobManager {
         progress: &Progress,
         limit: usize,
     ) -> Result<Value> {
-        if op.job_action == "list" {
+        if op.session_action == "list" {
             let items: Vec<_> = self
                 .list()
                 .into_iter()
-                .filter(|j| j["server_id"] == op.server_id)
+                .filter(|session| session["server_id"] == op.server_id)
                 .collect();
-            return Ok(json!({"jobs":items}));
+            return Ok(json!({"sessions":items}));
         }
-        let job = self.get(&op.server_id, &op.job_id)?;
-        if op.job_action == "close" {
-            return match job.close() {
-                CloseState::Closed => Ok(json!({"job_id":job.id,"status":"closed","closed":true,"outcome_unknown":true})),
+        let session = self.get(&op.server_id, &op.session_id)?;
+        if op.session_action == "close" {
+            return match session.close() {
+                CloseState::Closed => Ok(json!({"session_id":session.id,"status":"closed","closed":true,"outcome_unknown":true})),
                 CloseState::Exited => {
-                    let exit_code = job.data.lock().unwrap().exit_code;
-                    Ok(json!({"job_id":job.id,"status":"exited","exit_code":exit_code,"closed":true}))
+                    let exit_code = session.data.lock().unwrap().exit_code;
+                    Ok(json!({"session_id":session.id,"status":"exited","exit_code":exit_code,"closed":true}))
                 }
                 CloseState::Pending => Err(error_with_details(
-                    "JOB_CLOSE_PENDING",
-                    "Close not yet confirmed.\nUse job.read to check the final state.",
-                    json!({"job_id":job.id,"status":"running","close_pending":true}),
+                    "SESSION_CLOSE_PENDING",
+                    "Close not yet confirmed.\nUse exec_session.read to check the final state.",
+                    json!({"session_id":session.id,"status":"running","close_pending":true}),
                 )),
-                CloseState::Unconfirmed => Err(error_with_details(
+                CloseState::Disconnected => Err(error_with_details(
                     "SSH_DISCONNECTED",
                     "SSH execution session disconnected; remote outcome unknown.\nInspect remote state before retrying.",
-                    json!({"job_id":job.id,"status":"disconnected","closed":false,"outcome_unknown":true}),
+                    json!({"session_id":session.id,"status":"disconnected","closed":false,"outcome_unknown":true}),
                 )),
             };
         }
         let deadline = Instant::now() + Duration::from_secs(op.wait_secs);
         loop {
-            let value = job.snapshot(op.stdout_cursor, op.stderr_cursor, limit)?;
+            let value = session.snapshot(op.stdout_cursor, op.stderr_cursor, limit)?;
             if value["status"] != "running"
                 || value["closing"] == true
                 || value["next_stdout_cursor"] != op.stdout_cursor
                 || value["next_stderr_cursor"] != op.stderr_cursor
                 || Instant::now() >= deadline
             {
-                send_progress(progress, &job, op.stdout_cursor, op.stderr_cursor);
+                send_progress(progress, &session, op.stdout_cursor, op.stderr_cursor);
                 return Ok(value);
             }
-            job.wait(
+            session.wait(
                 value["stdout_end_cursor"].as_u64().unwrap(),
                 value["stderr_end_cursor"].as_u64().unwrap(),
                 deadline.saturating_duration_since(Instant::now()),
@@ -376,70 +403,75 @@ impl JobManager {
         }
     }
     pub fn close_all(&self) {
-        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
-        Self::stop(&jobs, true);
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        Self::stop(&sessions, true);
     }
 
     pub fn close_server(&self, server_id: &str) {
-        let jobs: Vec<_> = self
-            .jobs
+        let sessions: Vec<_> = self
+            .sessions
             .lock()
             .unwrap()
             .values()
-            .filter(|job| job.server_id == server_id)
+            .filter(|session| session.server_id == server_id)
             .cloned()
             .collect();
-        Self::stop(&jobs, false);
+        Self::stop(&sessions, false);
     }
 
-    fn stop(jobs: &[Arc<Job>], wait: bool) {
+    fn stop(sessions: &[Arc<ExecSession>], wait: bool) {
         let mut running = Vec::new();
-        for job in jobs {
-            let mut data = job.data.lock().unwrap();
+        for session in sessions {
+            let mut data = session.data.lock().unwrap();
             if data.status == "running" {
                 data.close = true;
-                running.push(job.clone());
-                job.changed.notify_all();
+                running.push(session.clone());
+                session.changed.notify_all();
             }
         }
         if !wait {
             return;
         }
         let deadline = Instant::now() + CLOSE_TIMEOUT;
-        for job in running {
-            let mut data = job.data.lock().unwrap();
+        for session in running {
+            let mut data = session.data.lock().unwrap();
             while data.status == "running" {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
-                let (next, _) = job.changed.wait_timeout(data, remaining).unwrap();
+                let (next, _) = session.changed.wait_timeout(data, remaining).unwrap();
                 data = next;
             }
         }
     }
 
     pub fn active_count(&self, server_id: &str) -> usize {
-        self.jobs
+        self.sessions
             .lock()
             .unwrap()
             .values()
-            .filter(|job| {
-                job.server_id == server_id && job.data.lock().unwrap().status == "running"
+            .filter(|session| {
+                session.server_id == server_id && session.data.lock().unwrap().status == "running"
             })
             .count()
     }
 }
-impl Drop for JobManager {
+impl Drop for ExecSessionManager {
     fn drop(&mut self) {
-        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
-        Self::stop(&jobs, false);
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        Self::stop(&sessions, false);
     }
 }
 
-pub(crate) fn send_progress(progress: &Progress, job: &Job, out: u64, err: u64) -> (u64, u64) {
+pub(crate) fn send_progress(
+    progress: &Progress,
+    session: &ExecSession,
+    out: u64,
+    err: u64,
+) -> (u64, u64) {
     if let Some(tx) = progress {
-        if let Ok(value) = job.snapshot(out, err, 8192) {
+        if let Ok(value) = session.snapshot(out, err, 8192) {
             if value["next_stdout_cursor"] != out || value["next_stderr_cursor"] != err {
                 let next = (
                     value["next_stdout_cursor"].as_u64().unwrap(),
@@ -459,31 +491,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn foreground_jobs_are_removed_when_no_longer_needed() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        job.data.lock().unwrap().hidden = true;
-        manager.register(&job);
-        assert_eq!(manager.jobs.lock().unwrap().len(), 1);
-        manager.remove(&job.id);
-        assert!(manager.jobs.lock().unwrap().is_empty());
+    fn foreground_session_is_removed_when_no_longer_needed() {
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        session.data.lock().unwrap().hidden = true;
+        manager.register(&session);
+        assert_eq!(manager.sessions.lock().unwrap().len(), 1);
+        manager.remove(&session.id);
+        assert!(manager.sessions.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn foreground_jobs_are_hidden_until_promoted_to_background() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        job.data.lock().unwrap().hidden = true;
-        manager.register(&job);
+    fn foreground_session_stays_hidden_until_it_is_retained() {
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        session.data.lock().unwrap().hidden = true;
+        manager.register(&session);
         assert!(manager.list().is_empty());
-        manager.retain(&job).unwrap();
+        manager.retain(&session).unwrap();
         assert_eq!(manager.list().len(), 1);
     }
 
     #[test]
     fn desktop_list_exposes_metadata_and_reads_bounded_pages_without_replaying_output() {
-        let manager = JobManager::default();
-        let mut item = Job::new("server");
+        let manager = ExecSessionManager::default();
+        let mut item = ExecSession::new("server");
         item.server_name = "Production".into();
         item.command = "tail -f /var/log/app.log".into();
         item.source = "mcp".into();
@@ -492,16 +524,16 @@ mod tests {
             .unwrap()
             .stdout
             .append(&vec![b'x'; 70 * 1024]);
-        let job = Arc::new(item);
-        manager.retain(&job).unwrap();
+        let session = Arc::new(item);
+        manager.retain(&session).unwrap();
         let list = manager.list();
         assert_eq!(list[0]["command"], "tail -f /var/log/app.log");
         assert_eq!(list[0]["server_name"], "Production");
         assert!(list[0].get("stdout").is_none());
         let op = Operation {
             server_id: "server".into(),
-            job_id: job.id.clone(),
-            job_action: "read".into(),
+            session_id: session.id.clone(),
+            session_action: "read".into(),
             ..Default::default()
         };
         let first = manager.operate_desktop(&op).unwrap();
@@ -521,10 +553,10 @@ mod tests {
                 ..op.clone()
             })
             .is_err());
-        job.finish("exited", Some(7), None);
+        session.finish("exited", Some(7), None);
         let closed = manager
             .operate_desktop(&Operation {
-                job_action: "close".into(),
+                session_action: "close".into(),
                 ..op
             })
             .unwrap();
@@ -563,43 +595,70 @@ mod tests {
 
     #[test]
     fn retention_limits_expiry_and_server_isolation() {
-        let manager = JobManager::default();
-        let jobs: Vec<_> = (0..4).map(|_| Arc::new(Job::new("server"))).collect();
-        for job in &jobs {
-            manager.retain(job).unwrap();
+        let manager = ExecSessionManager::default();
+        let sessions: Vec<_> = (0..4)
+            .map(|_| Arc::new(ExecSession::new("server")))
+            .collect();
+        for session in &sessions {
+            manager.retain(session).unwrap();
         }
-        let overflow = Arc::new(Job::new("server"));
+        let overflow = Arc::new(ExecSession::new("server"));
         assert!(manager.retain(&overflow).is_err());
         manager.register(&overflow);
         manager.publish(&overflow);
         assert!(manager.get("server", &overflow.id).is_ok());
-        assert!(manager.retain(&Arc::new(Job::new("other"))).is_ok());
-        assert!(manager.get("other", &jobs[0].id).is_err());
-        jobs[0].finish("exited", Some(7), None);
-        assert!(manager.get("server", &jobs[0].id).is_ok());
-        assert!(manager.retain(&Arc::new(Job::new("server"))).is_ok());
-        jobs[0].data.lock().unwrap().finished = Some(Instant::now() - RETENTION);
+        assert!(manager.retain(&Arc::new(ExecSession::new("other"))).is_ok());
+        assert!(manager.get("other", &sessions[0].id).is_err());
+        sessions[0].finish("exited", Some(7), None);
+        assert!(manager.get("server", &sessions[0].id).is_ok());
+        assert!(manager
+            .retain(&Arc::new(ExecSession::new("server")))
+            .is_ok());
+        sessions[0].data.lock().unwrap().finished = Some(Instant::now() - RETENTION);
         manager.prune_expired();
-        assert!(manager.get("server", &jobs[0].id).is_err());
-        assert!(JobManager::default().get("server", &jobs[1].id).is_err());
+        assert!(manager.get("server", &sessions[0].id).is_err());
+        assert!(ExecSessionManager::default()
+            .get("server", &sessions[1].id)
+            .is_err());
+    }
+
+    #[test]
+    fn reserve_slot_waiting_reports_the_limit_only_after_waiting() {
+        let manager = ExecSessionManager::default();
+        let sessions: Vec<_> = (0..MAX_SESSIONS)
+            .map(|_| Arc::new(ExecSession::new("server")))
+            .collect();
+        for session in &sessions {
+            manager.retain(session).unwrap();
+        }
+        let pending = Arc::new(ExecSession::new("server"));
+        let started = Instant::now();
+        assert!(manager
+            .reserve_slot_waiting(&pending, Duration::from_millis(250))
+            .is_err());
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        sessions[0].finish("exited", Some(0), None);
+        assert!(manager
+            .reserve_slot_waiting(&pending, Duration::from_millis(250))
+            .is_ok());
     }
 
     #[test]
     fn mcp_reads_share_the_budget_without_starving_either_stream() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
         {
-            let mut data = job.data.lock().unwrap();
+            let mut data = session.data.lock().unwrap();
             data.stdout.append(&vec![b'o'; READ_BUDGET]);
             data.stderr.append(&vec![b'e'; READ_BUDGET]);
         }
-        manager.retain(&job).unwrap();
+        manager.retain(&session).unwrap();
         let value = manager
             .operate(
                 &Operation {
                     server_id: "server".into(),
-                    job_id: job.id.clone(),
-                    job_action: "read".into(),
+                    session_id: session.id.clone(),
+                    session_action: "read".into(),
                     ..Default::default()
                 },
                 &None,
@@ -617,11 +676,16 @@ mod tests {
 
     #[test]
     fn mcp_reads_page_through_large_output_without_duplicates() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
         let expected: String = "0123456789".repeat(10_000);
-        job.data.lock().unwrap().stdout.append(expected.as_bytes());
-        manager.retain(&job).unwrap();
+        session
+            .data
+            .lock()
+            .unwrap()
+            .stdout
+            .append(expected.as_bytes());
+        manager.retain(&session).unwrap();
         let mut cursor = 0;
         let mut collected = String::new();
         loop {
@@ -629,8 +693,8 @@ mod tests {
                 .operate(
                     &Operation {
                         server_id: "server".into(),
-                        job_id: job.id.clone(),
-                        job_action: "read".into(),
+                        session_id: session.id.clone(),
+                        session_action: "read".into(),
                         stdout_cursor: cursor,
                         ..Default::default()
                     },
@@ -649,20 +713,21 @@ mod tests {
 
     #[test]
     fn overwritten_history_reports_lost_bytes_and_a_contiguous_cursor() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        job.data
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        session
+            .data
             .lock()
             .unwrap()
             .stdout
             .append(&vec![b'a'; CAPACITY + 100]);
-        manager.retain(&job).unwrap();
+        manager.retain(&session).unwrap();
         let value = manager
             .operate(
                 &Operation {
                     server_id: "server".into(),
-                    job_id: job.id.clone(),
-                    job_action: "read".into(),
+                    session_id: session.id.clone(),
+                    session_action: "read".into(),
                     ..Default::default()
                 },
                 &None,
@@ -678,17 +743,17 @@ mod tests {
 
     #[test]
     fn close_returns_only_the_close_result() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        job.data.lock().unwrap().stdout.append(b"already read");
-        manager.retain(&job).unwrap();
-        job.finish("exited", Some(0), None);
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        session.data.lock().unwrap().stdout.append(b"already read");
+        manager.retain(&session).unwrap();
+        session.finish("exited", Some(0), None);
         let value = manager
             .operate(
                 &Operation {
                     server_id: "server".into(),
-                    job_id: job.id.clone(),
-                    job_action: "close".into(),
+                    session_id: session.id.clone(),
+                    session_action: "close".into(),
                     ..Default::default()
                 },
                 &None,
@@ -701,10 +766,10 @@ mod tests {
 
     #[test]
     fn close_reports_the_state_the_worker_verified() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        manager.retain(&job).unwrap();
-        let worker = job.clone();
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        manager.retain(&session).unwrap();
+        let worker = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             assert!(worker.data.lock().unwrap().close);
@@ -714,8 +779,8 @@ mod tests {
             .operate(
                 &Operation {
                     server_id: "server".into(),
-                    job_id: job.id.clone(),
-                    job_action: "close".into(),
+                    session_id: session.id.clone(),
+                    session_action: "close".into(),
                     ..Default::default()
                 },
                 &None,
@@ -728,10 +793,10 @@ mod tests {
 
     #[test]
     fn close_of_a_disconnected_session_is_reported_as_unknown() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        manager.retain(&job).unwrap();
-        let worker = job.clone();
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        manager.retain(&session).unwrap();
+        let worker = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             worker.finish(
@@ -744,8 +809,8 @@ mod tests {
             .operate(
                 &Operation {
                     server_id: "server".into(),
-                    job_id: job.id.clone(),
-                    job_action: "close".into(),
+                    session_id: session.id.clone(),
+                    session_action: "close".into(),
                     ..Default::default()
                 },
                 &None,
@@ -757,25 +822,25 @@ mod tests {
 
     #[test]
     fn emergency_stop_only_requests_close() {
-        let manager = JobManager::default();
-        let job = Arc::new(Job::new("server"));
-        manager.retain(&job).unwrap();
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        manager.retain(&session).unwrap();
         manager.close_server("server");
-        let data = job.data.lock().unwrap();
+        let data = session.data.lock().unwrap();
         assert!(data.close);
         assert_eq!(data.status, "running");
     }
 
     #[test]
     fn concurrent_readers_keep_independent_cursors_and_waiting_does_not_block() {
-        let manager = Arc::new(JobManager::default());
-        let job = Arc::new(Job::new("server"));
-        job.data.lock().unwrap().stdout.append(b"0123456789");
-        manager.retain(&job).unwrap();
+        let manager = Arc::new(ExecSessionManager::default());
+        let session = Arc::new(ExecSession::new("server"));
+        session.data.lock().unwrap().stdout.append(b"0123456789");
+        manager.retain(&session).unwrap();
         let read = |cursor: u64| Operation {
             server_id: "server".into(),
-            job_id: job.id.clone(),
-            job_action: "read".into(),
+            session_id: session.id.clone(),
+            session_action: "read".into(),
             stdout_cursor: cursor,
             ..Default::default()
         };
@@ -797,30 +862,30 @@ mod tests {
         let immediate = manager.operate(&read(10), &None).unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(immediate["status"], "running");
-        job.finish("exited", Some(0), None);
+        session.finish("exited", Some(0), None);
         assert_eq!(waiting.join().unwrap().unwrap()["status"], "exited");
     }
 
     #[test]
     fn waiting_reader_wakes_on_output_and_on_completion() {
-        let job = Arc::new(Job::new("server"));
-        let writer = job.clone();
+        let session = Arc::new(ExecSession::new("server"));
+        let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             writer.data.lock().unwrap().stderr.append(b"error");
             writer.changed.notify_all();
         });
-        job.wait(0, 0, Duration::from_secs(2));
+        session.wait(0, 0, Duration::from_secs(2));
         thread.join().unwrap();
-        assert_eq!(job.snapshot(0, 0, CAPACITY).unwrap()["stderr"], "error");
-        let writer = job.clone();
+        assert_eq!(session.snapshot(0, 0, CAPACITY).unwrap()["stderr"], "error");
+        let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             writer.finish("disconnected", None, Some("network lost".into()));
         });
-        job.wait(0, 5, Duration::from_secs(2));
+        session.wait(0, 5, Duration::from_secs(2));
         thread.join().unwrap();
-        let final_result = job.snapshot(0, 5, CAPACITY).unwrap();
+        let final_result = session.snapshot(0, 5, CAPACITY).unwrap();
         assert_eq!(final_result["status"], "disconnected");
         assert!(final_result["exit_code"].is_null());
     }

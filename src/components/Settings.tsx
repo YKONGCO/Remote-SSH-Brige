@@ -430,7 +430,7 @@ export function Settings({
       | "remote_read_only"
       | "mcp_auto_start"
       | "approval_mode"
-      | "exec_timeout_to_job",
+      | "retain_exec_session",
     label: string,
   ) {
     return (
@@ -518,7 +518,7 @@ export function Settings({
               ["servers", "服务器"],
               ["files", "远程文件"],
               ["terminals", "终端会话"],
-              ["jobs", "后台任务"],
+              ["exec-sessions", "执行会话"],
               ["tunnels", "端口转发"],
               ["audit", "操作记录"],
               ["mcp", "MCP 服务"],
@@ -573,21 +573,21 @@ export function Settings({
             {advancedToggle("port_forward", "端口转发")}
           </Row>
           <Row
-            title="默认命令超时"
-            description="MCP 命令首次等待结果的默认时长，可按次调整。"
+            title="默认命令等待时间"
+            description="首次返回执行结果前的等待时间，可按次调整。"
           >
             {runtimeSelect(
-              "command_timeout_secs",
-              "默认命令超时",
+              "command_wait_secs",
+              "默认命令等待时间",
               [10, 30, 60, 120, 300],
               "秒",
             )}
           </Row>
           <Row
-            title="命令超时后保留为后台任务"
-            description="等待结束后保留 SSH 执行会话，需服务器授权后台任务；长期任务建议使用 nohup 或 tmux。"
+            title="保留执行会话"
+            description="允许继续读取超过等待时间的命令，需服务器授权执行会话；长期任务建议使用 nohup 或 tmux。"
           >
-            {runtimeToggle("exec_timeout_to_job", "命令超时后保留为后台任务")}
+            {runtimeToggle("retain_exec_session", "保留执行会话")}
           </Row>
         </div>
       </section>

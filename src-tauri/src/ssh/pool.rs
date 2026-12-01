@@ -11,9 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAX_FOREGROUND: usize = 2;
-pub const MAX_JOBS: usize = 4;
-pub const MAX_CONNECTIONS: usize = MAX_FOREGROUND + MAX_JOBS;
+pub const MAX_COMMAND_CONNECTIONS: usize = 6;
 pub const MAX_IDLE: usize = 2;
 pub const IDLE_TTL: Duration = Duration::from_secs(60);
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,8 +36,7 @@ impl Purpose {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseRole {
-    Foreground,
-    Job,
+    Command,
     Terminal,
     File,
     Transfer,
@@ -48,7 +45,7 @@ enum LeaseRole {
 impl LeaseRole {
     fn purpose(self) -> Purpose {
         match self {
-            Self::Foreground | Self::Job => Purpose::Command,
+            Self::Command => Purpose::Command,
             Self::File => Purpose::File,
             Self::Transfer => Purpose::Transfer,
             Self::Terminal => Purpose::Terminal,
@@ -78,8 +75,7 @@ struct Counters {
 #[derive(Default)]
 struct PoolState {
     idle: Vec<IdleSession>,
-    foreground: usize,
-    jobs: usize,
+    commands: usize,
     terminals: usize,
     file_active: usize,
     transfers: usize,
@@ -108,43 +104,10 @@ struct LeaseCore {
     signature: String,
     revision: ConnectionRevision,
     revision_value: u64,
-    role: Mutex<LeaseRole>,
+    role: LeaseRole,
     reused: bool,
     io_timeout_secs: u64,
     stats: crate::ssh::ConnectionStats,
-}
-
-#[derive(Clone)]
-pub struct SessionHandle {
-    core: Arc<LeaseCore>,
-}
-
-impl SessionHandle {
-    pub fn promote_to_job(&self) -> bool {
-        let mut role = self.core.role.lock().unwrap();
-        if *role != LeaseRole::Foreground
-            || !self.core.revision.is_current(self.core.revision_value)
-        {
-            return false;
-        }
-        let mut state = self.core.pool.state.lock().unwrap();
-        if state.foreground == 0 || state.jobs >= MAX_JOBS {
-            return false;
-        }
-        state.foreground -= 1;
-        state.jobs += 1;
-        *role = LeaseRole::Job;
-        self.core.pool.changed.notify_all();
-        true
-    }
-
-    pub fn reused(&self) -> bool {
-        self.core.reused
-    }
-
-    pub fn stats(&self) -> crate::ssh::ConnectionStats {
-        self.core.stats
-    }
 }
 
 pub struct SessionLease {
@@ -159,12 +122,6 @@ impl SessionLease {
         self.session
             .as_mut()
             .expect("session lease is always populated before release")
-    }
-
-    pub fn handle(&self) -> SessionHandle {
-        SessionHandle {
-            core: self.core.clone(),
-        }
     }
 
     pub fn reused(&self) -> bool {
@@ -187,12 +144,11 @@ impl SessionLease {
         let Some(session) = self.session.take() else {
             return;
         };
-        let role = *self.core.role.lock().unwrap();
+        let role = self.core.role;
         let pool = self.core.pool.clone();
         let mut state = pool.state.lock().unwrap();
         match role {
-            LeaseRole::Foreground => state.foreground = state.foreground.saturating_sub(1),
-            LeaseRole::Job => state.jobs = state.jobs.saturating_sub(1),
+            LeaseRole::Command => state.commands = state.commands.saturating_sub(1),
             LeaseRole::Terminal => state.terminals = state.terminals.saturating_sub(1),
             LeaseRole::File => state.file_active = state.file_active.saturating_sub(1),
             LeaseRole::Transfer => state.transfers = state.transfers.saturating_sub(1),
@@ -484,11 +440,10 @@ impl SessionPool {
                                 });
                             }
                             match role {
-                                LeaseRole::Foreground => state.foreground += 1,
+                                LeaseRole::Command => state.commands += 1,
                                 LeaseRole::File => state.file_active += 1,
                                 LeaseRole::Transfer => state.transfers += 1,
                                 LeaseRole::Terminal => state.terminals += 1,
-                                LeaseRole::Job => {}
                             }
                             state.counters.created += 1;
                             pool.changed.notify_all();
@@ -559,11 +514,9 @@ impl SessionPool {
                 "SSH_SESSION_BUSY",
                 "No SSH session became available; retry after a running command finishes",
                 json!({
-                    "foreground": state.foreground,
-                    "jobs": state.jobs,
+                    "commands": state.commands,
                     "idle": state.idle.len(),
-                    "max_foreground": MAX_FOREGROUND,
-                    "max_connections": MAX_CONNECTIONS,
+                    "max_command_connections": MAX_COMMAND_CONNECTIONS,
                 }),
             ),
         }
@@ -582,7 +535,7 @@ impl SessionPool {
                 signature: route.signature(),
                 revision: route.revision().clone(),
                 revision_value: route.revision_value(),
-                role: Mutex::new(init.role),
+                role: init.role,
                 reused: init.reused,
                 io_timeout_secs: init.io_timeout_secs,
                 stats: init.stats,
@@ -624,8 +577,7 @@ impl SessionPool {
         let state = pool.state.lock().unwrap();
         json!({
             "idle": state.idle.len(),
-            "foreground": state.foreground,
-            "jobs": state.jobs,
+            "commands": state.commands,
             "terminals": state.terminals,
             "active": state.file_active + state.transfers,
             "transfers": state.transfers,
@@ -642,9 +594,7 @@ impl SessionPool {
             "last_error": state.last_error,
             "jump": crate::ssh::transport::diagnostics(),
             "limits": {
-                "max_foreground": MAX_FOREGROUND,
-                "max_jobs": MAX_JOBS,
-                "max_connections": MAX_CONNECTIONS,
+                "max_command_connections": MAX_COMMAND_CONNECTIONS,
                 "max_idle": MAX_IDLE,
                 "idle_ttl_secs": IDLE_TTL.as_secs(),
                 "file_operation_limit": FILE_OPERATION_LIMIT,
@@ -655,7 +605,7 @@ impl SessionPool {
 
 fn empty_diagnostics() -> Value {
     json!({
-        "idle": 0, "foreground": 0, "jobs": 0, "terminals": 0, "active": 0, "transfers": 0,
+        "idle": 0, "commands": 0, "terminals": 0, "active": 0, "transfers": 0,
         "connecting": 0, "terminal_connecting": 0,
         "total_connections": 0,
         "global_active_connections": crate::ssh::active_connection_count(),
@@ -664,9 +614,7 @@ fn empty_diagnostics() -> Value {
         "last_error": null,
         "jump": crate::ssh::transport::diagnostics(),
         "limits": {
-            "max_foreground": MAX_FOREGROUND,
-            "max_jobs": MAX_JOBS,
-            "max_connections": MAX_CONNECTIONS,
+            "max_command_connections": MAX_COMMAND_CONNECTIONS,
             "max_idle": MAX_IDLE,
             "idle_ttl_secs": IDLE_TTL.as_secs(),
             "file_operation_limit": FILE_OPERATION_LIMIT,
@@ -676,7 +624,7 @@ fn empty_diagnostics() -> Value {
 
 fn role_for(purpose: Purpose) -> LeaseRole {
     match purpose {
-        Purpose::Command => LeaseRole::Foreground,
+        Purpose::Command => LeaseRole::Command,
         Purpose::File => LeaseRole::File,
         Purpose::Transfer => LeaseRole::Transfer,
         Purpose::Terminal => LeaseRole::Terminal,
@@ -685,8 +633,7 @@ fn role_for(purpose: Purpose) -> LeaseRole {
 
 fn increment(state: &mut PoolState, role: LeaseRole) {
     match role {
-        LeaseRole::Foreground => state.foreground += 1,
-        LeaseRole::Job => state.jobs += 1,
+        LeaseRole::Command => state.commands += 1,
         LeaseRole::Terminal => state.terminals += 1,
         LeaseRole::File => state.file_active += 1,
         LeaseRole::Transfer => state.transfers += 1,
@@ -695,8 +642,7 @@ fn increment(state: &mut PoolState, role: LeaseRole) {
 
 fn decrement(state: &mut PoolState, role: LeaseRole) {
     match role {
-        LeaseRole::Foreground => state.foreground = state.foreground.saturating_sub(1),
-        LeaseRole::Job => state.jobs = state.jobs.saturating_sub(1),
+        LeaseRole::Command => state.commands = state.commands.saturating_sub(1),
         LeaseRole::Terminal => state.terminals = state.terminals.saturating_sub(1),
         LeaseRole::File => state.file_active = state.file_active.saturating_sub(1),
         LeaseRole::Transfer => state.transfers = state.transfers.saturating_sub(1),
@@ -718,8 +664,7 @@ fn decrement_connecting(state: &mut PoolState, purpose: Purpose) {
 
 fn total_connections(state: &PoolState) -> usize {
     state.idle.len()
-        + state.foreground
-        + state.jobs
+        + state.commands
         + state.terminals
         + state.file_active
         + state.transfers
@@ -747,7 +692,7 @@ fn transfer_limit(settings: &RuntimeSettings) -> usize {
 
 fn active_over_limit(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
     match purpose {
-        Purpose::Command => state.foreground + state.connecting >= MAX_FOREGROUND,
+        Purpose::Command => state.commands + state.connecting >= MAX_COMMAND_CONNECTIONS,
         Purpose::Terminal => {
             state.terminals + state.terminal_connecting >= settings.max_terminals.max(1)
         }
@@ -761,8 +706,8 @@ fn active_over_limit(state: &PoolState, purpose: Purpose, settings: &RuntimeSett
 fn creation_allowed(state: &PoolState, purpose: Purpose, settings: &RuntimeSettings) -> bool {
     match purpose {
         Purpose::Command => {
-            idle_count(state, Purpose::Command) + state.foreground + state.jobs + state.connecting
-                < MAX_CONNECTIONS
+            idle_count(state, Purpose::Command) + state.commands + state.connecting
+                < MAX_COMMAND_CONNECTIONS
         }
         Purpose::Terminal => true,
         Purpose::File => {
@@ -900,8 +845,8 @@ mod tests {
     }
 
     #[test]
-    fn job_role_sessions_reuse_the_command_partition() {
-        assert_eq!(LeaseRole::Job.purpose(), Purpose::Command);
+    fn command_leases_share_a_single_partition() {
+        assert_eq!(LeaseRole::Command.purpose(), Purpose::Command);
         let mut state = PoolState::default();
         state.idle.push(idle(Purpose::Command, "s1:0", 15));
         assert!(pop_idle(&mut state, "s1:0", Purpose::Command, 15).is_some());
@@ -939,7 +884,7 @@ mod tests {
                 signature: "s1:0".into(),
                 revision,
                 revision_value: 0,
-                role: Mutex::new(LeaseRole::File),
+                role: LeaseRole::File,
                 reused: false,
                 io_timeout_secs: 15,
                 stats: crate::ssh::ConnectionStats::default(),
@@ -955,9 +900,9 @@ mod tests {
     }
 
     #[test]
-    fn stale_foreground_lease_cannot_be_promoted_to_a_job() {
+    fn stale_command_lease_releases_its_slot_without_keeping_the_session() {
         let pool = pool();
-        pool.state.lock().unwrap().foreground = 1;
+        pool.state.lock().unwrap().commands = 1;
         let revision = ConnectionRevision::new();
         revision.bump();
         let lease = SessionLease {
@@ -966,7 +911,7 @@ mod tests {
                 signature: "s1:0".into(),
                 revision,
                 revision_value: 0,
-                role: Mutex::new(LeaseRole::Foreground),
+                role: LeaseRole::Command,
                 reused: false,
                 io_timeout_secs: 15,
                 stats: crate::ssh::ConnectionStats::default(),
@@ -975,10 +920,24 @@ mod tests {
             permit: None,
             released: false,
         };
-        assert!(!lease.handle().promote_to_job());
+        lease.release(true);
         let state = pool.state.lock().unwrap();
-        assert_eq!(state.foreground, 1);
-        assert_eq!(state.jobs, 0);
+        assert_eq!(state.commands, 0);
+        assert!(state.idle.is_empty());
+    }
+
+    #[test]
+    fn command_quota_stops_at_the_connection_limit() {
+        let settings = RuntimeSettings::default();
+        let mut state = PoolState {
+            commands: MAX_COMMAND_CONNECTIONS,
+            ..Default::default()
+        };
+        assert!(!creation_allowed(&state, Purpose::Command, &settings));
+        assert!(active_over_limit(&state, Purpose::Command, &settings));
+        state.commands = MAX_COMMAND_CONNECTIONS - 1;
+        assert!(creation_allowed(&state, Purpose::Command, &settings));
+        assert!(!active_over_limit(&state, Purpose::Command, &settings));
     }
 
     #[test]

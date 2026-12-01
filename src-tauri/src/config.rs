@@ -70,14 +70,17 @@ pub fn route_impact(state: &AppState, server_id: &str) -> Value {
         .into_iter()
         .filter(|t| ids.contains(&t.server_id))
         .count();
-    let jobs: usize = ids.iter().map(|id| state.jobs.active_count(id)).sum();
+    let sessions: usize = ids
+        .iter()
+        .map(|id| state.exec_sessions.active_count(id))
+        .sum();
     let transfers: usize = ids.iter().map(|id| state.transfers.active_count(id)).sum();
     serde_json::json!({
         "server_id": server_id,
         "dependent_servers": dependents,
         "terminals": terminals,
         "tunnels": tunnels,
-        "jobs": jobs,
+        "sessions": sessions,
         "transfers": transfers,
     })
 }

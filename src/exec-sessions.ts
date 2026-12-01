@@ -1,20 +1,21 @@
-export type JobStatus = "running" | "exited" | "closed" | "disconnected";
-export interface JobInfo {
-  job_id: string;
+export type ExecSessionStatus =
+  "running" | "exited" | "closed" | "disconnected";
+export interface ExecSessionInfo {
+  session_id: string;
   server_id: string;
   server_name: string;
   command: string;
   source: string;
   created_at: string;
-  status: JobStatus;
+  status: ExecSessionStatus;
   exit_code: number | null;
   error: string | null;
   duration_ms: number;
   stdout_end_cursor: number;
   stderr_end_cursor: number;
 }
-export interface JobOutput {
-  status: JobStatus;
+export interface ExecSessionOutput {
+  status: ExecSessionStatus;
   exit_code: number | null;
   error: string | null;
   stdout: string;
@@ -26,7 +27,7 @@ export interface JobOutput {
   stdout_has_more: boolean;
   stderr_has_more: boolean;
 }
-export const jobStatusLabels: Record<JobStatus, string> = {
+export const execSessionStatusLabels: Record<ExecSessionStatus, string> = {
   running: "运行中",
   exited: "已退出",
   closed: "已关闭",

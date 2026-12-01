@@ -41,14 +41,14 @@ pub fn capture(op: &Operation) -> AuditInput {
         }
         "exec" => {
             args["command"] = text(&op.command);
-            args["timeout_secs"] = json!(op.timeout_secs);
+            args["wait_secs"] = json!(op.wait_secs);
         }
-        "job" => {
-            args["action"] = text(&op.job_action);
-            if op.job_action != "list" {
-                args["job_id"] = text(&op.job_id);
+        "exec_session" => {
+            args["action"] = text(&op.session_action);
+            if op.session_action != "list" {
+                args["session_id"] = text(&op.session_id);
             }
-            if op.job_action == "read" {
+            if op.session_action == "read" {
                 args["stdout_cursor"] = json!(op.stdout_cursor);
                 args["stderr_cursor"] = json!(op.stderr_cursor);
                 args["wait_secs"] = json!(op.wait_secs);
@@ -155,8 +155,8 @@ pub fn log(
     result: &Result<Value>,
     elapsed: u64,
 ) -> Result<()> {
-    let event_kind = if op.kind == "job" && op.job_action == "finish" {
-        AuditEventKind::JobFinished
+    let event_kind = if op.kind == "exec_session" && op.session_action == "finish" {
+        AuditEventKind::ExecSessionFinished
     } else {
         AuditEventKind::ToolCall
     };
@@ -189,8 +189,8 @@ pub fn log_event(
     } else if op.kind == "exec" || (op.kind.starts_with("security_") && !op.command.is_empty()) {
         op.command.chars().take(1000).collect()
     } else {
-        if op.kind == "job" {
-            op.job_id.clone()
+        if op.kind == "exec_session" {
+            op.session_id.clone()
         } else {
             op.path.clone()
         }
@@ -228,8 +228,8 @@ pub fn log_event(
 }
 
 fn audit_related_id(op: &Operation, result: &Result<Value>) -> Option<String> {
-    if !op.job_id.is_empty() {
-        return Some(op.job_id.clone());
+    if !op.session_id.is_empty() {
+        return Some(op.session_id.clone());
     }
     if let Ok(value) = result {
         for pointer in [
@@ -281,7 +281,7 @@ fn classify_tool_call(op: &Operation, value: &Value) -> (AuditOutcome, Option<St
         "security_approve" => (AuditOutcome::Success, None),
         "security_reject" => (AuditOutcome::Rejected, Some("APPROVAL_REJECTED".into())),
         "exec" => {
-            if value.get("job_id").is_some() {
+            if value.get("session_id").is_some() {
                 return (AuditOutcome::Running, None);
             }
             if value["status"] == "disconnected" {
@@ -297,8 +297,8 @@ fn classify_tool_call(op: &Operation, value: &Value) -> (AuditOutcome, Option<St
                 (AuditOutcome::Success, None)
             }
         }
-        "job" => match value["status"].as_str() {
-            Some("failed") => (AuditOutcome::Failed, Some("JOB_FAILED".into())),
+        "exec_session" => match value["status"].as_str() {
+            Some("failed") => (AuditOutcome::Failed, Some("SESSION_FAILED".into())),
             _ => (AuditOutcome::Success, None),
         },
         "transfer" => match op.transfer_action.as_str() {
@@ -386,15 +386,20 @@ fn classify_audit(
             (outcome, Some(code.to_owned()))
         }
         Ok(value) => match event_kind {
-            AuditEventKind::JobFinished => match value["status"].as_str() {
+            AuditEventKind::ExecSessionFinished => match value["status"].as_str() {
                 Some("exited") => match value["exit_code"].as_i64() {
                     Some(0) => (AuditOutcome::Success, None),
                     Some(code) => (AuditOutcome::NonzeroExit, Some(format!("EXIT_{code}"))),
                     None => (AuditOutcome::Unknown, Some("EXIT_UNKNOWN".into())),
                 },
-                Some("closed") => (AuditOutcome::Cancelled, Some("JOB_CLOSED".into())),
-                Some("disconnected") => (AuditOutcome::Unknown, Some("JOB_DISCONNECTED".into())),
-                _ => (AuditOutcome::Unknown, Some("JOB_OUTCOME_UNKNOWN".into())),
+                Some("closed") => (AuditOutcome::Cancelled, Some("SESSION_CLOSED".into())),
+                Some("disconnected") => {
+                    (AuditOutcome::Unknown, Some("SESSION_DISCONNECTED".into()))
+                }
+                _ => (
+                    AuditOutcome::Unknown,
+                    Some("SESSION_OUTCOME_UNKNOWN".into()),
+                ),
             },
             AuditEventKind::TransferFinished => classify_transfer(value),
             AuditEventKind::ApprovalDecision => {
@@ -418,21 +423,21 @@ fn audit_summary(
     event_kind: AuditEventKind,
     outcome: AuditOutcome,
 ) -> String {
-    if event_kind == AuditEventKind::JobFinished {
+    if event_kind == AuditEventKind::ExecSessionFinished {
         return match outcome {
-            AuditOutcome::Success => format!("Job {}: 正常结束", op.job_id),
+            AuditOutcome::Success => format!("执行会话 {}: 正常结束", op.session_id),
             AuditOutcome::NonzeroExit => format!(
-                "Job {}: 非零退出 (Exit {})",
-                op.job_id,
+                "执行会话 {}: 非零退出 (Exit {})",
+                op.session_id,
                 result
                     .as_ref()
                     .ok()
                     .and_then(|value| value["exit_code"].as_i64())
                     .unwrap_or_default()
             ),
-            AuditOutcome::Cancelled => format!("Job {}: 已关闭", op.job_id),
-            AuditOutcome::Unknown => format!("Job {}: 结果未知", op.job_id),
-            _ => format!("Job {}: 失败", op.job_id),
+            AuditOutcome::Cancelled => format!("执行会话 {}: 已关闭", op.session_id),
+            AuditOutcome::Unknown => format!("执行会话 {}: 结果未知", op.session_id),
+            _ => format!("执行会话 {}: 失败", op.session_id),
         };
     }
     if event_kind == AuditEventKind::ApprovalDecision {
@@ -443,19 +448,21 @@ fn audit_summary(
         };
     }
     match result {
-        Ok(v) if op.kind == "exec" && v.get("job_id").is_some() => {
-            format!("已转入 Job: {}", v["job_id"])
+        Ok(v) if op.kind == "exec" && v.get("session_id").is_some() => {
+            format!("已转入执行会话: {}", v["session_id"])
         }
-        Ok(v) if op.kind == "job" => match op.job_action.as_str() {
+        Ok(v) if op.kind == "exec_session" => match op.session_action.as_str() {
             "read" => match (v["status"].as_str(), v["exit_code"].as_i64()) {
                 (Some("exited"), Some(code)) if code != 0 => {
-                    format!("Job {}: 已读取 · 任务 Exit {code}", op.job_id)
+                    format!("执行会话 {}: 已读取 · Exit {code}", op.session_id)
                 }
-                (Some("disconnected"), _) => format!("Job {}: 已读取 · 结果未知", op.job_id),
-                _ => format!("Job {}: 已读取", op.job_id),
+                (Some("disconnected"), _) => {
+                    format!("执行会话 {}: 已读取 · 结果未知", op.session_id)
+                }
+                _ => format!("执行会话 {}: 已读取", op.session_id),
             },
-            "close" => format!("Job {}: 已关闭", op.job_id),
-            _ => format!("Job {}: {}", op.job_id, v["status"]),
+            "close" => format!("执行会话 {}: 已关闭", op.session_id),
+            _ => format!("执行会话 {}: {}", op.session_id, v["status"]),
         },
         Ok(v) if op.kind == "transfer" && op.transfer_action != "list" => {
             format!("Transfer {}: {}", op.transfer_id, v["status"])
@@ -525,7 +532,9 @@ fn audit_response(op: &Operation, result: &Result<Value>) -> AuditResponse {
             truncated |= value["truncated"].as_bool().unwrap_or(false);
             json!({"stdout":stdout,"cursor":value["cursor"],"alive":value["alive"],"truncated":value["truncated"],"has_more":value["has_more"]})
         }
-        Ok(value) if op.kind == "exec" || (op.kind == "job" && op.job_action != "list") => {
+        Ok(value)
+            if op.kind == "exec" || (op.kind == "exec_session" && op.session_action != "list") =>
+        {
             let stdout = clip_text(
                 value["stdout"].as_str().unwrap_or(""),
                 16384,
@@ -539,7 +548,7 @@ fn audit_response(op: &Operation, result: &Result<Value>) -> AuditResponse {
             truncated |= value["truncated"].as_bool().unwrap_or(false);
             truncated |= value["stdout_has_more"].as_bool().unwrap_or(false)
                 || value["stderr_has_more"].as_bool().unwrap_or(false);
-            json!({"stdout": stdout, "stderr": stderr, "exit_code":value["exit_code"],"status":value["status"],"job_id":value["job_id"],"action":op.job_action,"error":value["error"],"next_stdout_cursor":value["next_stdout_cursor"],"next_stderr_cursor":value["next_stderr_cursor"],"stdout_truncated":value["stdout_truncated"],"stderr_truncated":value["stderr_truncated"]})
+            json!({"stdout": stdout, "stderr": stderr, "exit_code":value["exit_code"],"status":value["status"],"session_id":value["session_id"],"action":op.session_action,"error":value["error"],"next_stdout_cursor":value["next_stdout_cursor"],"next_stderr_cursor":value["next_stderr_cursor"],"stdout_truncated":value["stdout_truncated"],"stderr_truncated":value["stderr_truncated"]})
         }
         Ok(value) if op.kind == "read_file" => {
             json!({"bytes": value["content"].as_str().unwrap_or("").len(), "message":"读取完成，文件正文不写入操作记录"})
@@ -583,38 +592,38 @@ mod tests {
         let app = AppState::open(dir.path().to_path_buf()).unwrap();
         app.config.lock().unwrap().servers.push(Server {
             id: "s".into(),
-            mcp_permissions: Some(vec!["job".into(), "transfer".into()]),
+            mcp_permissions: Some(vec!["exec_session".into(), "transfer".into()]),
             ..Default::default()
         });
-        for kind in ["job", "transfer"] {
+        for kind in ["exec_session", "transfer"] {
             let op = Operation {
                 kind: kind.into(),
                 server_id: "s".into(),
-                job_action: "list".into(),
+                session_action: "list".into(),
                 transfer_action: "list".into(),
                 ..Default::default()
             };
             state::execute(app.clone(), op, "mcp").await.unwrap();
         }
         let op = Operation {
-            kind: "job".into(),
+            kind: "exec_session".into(),
             server_id: "s".into(),
-            job_action: "read".into(),
-            job_id: "job_missing".into(),
+            session_action: "read".into(),
+            session_id: "session_missing".into(),
             stdout_cursor: 123,
             ..Default::default()
         };
         assert!(state::execute(app.clone(), op, "mcp").await.is_err());
         let audits = app.audit.lock().unwrap();
         assert_eq!(audits.len(), 3);
-        assert!(audits[0].response.as_ref().unwrap().data["jobs"].is_array());
+        assert!(audits[0].response.as_ref().unwrap().data["sessions"].is_array());
         assert!(audits[1].response.as_ref().unwrap().data["transfers"].is_array());
         let response = audits[2].response.as_ref().unwrap();
         assert_eq!(
             response.input.as_ref().unwrap().data["arguments"]["stdout_cursor"],
             123
         );
-        assert_eq!(response.data["code"], "JOB_NOT_FOUND");
+        assert_eq!(response.data["code"], "SESSION_NOT_FOUND");
         assert!(response.data["message"].is_string());
         assert!(response.data.get("error").is_none());
     }
@@ -627,7 +636,7 @@ mod tests {
             kind: "exec".into(),
             server_id: "s".into(),
             command: format!("echo {}", "x".repeat(1200)),
-            timeout_secs: 30,
+            wait_secs: 30,
             ..Default::default()
         };
         let server = Server {
@@ -658,7 +667,7 @@ mod tests {
         db.export_audits(&Default::default(), &mut output).unwrap();
         let entries: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(
-            entries[0]["response"]["input"]["data"]["arguments"]["timeout_secs"],
+            entries[0]["response"]["input"]["data"]["arguments"]["wait_secs"],
             30
         );
         let legacy: crate::model::AuditResponse =
@@ -670,12 +679,12 @@ mod tests {
         let mut op = Operation {
             kind: "exec".into(),
             command: "echo hello".into(),
-            timeout_secs: 30,
+            wait_secs: 30,
             ..Default::default()
         };
         let input = capture(&op);
         assert_eq!(input.data["arguments"]["command"], "echo hello");
-        assert_eq!(input.data["arguments"]["timeout_secs"], 30);
+        assert_eq!(input.data["arguments"]["wait_secs"], 30);
         assert!(!input.truncated);
         op.command = "中".repeat(10000);
         let input = capture(&op);

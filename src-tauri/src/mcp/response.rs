@@ -50,13 +50,13 @@ fn list(value: &Value, present: impl Fn(&Value) -> Value) -> Value {
 pub fn success(op: &Operation, value: &Value) -> CallToolResult {
     let compact = match op.kind.as_str() {
         "exec" => return command_output(value, true),
-        "job" => match op.job_action.as_str() {
-            "list" => json!({"jobs":list(&value["jobs"], |job| {
-                let mut item = select(job, &["job_id", "status", "exit_code"]);
-                item["command"] = json!(bounded(field(job, "command"), 200));
+        "exec_session" => match op.session_action.as_str() {
+            "list" => json!({"sessions":list(&value["sessions"], |session| {
+                let mut item = select(session, &["session_id", "status", "exit_code"]);
+                item["command"] = json!(bounded(field(session, "command"), 200));
                 item
             })}),
-            "close" => return job_close(value),
+            "close" => return exec_session_close(value),
             _ => return command_output(value, false),
         },
         "read_file" => return read_file(value),
@@ -146,13 +146,13 @@ fn tunnel(value: &Value) -> Value {
     item
 }
 
-fn job_close(value: &Value) -> CallToolResult {
+fn exec_session_close(value: &Value) -> CallToolResult {
     if field(value, "status") != "exited" {
-        return text("Job session closed. Remote process may still be running.");
+        return text("Execution session closed.\nRemote process may still be running.");
     }
     text(match value["exit_code"].as_i64() {
-        Some(code) => format!("Job already exited with code {code}."),
-        None => "Job already exited.".into(),
+        Some(code) => format!("Execution session already exited with code {code}."),
+        None => "Execution session already exited.".into(),
     })
 }
 
@@ -231,8 +231,8 @@ fn more_cursors(value: &Value, parts: &mut Vec<String>) {
 }
 
 fn command_output(value: &Value, foreground: bool) -> CallToolResult {
-    let job_id = field(value, "job_id");
-    let handoff = foreground && !job_id.is_empty();
+    let session_id = field(value, "session_id");
+    let handoff = foreground && !session_id.is_empty();
     let body = streams(value);
     let status = field(value, "status");
     let running = status == "running";
@@ -294,7 +294,7 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
             if status == "disconnected" {
                 "Disconnected; execution outcome unknown. Inspect remote state before retrying"
             } else if status == "closed" {
-                "Job session closed; remote process may still be running"
+                "Execution session closed; remote process may still be running"
             } else {
                 status
             }
@@ -308,13 +308,13 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
         }
     }
     if handoff {
-        status_parts.push(format!("job_id={job_id}"));
+        status_parts.push(format!("session_id={session_id}"));
         for name in ["stdout", "stderr"] {
             let cursor = value[format!("next_{name}_cursor")].as_u64().unwrap_or(0);
             status_parts.push(format!("{name}_cursor={cursor}"));
         }
         if running || more {
-            status_parts.push("Use job.read to continue".into());
+            status_parts.push("Use exec_session.read to continue".into());
         }
     }
     if !status_parts.is_empty() {
@@ -595,11 +595,11 @@ fn error_text(error: &Value) -> String {
         result.push_str(&format!("\nRemoved entries: {removed}"));
     }
     if details["channel_closed"] == true {
-        result.push_str("\nSSH execution session closed. Remote process may still be running.");
+        result.push_str("\nExecution session closed.\nRemote process may still be running.");
     }
-    if code == "JOB_CLOSE_PENDING" {
-        if let Some(job_id) = details["job_id"].as_str() {
-            result.push_str(&format!("\nJob ID: {job_id}"));
+    if code == "SESSION_CLOSE_PENDING" {
+        if let Some(session_id) = details["session_id"].as_str() {
+            result.push_str(&format!("\nSession ID: {session_id}"));
         }
     }
     if details["outcome_unknown"] == true || code == "COMMIT_STATUS_UNKNOWN" {
@@ -611,8 +611,8 @@ fn error_text(error: &Value) -> String {
         if !described {
             result.push_str("\nOutcome unknown.");
         }
-        if let Some(job_id) = details["job_id"].as_str() {
-            result.push_str(&format!("\nJob ID: {job_id}"));
+        if let Some(session_id) = details["session_id"].as_str() {
+            result.push_str(&format!("\nSession ID: {session_id}"));
         }
         if !message.contains("before retrying") {
             result.push_str("\nInspect remote state before retrying.");
@@ -700,24 +700,24 @@ mod tests {
     fn exec_handoff_returns_output_and_continuation_cursors() {
         let result = present(
             "exec",
-            json!({"job_id":"job_123","status":"running","stdout":"loading\n","next_stdout_cursor":8,"next_stderr_cursor":0}),
+            json!({"session_id":"exec_123","status":"running","stdout":"loading\n","next_stdout_cursor":8,"next_stderr_cursor":0}),
         );
         assert_eq!(
             blocks(&result),
-            ["loading\n", "[Running; job_id=job_123; stdout_cursor=8; stderr_cursor=0; Use job.read to continue]"]
+            ["loading\n", "[Running; session_id=exec_123; stdout_cursor=8; stderr_cursor=0; Use exec_session.read to continue]"]
         );
         let result = present(
             "exec",
-            json!({"job_id":"job_123","status":"exited","exit_code":0}),
+            json!({"session_id":"exec_123","status":"exited","exit_code":0}),
         );
         assert_eq!(
             blocks(&result),
-            ["[Exited 0; job_id=job_123; stdout_cursor=0; stderr_cursor=0]"]
+            ["[Exited 0; session_id=exec_123; stdout_cursor=0; stderr_cursor=0]"]
         );
     }
 
     #[test]
-    fn job_reads_report_incremental_cursors_status_and_lost_bytes() {
+    fn session_reads_report_incremental_cursors_status_and_lost_bytes() {
         let result = command_output(
             &json!({
                 "stdout":"loading\n", "status":"running",
@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn job_reads_keep_buffered_output_reachable_after_the_task_stopped() {
+    fn session_reads_keep_buffered_output_reachable_after_the_task_stopped() {
         let result = command_output(
             &json!({
                 "stdout":"buffered", "status":"closed",
@@ -778,32 +778,35 @@ mod tests {
             blocks(&result),
             [
                 "buffered",
-                "[Job session closed; remote process may still be running; more output available; stdout_cursor=8; stderr_cursor=4]"
+                "[Execution session closed; remote process may still be running; more output available; stdout_cursor=8; stderr_cursor=4]"
             ]
         );
     }
 
     #[test]
-    fn job_close_reports_the_actual_state_instead_of_a_fixed_confirmation() {
+    fn exec_session_close_reports_the_actual_state_instead_of_a_fixed_confirmation() {
         let op = Operation {
-            kind: "job".into(),
-            job_action: "close".into(),
-            job_id: "job_1".into(),
+            kind: "exec_session".into(),
+            session_action: "close".into(),
+            session_id: "session_1".into(),
             ..Default::default()
         };
         let closed = success(
             &op,
-            &json!({"job_id":"job_1","status":"closed","closed":true}),
+            &json!({"session_id":"session_1","status":"closed","closed":true}),
         );
         assert_eq!(
             blocks(&closed),
-            ["Job session closed. Remote process may still be running."]
+            ["Execution session closed.\nRemote process may still be running."]
         );
         let exited = success(
             &op,
-            &json!({"job_id":"job_1","status":"exited","exit_code":7,"closed":true}),
+            &json!({"session_id":"session_1","status":"exited","exit_code":7,"closed":true}),
         );
-        assert_eq!(blocks(&exited), ["Job already exited with code 7."]);
+        assert_eq!(
+            blocks(&exited),
+            ["Execution session already exited with code 7."]
+        );
     }
 
     #[test]
@@ -849,7 +852,7 @@ mod tests {
         );
         assert_eq!(
             blocks(&failure(&op, &error)),
-            ["EXEC_TIMEOUT: Command exceeded the wait; session retention is disabled\nSSH execution session closed. Remote process may still be running.\nInspect remote state before retrying."]
+            ["EXEC_TIMEOUT: Command exceeded the wait; session retention is disabled\nExecution session closed.\nRemote process may still be running.\nInspect remote state before retrying."]
         );
     }
 
@@ -893,8 +896,8 @@ mod tests {
     }
 
     #[test]
-    fn job_and_terminal_keep_cursors_when_output_was_lost_or_needs_draining() {
-        let job = command_output(
+    fn session_and_terminal_keep_cursors_when_output_was_lost_or_needs_draining() {
+        let session = command_output(
             &json!({
                 "stdout":"output", "status":"exited", "exit_code":0, "stdout_has_more":true,
                 "stdout_truncated":true, "next_stdout_cursor":400, "next_stderr_cursor":7
@@ -902,13 +905,13 @@ mod tests {
             false,
         );
         assert_eq!(
-            blocks(&job),
+            blocks(&session),
             [
                 "output",
                 "[Exited 0; more output available; stdout_cursor=400]\n[Earlier stdout lost.\nContinuing from stdout_cursor=400.]"
             ]
         );
-        assert_eq!(job.structured_content, None);
+        assert_eq!(session.structured_content, None);
         let terminal = present(
             "terminal_read",
             json!({

@@ -9,7 +9,7 @@ pub const MAX_INLINE_TRANSFER_MIB: u64 = 256;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 5;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -39,8 +39,8 @@ pub struct RuntimeSettings {
     pub connect_timeout_secs: u64,
     pub io_timeout_secs: u64,
     pub handshake_timeout_secs: u64,
-    pub command_timeout_secs: u64,
-    pub exec_timeout_to_job: bool,
+    pub command_wait_secs: u64,
+    pub retain_exec_session: bool,
     pub max_terminals: usize,
     pub advanced_mcp_tools: AdvancedMcpTools,
     pub transfers: crate::transfer::TransferSettings,
@@ -89,8 +89,8 @@ impl Default for RuntimeSettings {
             connect_timeout_secs: 8,
             io_timeout_secs: 15,
             handshake_timeout_secs: 15,
-            command_timeout_secs: 30,
-            exec_timeout_to_job: false,
+            command_wait_secs: 30,
+            retain_exec_session: false,
             max_terminals: 32,
             advanced_mcp_tools: AdvancedMcpTools::default(),
             transfers: crate::transfer::TransferSettings::default(),
@@ -151,7 +151,7 @@ impl RuntimeSettings {
         );
         anyhow::ensure!(
             (1..=300).contains(&self.io_timeout_secs)
-                && (1..=300).contains(&self.command_timeout_secs),
+                && (1..=300).contains(&self.command_wait_secs),
             "I/O and command timeouts must be 1-300 seconds"
         );
         anyhow::ensure!(
@@ -315,6 +315,14 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
     object
         .entry("approval_mode")
         .or_insert(serde_json::json!(true));
+    for (old, new) in [
+        ("command_timeout_secs", "command_wait_secs"),
+        ("exec_timeout_to_job", "retain_exec_session"),
+    ] {
+        if let Some(value) = object.remove(old) {
+            object.entry(new).or_insert(value);
+        }
+    }
     object.insert(
         "settings_version".into(),
         serde_json::json!(SETTINGS_VERSION),
@@ -464,7 +472,7 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "edit_file",
     "remove_path",
     "exec",
-    "job",
+    "exec_session",
     "upload_file",
     "download_file",
     "transfer",
@@ -474,17 +482,22 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "terminal_write",
     "terminal_close",
 ];
+fn granted(permissions: &[String], kind: &str) -> bool {
+    permissions.iter().any(|permission| permission == kind)
+        || (kind == "exec_session" && permissions.iter().any(|permission| permission == "job"))
+}
+
 impl Server {
     pub fn permits_mcp(&self, kind: &str) -> bool {
         if !self.enabled || !self.mcp_enabled || !MCP_OPERATIONS.contains(&kind) {
             return false;
         }
         if let Some(permissions) = &self.mcp_permissions {
-            return permissions.iter().any(|permission| permission == kind)
-                && (kind != "edit_file" || permissions.iter().any(|p| p == "read_file"));
+            return granted(permissions, kind)
+                && (kind != "edit_file" || granted(permissions, "read_file"));
         }
         match kind {
-            "exec" => self.allow_exec,
+            "exec" | "exec_session" => self.allow_exec,
             "write_file" => self.allow_write,
             "list_terminals" | "terminal_open" | "terminal_read" | "terminal_write"
             | "terminal_close" => self.allow_terminal,
@@ -557,7 +570,7 @@ impl AuditOutcome {
 pub enum AuditEventKind {
     #[default]
     ToolCall,
-    JobFinished,
+    ExecSessionFinished,
     ApprovalDecision,
     TransferFinished,
 }
@@ -566,7 +579,7 @@ impl AuditEventKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ToolCall => "tool_call",
-            Self::JobFinished => "job_finished",
+            Self::ExecSessionFinished => "exec_session_finished",
             Self::ApprovalDecision => "approval_decision",
             Self::TransferFinished => "transfer_finished",
         }
@@ -574,7 +587,7 @@ impl AuditEventKind {
 
     pub fn from_db(value: &str) -> Self {
         match value {
-            "job_finished" => Self::JobFinished,
+            "exec_session_finished" | "job_finished" => Self::ExecSessionFinished,
             "approval_decision" => Self::ApprovalDecision,
             "transfer_finished" => Self::TransferFinished,
             _ => Self::ToolCall,
@@ -634,9 +647,7 @@ pub struct Operation {
     pub cursor: u64,
     pub cols: u32,
     pub rows: u32,
-    pub timeout_secs: u64,
-    pub job_action: String,
-    pub job_id: String,
+    pub session_action: String,
     pub stdout_cursor: u64,
     pub stderr_cursor: u64,
     pub wait_secs: u64,

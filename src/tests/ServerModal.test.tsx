@@ -237,7 +237,7 @@ test("port forwarding is opt-in and grants its four independent actions", async 
     ]),
   );
 });
-test("writing and command categories include dependencies and jobs", async () => {
+test("writing and command categories include dependencies and execution sessions", async () => {
   const user = userEvent.setup();
   const save = mount();
   await user.click(box("文件写入"));
@@ -248,7 +248,7 @@ test("writing and command categories include dependencies and jobs", async () =>
       "write_file",
       "edit_file",
       "exec",
-      "job",
+      "exec_session",
     ]),
   );
 });
@@ -318,7 +318,7 @@ test("select all cannot grant deletion under protection", async () => {
   await user.click(screen.getByRole("button", { name: "全选" }));
   const grants = await submit(user, save);
   expect(grants).not.toContain("remove_path");
-  expect(grants).toContain("job");
+  expect(grants).toContain("exec_session");
 });
 test("deletion is independently grantable after protection is disabled", async () => {
   const user = userEvent.setup();

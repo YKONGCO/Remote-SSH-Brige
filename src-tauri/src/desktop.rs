@@ -404,8 +404,8 @@ fn protected_rules() -> serde_json::Value {
     serde_json::json!({"builtin": security::policy::builtin_rules()})
 }
 #[tauri::command]
-fn list_jobs(state: Shared<'_>) -> serde_json::Value {
-    serde_json::json!({"jobs":state.jobs.list()})
+fn list_exec_sessions(state: Shared<'_>) -> serde_json::Value {
+    serde_json::json!({"sessions":state.exec_sessions.list()})
 }
 #[tauri::command]
 async fn list_port_forwards(state: Shared<'_>) -> Result<serde_json::Value, String> {
@@ -445,10 +445,10 @@ async fn port_forward(
         .map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
-async fn job(
+async fn exec_session(
     state: Shared<'_>,
     server_id: String,
-    job_id: String,
+    session_id: String,
     action: String,
     stdout_cursor: Option<u64>,
     stderr_cursor: Option<u64>,
@@ -456,16 +456,16 @@ async fn job(
     let shared = state.inner().clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let op = model::Operation {
-            kind: "job".into(),
+            kind: "exec_session".into(),
             server_id: server_id.clone(),
-            job_id,
-            job_action: action,
+            session_id,
+            session_action: action,
             stdout_cursor: stdout_cursor.unwrap_or(0),
             stderr_cursor: stderr_cursor.unwrap_or(0),
             ..Default::default()
         };
-        let result = shared.jobs.operate_desktop(&op);
-        if op.job_action == "close" {
+        let result = shared.exec_sessions.operate_desktop(&op);
+        if op.session_action == "close" {
             let server = shared.server(&server_id).unwrap_or_else(|_| model::Server {
                 id: server_id.clone(),
                 name: server_id,
@@ -745,12 +745,12 @@ pub fn run() {
             configure_mcp_client,
             runtime_settings,
             protected_rules,
-            list_jobs,
+            list_exec_sessions,
             list_port_forwards,
             delete_port_forward,
             delete_audits,
             port_forward,
-            job,
+            exec_session,
             pending_approvals,
             resolve_approval,
             save_runtime_settings,
@@ -775,7 +775,9 @@ pub fn run() {
         .expect("启动 Remote SSH Brige 失败")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Arc<state::AppState>>().jobs.close_all();
+                app.state::<Arc<state::AppState>>()
+                    .exec_sessions
+                    .close_all();
                 app.state::<Arc<state::AppState>>().transfers.pause_all();
                 app.state::<Arc<state::AppState>>().tunnels.stop_all();
             }

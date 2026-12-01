@@ -20,15 +20,15 @@ import type {
 import { chooseBrowserSave } from "./save-file";
 import { newServer } from "./types";
 import { clientNames } from "./mcp-clients";
-import type { JobInfo } from "./jobs";
+import type { ExecSessionInfo } from "./exec-sessions";
 import type { TunnelInfo } from "./tunnels";
 const demoTunnels: TunnelInfo[] = [];
 export const desktop = isTauri();
 let demoSettings = { ...defaultRuntimeSettings };
 const now = Date.now();
-const demoJobs: JobInfo[] = [
+const demoSessions: ExecSessionInfo[] = [
   {
-    job_id: "job_demo_running",
+    session_id: "exec_demo_running",
     server_id: "demo-1",
     server_name: "生产服务器",
     command: "tail -f /var/log/app.log",
@@ -42,7 +42,7 @@ const demoJobs: JobInfo[] = [
     stderr_end_cursor: 0,
   },
   {
-    job_id: "job_demo_exited",
+    session_id: "exec_demo_exited",
     server_id: "demo-2",
     server_name: "开发服务器",
     command: "sleep 40 && echo completed",
@@ -262,35 +262,36 @@ export async function api<T = unknown>(
     if (request.action === "close") item.status = "closed";
     return { ...item } as T;
   }
-  if (command === "list_jobs")
+  if (command === "list_exec_sessions")
     return {
-      jobs: demoJobs.map((job) => ({
-        ...job,
+      sessions: demoSessions.map((session) => ({
+        ...session,
         duration_ms:
-          job.status === "running"
-            ? Date.now() - Date.parse(job.created_at)
-            : job.duration_ms,
+          session.status === "running"
+            ? Date.now() - Date.parse(session.created_at)
+            : session.duration_ms,
       })),
     } as T;
-  if (command === "job") {
-    const job = demoJobs.find(
-      (item) => item.job_id === args.jobId && item.server_id === args.serverId,
+  if (command === "exec_session") {
+    const session = demoSessions.find(
+      (item) =>
+        item.session_id === args.sessionId && item.server_id === args.serverId,
     );
-    if (!job) throw new Error("Job 不存在或已过期");
-    if (args.action === "close" && job.status === "running") {
-      job.status = "closed";
-      job.duration_ms = Date.now() - Date.parse(job.created_at);
+    if (!session) throw new Error("执行会话不存在或已过期");
+    if (args.action === "close" && session.status === "running") {
+      session.status = "closed";
+      session.duration_ms = Date.now() - Date.parse(session.created_at);
     }
     const stdout = new TextEncoder().encode(
-      job.job_id === "job_demo_exited"
+      session.session_id === "exec_demo_exited"
         ? "completed\n"
         : "Worker started.\nWaiting for output...\n",
     );
     return {
-      job_id: job.job_id,
-      server_id: job.server_id,
-      status: job.status,
-      exit_code: job.exit_code,
+      session_id: session.session_id,
+      server_id: session.server_id,
+      status: session.status,
+      exit_code: session.exit_code,
       error: null,
       stdout: new TextDecoder().decode(
         stdout.slice(Number(args.stdoutCursor || 0)),
@@ -345,7 +346,7 @@ export async function api<T = unknown>(
       connect_timeout_secs: [1, 120],
       io_timeout_secs: [1, 300],
       handshake_timeout_secs: [1, 120],
-      command_timeout_secs: [1, 300],
+      command_wait_secs: [1, 300],
       max_terminals: [1, 64],
     };
     if (typeof next.mcp_auto_start !== "boolean")
@@ -504,7 +505,7 @@ export async function api<T = unknown>(
       dependent_servers: [],
       terminals: 0,
       tunnels: 0,
-      jobs: 0,
+      sessions: 0,
       transfers: 0,
     } as T;
   if (command === "remove_server") {

@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { Copy, RefreshCw, X } from "lucide-react";
 import { api } from "../api";
-import { labels, type Audit, type AuditOutcome } from "../types";
+import {
+  isExecSession,
+  labels,
+  sessionReference,
+  type Audit,
+  type AuditOutcome,
+} from "../types";
 import { ModalFrame, DialogTitle } from "./ModalFrame";
 import { Button } from "./ui/button";
 
@@ -218,7 +224,7 @@ export function AuditDetails({
             <span>{labels[detail.kind] || detail.kind}</span>
             <span>{detail.server_name}</span>
             <span>{detail.source === "mcp" ? "MCP" : "手动操作"}</span>
-            {detail.kind === "job" && detail.summary && (
+            {isExecSession(detail.kind) && detail.summary && (
               <span>{detail.summary}</span>
             )}
             {detail.reason_code && <span>{detail.reason_code}</span>}
@@ -315,14 +321,15 @@ export function AuditDetails({
                 ))}
               </dl>
             ) : (detail.kind === "exec" ||
-                detail.kind === "job" ||
+                isExecSession(detail.kind) ||
                 detail.kind === "terminal_read") &&
               data &&
               typeof data.stdout === "string" ? (
               <>
-                {typeof data.job_id === "string" && (
+                {sessionReference(data) && (
                   <p className="audit-message">
-                    后台任务：{data.job_id} · {String(data.status || "—")}
+                    执行会话：{sessionReference(data)} ·{" "}
+                    {String(data.status || "—")}
                   </p>
                 )}
                 {failureMessage && (
