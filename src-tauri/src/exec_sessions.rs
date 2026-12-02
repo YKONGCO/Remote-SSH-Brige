@@ -126,14 +126,17 @@ impl Buffer {
                 bytes.truncate(valid);
             }
         }
-        if bytes.is_empty() && pos < self.end {
-            // Nothing decodable starts here: skip the split character so the cursor moves on.
-            let mut next = if pos < head_end && self.head_ends_mid_char(pos) {
+        // Nothing decodable remains only when a character was cut by the
+        // eviction gap between head and tail; a character that merely has not
+        // been fully received yet must keep the cursor where it is so the
+        // caller waits for the remaining bytes.
+        if bytes.is_empty() && pos < self.end && tail_start > head_end {
+            let boundary = if pos < head_end && self.head_ends_mid_char(pos) {
                 tail_start
             } else {
                 pos
             };
-            next = (next + self.continuation_run(next)).max(pos + 1);
+            let next = (boundary + self.continuation_run(boundary)).max(pos + 1);
             omitted += next - pos;
             pos = next.min(self.end);
         }
@@ -733,16 +736,94 @@ mod tests {
         }
         let mut cursor = 0;
         let mut collected = String::new();
-        loop {
-            let chunk = buffer.read(cursor, 97, false);
-            assert!(chunk.next > cursor, "cursor must advance from {cursor}");
+        while cursor < buffer.end {
+            let mut chunk = buffer.read(cursor, 97, false);
+            if chunk.next == cursor {
+                // The character is not fully received: a live session would
+                // wait for more bytes; here everything is already buffered,
+                // so finish like the real wait loop does and decode lossily.
+                chunk = buffer.read(cursor, 97, true);
+            }
             collected.push_str(&chunk.text);
             cursor = chunk.next;
-            if cursor >= buffer.end {
-                break;
-            }
         }
         assert_eq!(collected, expected);
+    }
+
+    #[test]
+    fn an_incomplete_character_waits_instead_of_being_skipped() {
+        let mut buffer = Buffer::default();
+        buffer.append(&[0xE4]);
+        let chunk = buffer.read(0, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", 0, 0));
+        let chunk = buffer.read(0, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", 0, 0));
+        // Once finished, the read ends normally with a lossy replacement.
+        let chunk = buffer.read(0, CAPACITY, true);
+        assert_eq!(chunk.next, 1);
+        assert!(chunk.text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn a_partially_received_character_is_completed_by_later_bytes() {
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        manager.publish(&session);
+        session.data.lock().unwrap().output.append(&[0xE4]);
+        let op = Operation {
+            server_id: "server".into(),
+            session_id: session.id.clone(),
+            session_action: "read".into(),
+            cursor: 0,
+            wait_secs: 0,
+            ..Default::default()
+        };
+        let page = manager.operate_with_limit(&op, &None, READ_BUDGET).unwrap();
+        assert_eq!(page["status"], "running");
+        assert_eq!(page["cursor"], 0);
+        assert_eq!(page["output"], "");
+        assert_eq!(page["omitted"], 0);
+        session
+            .data
+            .lock()
+            .unwrap()
+            .output
+            .append(&[0xB8, 0xAD, b'\n']);
+        let page = manager.operate_with_limit(&op, &None, READ_BUDGET).unwrap();
+        assert_eq!(page["output"], "中\n");
+        assert_eq!(page["cursor"], 4);
+        assert_eq!(page["omitted"], 0);
+    }
+
+    #[test]
+    fn waiting_read_unblocks_when_the_character_completes() {
+        let manager = ExecSessionManager::default();
+        let session = Arc::new(ExecSession::new("server"));
+        manager.publish(&session);
+        session.data.lock().unwrap().output.append(&[0xE4]);
+        let writer = session.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut data = writer.data.lock().unwrap();
+            data.output.append(&[0xB8, 0xAD, b'\n']);
+            writer.changed.notify_all();
+        });
+        let op = Operation {
+            server_id: "server".into(),
+            session_id: session.id.clone(),
+            session_action: "read".into(),
+            cursor: 0,
+            wait_secs: 2,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let page = manager.operate_with_limit(&op, &None, READ_BUDGET).unwrap();
+        assert_eq!(page["output"], "中\n");
+        assert_eq!(page["cursor"], 4);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the read must unblock before the deadline"
+        );
     }
     #[test]
     fn unicode_split_across_reads_is_not_replaced_or_lost() {

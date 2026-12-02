@@ -55,6 +55,7 @@ impl ExecWorker {
     }
 
     fn work(&mut self) -> Outcome {
+        self.send_eof();
         let mut bytes = [0; 8192];
         loop {
             let closing = self.session.data.lock().unwrap().close;
@@ -118,6 +119,33 @@ impl ExecWorker {
             }
         }
         Ok(channel.eof())
+    }
+
+    /// Closes the remote stdin of the submitted command. The SSH session is
+    /// already non-blocking: EAGAIN is retried a bounded number of times while
+    /// output keeps flowing; other failures are logged and never resend the
+    /// command. An explicit exit status always outranks an EOF problem.
+    fn send_eof(&mut self) {
+        let mut bytes = [0; 8192];
+        for _ in 0..50 {
+            let Some(channel) = self.channel.as_mut() else {
+                return;
+            };
+            match channel.send_eof() {
+                Ok(()) => return,
+                // The EOF was already sent (-27): nothing left to do.
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-27) => return,
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                    let _ = self.pump(&mut bytes);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => {
+                    eprintln!("Failed to close remote stdin after submitting a command: {error}");
+                    return;
+                }
+            }
+        }
+        eprintln!("Remote stdin could not be closed; the command may be waiting for input");
     }
 
     fn settle(
@@ -204,21 +232,6 @@ fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
     Ok(std::str::from_utf8(&output[start..end])
         .context("Login PATH is not UTF-8")?
         .to_owned())
-}
-
-/// Closes the remote stdin of a submitted command, retrying briefly while the
-/// session is non-blocking. Failures never resend the command.
-fn send_stdin_eof(channel: &mut ssh2::Channel) {
-    for _ in 0..50 {
-        match channel.send_eof() {
-            Ok(()) => return,
-            Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            // Already sent (-27) or unsupported: the command itself is unaffected.
-            Err(_) => return,
-        }
-    }
 }
 
 fn acquire_channel(
@@ -326,6 +339,19 @@ pub(crate) fn execute(
             )
         })?;
     crate::operation::guard_commit(state, route, cancel)?;
+    // Waiting for a pooled connection may have taken a while: re-check the
+    // live permissions before anything is sent to the server. Commands that
+    // were already submitted are never re-validated.
+    if source == "mcp" {
+        let live = state
+            .server(&server.id)
+            .map_err(|error| crate::error::with_stage(error, "authorization"))?;
+        crate::files::require_mcp_permissions(&live, &["exec"])
+            .map_err(|error| crate::error::with_stage(error, "authorization"))?;
+    }
+    let live_settings = state.settings.lock().unwrap().clone();
+    crate::security::check(&live_settings, op, source)
+        .map_err(|error| crate::error::with_stage(error, "policy"))?;
     let reused = lease.reused();
 
     {
@@ -349,8 +375,8 @@ pub(crate) fn execute(
             json!({"session_id":session.id,"outcome_unknown":true,"reason":reason}),
         ));
     }
-    // Commands run non-interactively: nothing may wait on stdin after submission.
-    send_stdin_eof(&mut channel);
+    // Commands run non-interactively: stdin is closed by the worker while it
+    // pumps output, so nothing may wait on stdin after submission.
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,
