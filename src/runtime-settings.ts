@@ -1,6 +1,6 @@
 export const MAX_TRANSFER_MIB = 8_589_934_591;
 export const RUNTIME_SETTINGS_CHANGED = "runtime-settings-changed";
-export const SETTINGS_VERSION = 4;
+export const SETTINGS_VERSION = 5;
 export interface CommandPolicy {
   protected_commands: string[];
   allow_pipes: boolean;
@@ -108,8 +108,8 @@ export interface RuntimeSettings {
   io_timeout_secs: number;
   handshake_timeout_secs: number;
   transfers: TransferSettings;
-  command_timeout_secs: number;
-  exec_timeout_to_job: boolean;
+  command_wait_secs: number;
+  retain_exec_session: boolean;
   max_terminals: number;
   advanced_mcp_tools: AdvancedMcpTools;
 }
@@ -150,8 +150,8 @@ export const defaultRuntimeSettings: RuntimeSettings = {
   io_timeout_secs: 15,
   handshake_timeout_secs: 15,
   transfers: { ...defaultTransferSettings },
-  command_timeout_secs: 30,
-  exec_timeout_to_job: false,
+  command_wait_secs: 30,
+  retain_exec_session: false,
   max_terminals: 32,
   advanced_mcp_tools: { ...defaultAdvancedMcpTools },
 };

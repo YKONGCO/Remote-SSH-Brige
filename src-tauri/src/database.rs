@@ -55,7 +55,7 @@ const AUDIT_FILTER: &str = "source='mcp' AND sequence <= ?1 AND
     OR (?2 IN ('failed','error') AND outcome='failed')
     OR (?2='nonzero' AND outcome='nonzero_exit')
     OR (?2='security' AND (kind LIKE 'security_%' OR outcome IN ('action_required','rejected')))
-    OR (?2='exec' AND kind IN ('exec','job'))
+    OR (?2='exec' AND kind IN ('exec','exec_session','job'))
     OR (?2='files' AND kind IN ('list_files','read_file','preview_file','write_file','edit_file','remove_path','mkdir','remove','rename','upload','download','upload_file','download_file','transfer')))
     AND (?3='' OR instr(lower(server_name || ' ' || detail || ' ' || kind), lower(?3)) > 0)
     AND (?4 IS NULL OR julianday(time) >= julianday(?4))

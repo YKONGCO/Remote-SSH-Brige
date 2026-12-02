@@ -179,7 +179,7 @@ impl RemoteMcp {
                 && !command_policy.exec_disabled
                 && !policy.remote_read_only;
             let approval_available = exec_available && policy.approval_mode;
-            let capabilities: Vec<_> = server
+            let available: Vec<_> = server
                 .effective_mcp_permissions()
                 .into_iter()
                 .filter(|kind| *kind != "remove_path" || !policy.deletion_protection)
@@ -214,11 +214,23 @@ impl RemoteMcp {
                 .collect();
             Ok(match a.topic {
                 ServerInfoTopic::Permissions => {
-                    serde_json::json!({
+                    let (groups, partial) = server.mcp_permission_groups(&available);
+                    let mut info = serde_json::json!({
                         "read_only":policy.remote_read_only,
                         "deletion_protected":policy.deletion_protection,
-                        "capabilities":capabilities,
-                    })
+                        "permissions":groups,
+                    });
+                    if !partial.is_empty() {
+                        info["partial_permissions"] = serde_json::Value::Object(
+                            partial
+                                .into_iter()
+                                .map(|(group, operations)| {
+                                    (group.to_string(), serde_json::json!(operations))
+                                })
+                                .collect(),
+                        );
+                    }
+                    info
                 }
                 ServerInfoTopic::Transfers => {
                     let upload = !policy.remote_read_only
@@ -251,7 +263,7 @@ impl RemoteMcp {
                     serde_json::json!({
                         "exec":{"available":exec_available},
                         "exec_approved":approved,
-                        "timeout_to_job":exec_available && policy.exec_timeout_to_job && server.permits_mcp("job"),
+                        "retain_session":exec_available && policy.retain_exec_session && server.permits_mcp("exec_session"),
                     })
                 }
             })
@@ -266,7 +278,7 @@ impl RemoteMcp {
         )
     }
     #[tool(
-        description = "Execute a command. Returns output or a nonzero exit code. APPROVAL_REQUIRED directs you to exec_approved. If the command outlives the foreground wait it is handed off to a job; read it with job.read from stdout_cursor=0 and stderr_cursor=0."
+        description = "Execute a command over SSH. stdout and stderr are merged into one stream. wait_secs is the initial wait (0 uses the configured default). When the wait expires and session retention is allowed, the command keeps running and the response carries its output, session_id and cursor for exec_session. APPROVAL_REQUIRED directs you to exec_approved. Large outputs keep the head and the tail; redirect output to a remote file when complete logs are required. For persistent remote tasks use nohup or tmux with redirected I/O."
     )]
     async fn exec(
         &self,
@@ -276,7 +288,7 @@ impl RemoteMcp {
         self.call_with_progress("exec", a, Some(ctx)).await
     }
     #[tool(
-        description = "Execute a protected command after the desktop user approves this exact request once. Same arguments as exec; approval is bound to the server, command and timeout and is never reusable."
+        description = "Execute a protected command after the desktop user approves this exact request once. Same arguments as exec; approval is bound to the server, command and initial wait and is never reusable."
     )]
     async fn exec_approved(
         &self,
@@ -297,14 +309,14 @@ impl RemoteMcp {
         self.call(&kind, op).await
     }
     #[tool(
-        description = "List, read or close retained commands. Read returns only output after stdout_cursor/stderr_cursor and the cursors needed to continue. Use wait_secs=10 while monitoring; a running job with no new output returns a short status."
+        description = "List, read or close temporary SSH execution sessions. Read returns output after cursor plus the cursor to continue from; set wait_secs to wait for new output. Output is a single merged stream; skipped bytes are reported when buffered output was already evicted. Every read reports the final state, including [Exited 0] and [Terminated by SIGTERM], so an empty page still tells you how the command ended. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running."
     )]
-    async fn job(
+    async fn exec_session(
         &self,
-        Parameters(a): Parameters<JobArgs>,
+        Parameters(a): Parameters<ExecSessionArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.call_with_progress("job", a, Some(ctx)).await
+        self.call_with_progress("exec_session", a, Some(ctx)).await
     }
     #[tool(
         description = "Upload one or more files or recursive directories from the app host. Use items for every request; a single file returns transfer_id, a batch or directory returns group_id."
@@ -445,7 +457,6 @@ impl RemoteMcp {
             kind: kind.into(),
             ..Default::default()
         };
-        // Audit write failure must not override the real operation result.
         if let Err(error) = self.state.log(&server, "mcp", &op, &Ok(data.clone()), 0) {
             eprintln!("Audit log write failed: {error:#}");
         }
@@ -526,7 +537,7 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use list_servers for IDs. Local paths belong to the app host. Follow continuation notices for paginated results and output streams. Use exec_approved with identical arguments when approval is required. Inspect remote state before retrying an unknown outcome.")
+        .with_instructions("Use exec for remote commands and exec_session to continue reading unfinished executions. Commands run non-interactively: stdin is closed after submission, so use the terminal tool for interactive sessions. Command output combines stdout and stderr; use the returned cursor to read subsequent output. Large outputs may be truncated to the head and the tail, so redirect output to a remote file when complete logs are required. Use list_servers for IDs; local paths belong to the app host. Follow continuation notices for paginated results. Use exec_approved with identical arguments when approval is required. For persistent tasks use nohup or tmux with redirected I/O and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
     }
 }
 async fn authorize(
@@ -680,14 +691,16 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
 }
 pub async fn stop(state: Arc<AppState>) -> Result<()> {
     let _guard = state.service_lock.lock().await;
-    // Keep the cancelled token in place instead of replacing it with `None`:
-    // in-flight requests that observe the shared slot must still see the
-    // cancellation rather than a missing token.
     if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }
+    // Nothing new may reach a remote host and pending approvals are withdrawn;
+    // sessions already created by MCP release their channels before the service ends.
+    state.approvals.cancel_all();
     state.tunnels.stop_mcp();
     crate::terminal::stop_mcp(&state.terminals);
+    let sessions = state.clone();
+    let _ = tokio::task::spawn_blocking(move || sessions.exec_sessions.close_mcp()).await;
 
     for _ in 0..100 {
         if !state.mcp.lock().unwrap().running {

@@ -7,7 +7,7 @@ pub mod database;
 pub mod execution;
 pub mod files;
 
-pub mod jobs;
+pub mod exec_sessions;
 
 pub mod error;
 pub mod mcp;

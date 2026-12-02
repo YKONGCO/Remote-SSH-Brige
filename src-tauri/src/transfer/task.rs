@@ -385,8 +385,6 @@ pub(crate) fn spawn_worker(state: Arc<AppState>, h: Arc<Handle>) {
 
 async fn run_task(state: Arc<AppState>, h: Arc<Handle>, source: &'static str) -> Result<Value> {
     let op = h.operation.lock().unwrap().clone();
-    // Use the server snapshot the task was authorized with, so paths, roots and
-    // the SSH target all describe the approved transfer.
     let server = match h.server_identity.lock().unwrap().clone() {
         Some(server) => server,
         None => state.server(&op.server_id)?,

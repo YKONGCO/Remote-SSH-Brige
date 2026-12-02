@@ -334,9 +334,6 @@ pub(crate) fn transfer(
     let mut connection = settings.clone();
     connection.io_timeout_secs = settings.transfers.io_timeout_secs;
     let route = state.route(&server.id)?;
-    // The SSH path is part of the task authorization: a changed jump chain or
-    // host must not silently redirect an in-flight or retried transfer. Legacy
-    // tasks without a recorded identity are refused at commit time.
     anyhow::ensure!(
         h.route_identity.is_empty() || crate::ssh::connection_identity(&route) == h.route_identity,
         "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
@@ -379,8 +376,6 @@ fn transfer_with_session(
         .transfer_request
         .as_ref()
         .context("Missing transfer spec")?;
-    // Validate before any remote change: creating the parent directory used to
-    // happen before the commit check.
     crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
     if upload && spec.create_parents {
         crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;

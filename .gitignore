@@ -10,3 +10,4 @@ src-tauri/gen/
 # Local Windows toolchain, UI checks, and cleanup helpers
 /scripts/*.ps1
 /scripts/tauri.mjs
+.workbuddy

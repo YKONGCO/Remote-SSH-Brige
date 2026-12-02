@@ -29,8 +29,6 @@ pub fn route(state: &AppState, server_id: &str) -> Result<crate::ssh::Connection
     Ok(route.with_config(&config.revisions))
 }
 
-/// Read the target server and resolve its route from one consistent config
-/// snapshot so permission checks and SSH path resolution cannot diverge.
 pub fn route_and_server(
     state: &AppState,
     server_id: &str,
@@ -72,14 +70,17 @@ pub fn route_impact(state: &AppState, server_id: &str) -> Value {
         .into_iter()
         .filter(|t| ids.contains(&t.server_id))
         .count();
-    let jobs: usize = ids.iter().map(|id| state.jobs.active_count(id)).sum();
+    let sessions: usize = ids
+        .iter()
+        .map(|id| state.exec_sessions.active_count(id))
+        .sum();
     let transfers: usize = ids.iter().map(|id| state.transfers.active_count(id)).sum();
     serde_json::json!({
         "server_id": server_id,
         "dependent_servers": dependents,
         "terminals": terminals,
         "tunnels": tunnels,
-        "jobs": jobs,
+        "sessions": sessions,
         "transfers": transfers,
     })
 }
@@ -197,9 +198,6 @@ pub fn save_with_login_path(
         ids
     };
 
-    // Only SSH connection-relevant fields affect existing connections.
-    // Display fields (name, group, color, remarks), permissions, and operational
-    // state do not; connection changes are scoped to SSH-only invalidation.
     let fingerprint_changed = previous
         .as_ref()
         .is_some_and(|old| old.fingerprint != server.fingerprint);
@@ -213,6 +211,9 @@ pub fn save_with_login_path(
     let forward_revoked = previous.as_ref().is_some_and(|old| {
         old.permits_mcp("port_forward_open") && !server.permits_mcp("port_forward_open")
     });
+    let exec_revoked = previous
+        .as_ref()
+        .is_some_and(|old| old.permits_mcp("exec_session") && !server.permits_mcp("exec_session"));
     let connection_changed = identity_changed
         || fingerprint_changed
         || secret.as_deref().is_some_and(|secret| !secret.is_empty())
@@ -235,9 +236,6 @@ pub fn save_with_login_path(
     }
 
     if let Err(error) = state.database.lock().unwrap().save_server(&server) {
-        // Keyring + SQLite compensation rollback: undo the credential change if
-        // persisting the server failed. A restoration failure is surfaced to
-        // the user, not only logged.
         let restore_error = if new_secret.is_some() {
             restore_credentials(&server.id, previous_secret.as_deref())
         } else {
@@ -250,10 +248,6 @@ pub fn save_with_login_path(
             None => error,
         });
     }
-    // Decide invalidation per field. Connection revisions describe SSH
-    // connection validity only, so permission changes never bump them: they
-    // tear down the capability they revoke (terminals, tunnels) and are
-    // enforced through task authorization instead.
     let invalidate_ssh = connection_changed || security_revoked;
     if invalidate_ssh {
         for id in &affected {
@@ -265,8 +259,6 @@ pub fn save_with_login_path(
     drop(config);
 
     if security_revoked {
-        // Disabling and trust revocation disconnect the affected servers and
-        // everything that depends on them.
         for id in &affected {
             state.disconnect_server(id);
         }
@@ -278,6 +270,9 @@ pub fn save_with_login_path(
         }
         if forward_revoked {
             state.tunnels.stop_mcp_server(&server.id);
+        }
+        if exec_revoked {
+            state.exec_sessions.close_mcp_server(&server.id);
         }
     }
 
@@ -358,8 +353,6 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     }
 }
 
-/// Whether the server currently grants any terminal capability, derived from
-/// the effective MCP permissions rather than the legacy `allow_terminal` flag.
 fn terminal_access(server: &Server) -> bool {
     server
         .effective_mcp_permissions()
@@ -367,12 +360,38 @@ fn terminal_access(server: &Server) -> bool {
         .any(|kind| kind.starts_with("terminal_") || *kind == "list_terminals")
 }
 
-/// Close the capabilities that are bound to one SSH connection (tunnels and
-/// terminals) after the connection identity changed.
 fn close_capabilities(state: &AppState, server_ids: &[String]) {
     for id in server_ids {
         state.tunnels.stop_server(id);
         crate::terminal::close_server(&state.terminals, id);
+        state.exec_sessions.close_server(id);
+    }
+}
+
+fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
+    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
+        Ok(entry) => entry,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            return Some(message);
+        }
+    };
+    let restored = match previous_secret {
+        Some(password) => entry.set_password(password),
+        None => match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    match restored {
+        Ok(()) => None,
+        Err(error) => {
+            let message = format!("Cannot restore previous credential: {error:#}");
+            eprintln!("{message}");
+            Some(message)
+        }
     }
 }
 
@@ -460,36 +479,5 @@ mod tests {
         changed.enabled = false;
         guard.state.save_server(changed, None).unwrap();
         assert!(!target_route.is_current());
-    }
-}
-
-/// Compensation rollback for credential saving: restore the previous keyring
-/// secret (or remove the newly written one) after a persistence failure.
-/// Returns a description of any restoration error; it is logged internally and
-/// surfaced to the caller. No cross-storage transaction is attempted.
-fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
-    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
-        Ok(entry) => entry,
-        Err(error) => {
-            let message = format!("Cannot restore previous credential: {error:#}");
-            eprintln!("{message}");
-            return Some(message);
-        }
-    };
-    let restored = match previous_secret {
-        Some(password) => entry.set_password(password),
-        None => match entry.delete_credential() {
-            Ok(()) => Ok(()),
-            Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error),
-        },
-    };
-    match restored {
-        Ok(()) => None,
-        Err(error) => {
-            let message = format!("Cannot restore previous credential: {error:#}");
-            eprintln!("{message}");
-            Some(message)
-        }
     }
 }

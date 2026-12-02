@@ -9,7 +9,7 @@ pub const MAX_INLINE_TRANSFER_MIB: u64 = 256;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 5;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -39,8 +39,8 @@ pub struct RuntimeSettings {
     pub connect_timeout_secs: u64,
     pub io_timeout_secs: u64,
     pub handshake_timeout_secs: u64,
-    pub command_timeout_secs: u64,
-    pub exec_timeout_to_job: bool,
+    pub command_wait_secs: u64,
+    pub retain_exec_session: bool,
     pub max_terminals: usize,
     pub advanced_mcp_tools: AdvancedMcpTools,
     pub transfers: crate::transfer::TransferSettings,
@@ -89,8 +89,8 @@ impl Default for RuntimeSettings {
             connect_timeout_secs: 8,
             io_timeout_secs: 15,
             handshake_timeout_secs: 15,
-            command_timeout_secs: 30,
-            exec_timeout_to_job: false,
+            command_wait_secs: 30,
+            retain_exec_session: false,
             max_terminals: 32,
             advanced_mcp_tools: AdvancedMcpTools::default(),
             transfers: crate::transfer::TransferSettings::default(),
@@ -151,7 +151,7 @@ impl RuntimeSettings {
         );
         anyhow::ensure!(
             (1..=300).contains(&self.io_timeout_secs)
-                && (1..=300).contains(&self.command_timeout_secs),
+                && (1..=300).contains(&self.command_wait_secs),
             "I/O and command timeouts must be 1-300 seconds"
         );
         anyhow::ensure!(
@@ -315,6 +315,14 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
     object
         .entry("approval_mode")
         .or_insert(serde_json::json!(true));
+    for (old, new) in [
+        ("command_timeout_secs", "command_wait_secs"),
+        ("exec_timeout_to_job", "retain_exec_session"),
+    ] {
+        if let Some(value) = object.remove(old) {
+            object.entry(new).or_insert(value);
+        }
+    }
     object.insert(
         "settings_version".into(),
         serde_json::json!(SETTINGS_VERSION),
@@ -464,7 +472,7 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "edit_file",
     "remove_path",
     "exec",
-    "job",
+    "exec_session",
     "upload_file",
     "download_file",
     "transfer",
@@ -474,17 +482,52 @@ pub const MCP_OPERATIONS: &[&str] = &[
     "terminal_write",
     "terminal_close",
 ];
+fn granted(permissions: &[String], kind: &str) -> bool {
+    permissions.iter().any(|permission| permission == kind)
+        || (kind == "exec_session" && permissions.iter().any(|permission| permission == "job"))
+}
+
+/// The eight permission groups shown in the UI and reported to MCP clients by
+/// `server_info` instead of the raw operation list.
+pub const MCP_PERMISSION_GROUPS: &[(&str, &[&str])] = &[
+    ("read", &["read_file", "list_files", "stat_file"]),
+    ("write", &["write_file", "edit_file"]),
+    ("upload", &["upload_file"]),
+    ("download", &["download_file"]),
+    ("exec", &["exec", "exec_session"]),
+    (
+        "terminal",
+        &[
+            "list_terminals",
+            "terminal_open",
+            "terminal_read",
+            "terminal_write",
+            "terminal_close",
+        ],
+    ),
+    (
+        "port_forward",
+        &[
+            "port_forward_open",
+            "port_forward_list",
+            "port_forward_read",
+            "port_forward_close",
+        ],
+    ),
+    ("delete", &["remove_path"]),
+];
+
 impl Server {
     pub fn permits_mcp(&self, kind: &str) -> bool {
         if !self.enabled || !self.mcp_enabled || !MCP_OPERATIONS.contains(&kind) {
             return false;
         }
         if let Some(permissions) = &self.mcp_permissions {
-            return permissions.iter().any(|permission| permission == kind)
-                && (kind != "edit_file" || permissions.iter().any(|p| p == "read_file"));
+            return granted(permissions, kind)
+                && (kind != "edit_file" || granted(permissions, "read_file"));
         }
         match kind {
-            "exec" => self.allow_exec,
+            "exec" | "exec_session" => self.allow_exec,
             "write_file" => self.allow_write,
             "list_terminals" | "terminal_open" | "terminal_read" | "terminal_write"
             | "terminal_close" => self.allow_terminal,
@@ -498,6 +541,36 @@ impl Server {
             .copied()
             .filter(|kind| self.permits_mcp(kind))
             .collect()
+    }
+
+    /// Aggregates the underlying MCP permissions into the eight groups shown
+    /// in the UI. Returns the groups that are fully granted and usable, plus
+    /// the underlying operations that actually work for every partially
+    /// granted group. Keep the ids and operations in sync with
+    /// `src/mcp-permissions.ts`.
+    pub fn mcp_permission_groups(
+        &self,
+        available: &[&str],
+    ) -> (Vec<&'static str>, Vec<(&'static str, Vec<&'static str>)>) {
+        let configured = self.effective_mcp_permissions();
+        let mut groups = Vec::new();
+        let mut partial = Vec::new();
+        for (group, operations) in MCP_PERMISSION_GROUPS {
+            let usable: Vec<&str> = operations
+                .iter()
+                .copied()
+                .filter(|kind| configured.contains(kind) && available.contains(kind))
+                .collect();
+            if usable.is_empty() {
+                continue;
+            }
+            if usable.len() == operations.len() {
+                groups.push(*group);
+            } else {
+                partial.push((*group, usable));
+            }
+        }
+        (groups, partial)
     }
 }
 
@@ -557,7 +630,7 @@ impl AuditOutcome {
 pub enum AuditEventKind {
     #[default]
     ToolCall,
-    JobFinished,
+    ExecSessionFinished,
     ApprovalDecision,
     TransferFinished,
 }
@@ -566,7 +639,7 @@ impl AuditEventKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ToolCall => "tool_call",
-            Self::JobFinished => "job_finished",
+            Self::ExecSessionFinished => "exec_session_finished",
             Self::ApprovalDecision => "approval_decision",
             Self::TransferFinished => "transfer_finished",
         }
@@ -574,7 +647,7 @@ impl AuditEventKind {
 
     pub fn from_db(value: &str) -> Self {
         match value {
-            "job_finished" => Self::JobFinished,
+            "exec_session_finished" | "job_finished" => Self::ExecSessionFinished,
             "approval_decision" => Self::ApprovalDecision,
             "transfer_finished" => Self::TransferFinished,
             _ => Self::ToolCall,
@@ -634,11 +707,7 @@ pub struct Operation {
     pub cursor: u64,
     pub cols: u32,
     pub rows: u32,
-    pub timeout_secs: u64,
-    pub job_action: String,
-    pub job_id: String,
-    pub stdout_cursor: u64,
-    pub stderr_cursor: u64,
+    pub session_action: String,
     pub wait_secs: u64,
 
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -765,5 +834,74 @@ impl McpStatus {
         } else {
             format!("http://{}:{}/mcp", host, self.port)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_with(permissions: &[&str]) -> Server {
+        Server {
+            enabled: true,
+            mcp_enabled: true,
+            mcp_permissions: Some(permissions.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fully_granted_groups_are_listed_without_partial_permissions() {
+        let server = server_with(&[
+            "read_file",
+            "list_files",
+            "stat_file",
+            "write_file",
+            "edit_file",
+            "exec",
+            "exec_session",
+        ]);
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert_eq!(groups, ["read", "write", "exec"]);
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn a_partially_granted_group_reports_its_usable_operations() {
+        let server = server_with(&["exec"]);
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert!(groups.is_empty());
+        assert_eq!(partial, [("exec", vec!["exec"])]);
+    }
+
+    #[test]
+    fn global_switches_turn_a_group_partial_or_remove_it() {
+        let server = server_with(&["exec", "exec_session", "remove_path"]);
+        // A disabled exec submission leaves only session management.
+        let (groups, partial) = server.mcp_permission_groups(&["exec_session", "remove_path"]);
+        assert_eq!(groups, ["delete"]);
+        assert_eq!(partial, [("exec", vec!["exec_session"])]);
+        // Deletion protection removes the delete group entirely.
+        let (groups, partial) = server.mcp_permission_groups(&["exec", "exec_session"]);
+        assert_eq!(groups, ["exec"]);
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn legacy_master_switches_map_to_the_same_groups() {
+        let server = Server {
+            enabled: true,
+            mcp_enabled: true,
+            allow_exec: true,
+            allow_write: true,
+            allow_terminal: true,
+            ..Default::default()
+        };
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert_eq!(groups, ["read", "exec", "terminal"]);
+        assert_eq!(partial, [("write", vec!["write_file"])]);
     }
 }

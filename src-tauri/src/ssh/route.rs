@@ -214,9 +214,6 @@ pub fn dependents(servers: &[Server], upstream_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether two servers share the same SSH connection-relevant configuration.
-/// Display-only fields (name, group, color, remarks) and permission/state
-/// fields do not affect an existing connection.
 pub fn connection_unchanged(left: &Server, right: &Server) -> bool {
     connection_identity(&ConnectionRoute::new(vec![left.clone()]))
         == connection_identity(&ConnectionRoute::new(vec![right.clone()]))

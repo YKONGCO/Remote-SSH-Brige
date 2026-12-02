@@ -106,12 +106,16 @@ export async function runTransferChecks({
   const value = async (name, args) => {
     const r = await call(name, args);
     assert.ok(!r.isError, r.content[0].text);
-    if (name === "upload_file" || name === "download_file") {
-      assert.match(r.content[0].text, /^Queued[ :]/);
-      assert.ok(!Object.hasOwn(r.structuredContent, "tasks"));
-      return r.structuredContent;
-    }
     const text = r.content[0].text;
+    if (name === "upload_file" || name === "download_file") {
+      const parsed = JSON.parse(text);
+      assert.ok(
+        Object.hasOwn(parsed, "transfer_id") ||
+          Object.hasOwn(parsed, "group_id"),
+        text,
+      );
+      return parsed;
+    }
     return text.startsWith("{") ? JSON.parse(text) : text;
   };
   const readTask = (id) => {
@@ -193,7 +197,8 @@ export async function runTransferChecks({
     check(
       "Deletion protection hides effective MCP deletion permission",
       protectedServer.deletion_protected &&
-        !protectedServer.capabilities.includes("remove_path"),
+        !protectedServer.permissions.includes("delete") &&
+        !Object.hasOwn(protectedServer, "partial_permissions"),
     );
     const tools = await client.listTools();
     check(

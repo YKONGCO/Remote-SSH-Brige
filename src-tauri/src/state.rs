@@ -16,7 +16,7 @@ pub struct AppState {
     pub(crate) database: Mutex<Database>,
     pub config: Mutex<Config>,
     pub settings: Mutex<RuntimeSettings>,
-    pub jobs: crate::jobs::JobManager,
+    pub exec_sessions: crate::exec_sessions::ExecSessionManager,
     pub sessions: crate::ssh::pool::SessionPool,
     pub tunnels: crate::tunnels::TunnelManager,
     pub transfers: crate::transfer::TransferManager,
@@ -59,7 +59,7 @@ impl AppState {
             database: Mutex::new(database),
             config: Mutex::new(config),
             settings: Mutex::new(settings),
-            jobs: crate::jobs::JobManager::default(),
+            exec_sessions: crate::exec_sessions::ExecSessionManager::default(),
             sessions: crate::ssh::pool::SessionPool::default(),
             tunnels: crate::tunnels::TunnelManager::default(),
             transfers: crate::transfer::TransferManager::default(),
@@ -77,11 +77,11 @@ impl AppState {
         state.transfers.restore(&state)?;
         let weak = Arc::downgrade(&state);
         std::thread::Builder::new()
-            .name("job-cleanup".into())
+            .name("session-cleanup".into())
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 let Some(state) = weak.upgrade() else { break };
-                state.jobs.prune_expired();
+                state.exec_sessions.prune_expired();
                 state.sessions.prune();
                 state.transfers.prune();
                 crate::terminal::prune(&state.terminals);
@@ -107,16 +107,10 @@ impl AppState {
         crate::config::route_impact(self, server_id)
     }
 
-    /// Close every SSH-backed capability of a server: idle connections,
-    /// tunnels, terminals, running jobs and pending transfers.
-    ///
-    /// Used when a server is disabled, deleted or loses host trust. Ordinary
-    /// configuration and permission changes do not call this: admitted tasks
-    /// keep running on the connection they were authorized with.
     pub(crate) fn disconnect_server(&self, server_id: &str) {
         self.sessions.remove(server_id);
         self.tunnels.stop_server(server_id);
-        self.jobs.close_server(server_id);
+        self.exec_sessions.close_server(server_id);
         self.transfers.pause_server(server_id);
         crate::terminal::close_server(&self.terminals, server_id);
     }
@@ -232,7 +226,7 @@ impl AppState {
                 "command":view.command,"reason":view.reason,"risk":view.risk,
                 "matched_rules":view.matched_rules,
                 "requested_at":view.created_at,"decided_at":chrono::Utc::now().to_rfc3339(),"expires_at":view.expires_at,
-                "timeout_secs":view.timeout_secs,
+                "wait_secs":view.wait_secs,
                 "command_bytes":view.command_bytes,"command_sha256":view.command_sha256,
                 "server_sha256":view.server_sha256
             }})), 0, AuditEventKind::ApprovalDecision)

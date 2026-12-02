@@ -243,7 +243,7 @@ export function PortForwards({
                   </td>
                   <td>
                     <span
-                      className={`job-status ${item.status === "running" ? "green" : "gray"}`}
+                      className={`exec-session-status ${item.status === "running" ? "green" : "gray"}`}
                     >
                       {states[item.status]}
                     </span>

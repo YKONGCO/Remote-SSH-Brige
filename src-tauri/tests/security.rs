@@ -240,6 +240,34 @@ fn approval_mode_defaults_on_and_survives_old_settings() {
 }
 
 #[test]
+fn version_four_settings_keep_their_execution_preferences() {
+    let migrated = migrate_settings_value(json!({
+        "settings_version": 4,
+        "command_timeout_secs": 45,
+        "exec_timeout_to_job": true
+    }))
+    .unwrap();
+    let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
+    assert_eq!(settings.command_wait_secs, 45);
+    assert!(settings.retain_exec_session);
+    assert_eq!(settings.settings_version, 5);
+}
+
+#[test]
+fn legacy_job_permission_still_grants_exec_sessions() {
+    let server = Server {
+        mcp_permissions: Some(vec!["exec".into(), "job".into()]),
+        ..Default::default()
+    };
+    assert!(server.permits_mcp("exec_session"));
+    assert!(!Server {
+        mcp_permissions: Some(vec!["exec".into()]),
+        ..Default::default()
+    }
+    .permits_mcp("exec_session"));
+}
+
+#[test]
 fn invalid_migrated_rule_lists_are_rejected() {
     let mut policy = CommandPolicy::default();
     policy.protected_commands.push("bad:name".into());
@@ -534,7 +562,7 @@ async fn approved_command_runs_once_and_rejection_never_connects() {
                 host: "127.0.0.1".into(),
                 port: 1,
                 auth: "agent".into(),
-                mcp_permissions: Some(vec!["exec".into(), "job".into()]),
+                mcp_permissions: Some(vec!["exec".into(), "exec_session".into()]),
                 ..Default::default()
             },
             None,

@@ -1,6 +1,6 @@
 use crate::{
     error::error_with_details,
-    jobs::{Job, Progress},
+    exec_sessions::{CloseState, ExecSession, Progress},
     model::{Operation, RuntimeSettings, Server},
     security::ApprovalView,
     ssh::{connect_route, ConnectionRoute},
@@ -10,7 +10,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
     io::Read,
-    sync::{Arc, Weak},
+    panic::AssertUnwindSafe,
+    sync::{mpsc, Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,188 @@ pub fn command_with_login_path(server: &Server, command: &str) -> String {
     match &server.login_path {
         Some(path) => format!("export PATH='{}'\n{command}", path.replace('\'', "'\\''")),
         None => command.to_owned(),
+    }
+}
+
+enum Outcome {
+    Exited(i32),
+    Signaled(String),
+    Closed,
+    Unknown(String),
+}
+
+struct ExecWorker {
+    session: Arc<ExecSession>,
+    channel: Option<ssh2::Channel>,
+    lease: Option<crate::ssh::pool::SessionLease>,
+    healthy: bool,
+    eof_failure: Option<String>,
+    state: Weak<AppState>,
+    server: Server,
+    op: Operation,
+    source: &'static str,
+}
+
+impl ExecWorker {
+    fn run(mut self) {
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.work()))
+            .unwrap_or_else(|_| Outcome::Unknown("SSH worker stopped unexpectedly".into()));
+        match outcome {
+            // A normal exit outranks any earlier stdin EOF problem.
+            Outcome::Exited(code) => self.settle("exited", Some(code), None, None, true),
+            Outcome::Signaled(signal) => self.settle("exited", None, None, Some(signal), true),
+            // The command may still be waiting for input we never closed.
+            Outcome::Closed => {
+                let eof_failure = self.eof_failure.take();
+                self.settle("closed", None, eof_failure, None, false)
+            }
+            Outcome::Unknown(reason) => {
+                let error = match self.eof_failure.take() {
+                    Some(eof_failure) => {
+                        format!("{reason}\nstdin could not be closed: {eof_failure}")
+                    }
+                    None => reason,
+                };
+                self.settle("disconnected", None, Some(error), None, false)
+            }
+        }
+    }
+
+    fn work(&mut self) -> Outcome {
+        self.send_eof();
+        let mut bytes = [0; 8192];
+        loop {
+            let closing = self.session.data.lock().unwrap().close;
+            match self.pump(&mut bytes) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let Some(channel) = self.channel.as_mut() else {
+                        return Outcome::Unknown("SSH channel is gone".into());
+                    };
+                    match channel.wait_close() {
+                        Ok(()) => {
+                            if let Ok(signal) = channel.exit_signal() {
+                                if let Some(signal) = signal.exit_signal {
+                                    return Outcome::Signaled(format!(
+                                        "SIG{}",
+                                        signal.to_uppercase()
+                                    ));
+                                }
+                            }
+                            return match channel.exit_status() {
+                                Ok(code) => Outcome::Exited(code),
+                                Err(error) => Outcome::Unknown(error.to_string()),
+                            };
+                        }
+                        Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
+                        Err(error) => return Outcome::Unknown(error.to_string()),
+                    }
+                }
+                Err(error) => return Outcome::Unknown(error.to_string()),
+            }
+            if closing {
+                let _ = self.pump(&mut bytes);
+                if let Some(channel) = self.channel.as_mut() {
+                    let _ = channel.close();
+                }
+                if let Some(lease) = self.lease.as_mut() {
+                    let _ = lease
+                        .session()
+                        .disconnect(None, "Execution session closed", None);
+                }
+                return Outcome::Closed;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn pump(&mut self, bytes: &mut [u8]) -> std::io::Result<bool> {
+        let Some(channel) = self.channel.as_mut() else {
+            return Ok(true);
+        };
+        let mut stream = channel.stream(0);
+        for _ in 0..16 {
+            match stream.read(bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.session.data.lock().unwrap().output.append(&bytes[..n]);
+                    self.session.changed.notify_all();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(channel.eof())
+    }
+
+    /// Closes the remote stdin of the submitted command. The SSH session is
+    /// already non-blocking: EAGAIN is retried a bounded number of times while
+    /// output keeps flowing; other failures are logged and never resend the
+    /// command. An explicit exit status always outranks an EOF problem.
+    fn send_eof(&mut self) {
+        let mut bytes = [0; 8192];
+        for _ in 0..50 {
+            let Some(channel) = self.channel.as_mut() else {
+                return;
+            };
+            match channel.send_eof() {
+                Ok(()) => return,
+                // The EOF was already sent (-27): nothing left to do.
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-27) => return,
+                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                    let _ = self.pump(&mut bytes);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    eprintln!("Failed to close remote stdin after submitting a command: {reason}");
+                    self.eof_failure = Some(reason);
+                    return;
+                }
+            }
+        }
+        self.eof_failure =
+            Some("remote stdin could not be closed; the command may be waiting for input".into());
+    }
+
+    fn settle(
+        &mut self,
+        status: &'static str,
+        code: Option<i32>,
+        error: Option<String>,
+        signal: Option<String>,
+        healthy: bool,
+    ) {
+        self.healthy = healthy;
+        self.channel.take();
+        self.session.finish(status, code, signal, error);
+        if let Some(lease) = self.lease.take() {
+            lease.release(self.healthy);
+        }
+        let mut data = self.session.data.lock().unwrap();
+        while !data.decided {
+            data = self.session.changed.wait(data).unwrap();
+        }
+        let published = !data.hidden;
+        drop(data);
+        if published || !matches!(status, "exited" | "closed") {
+            audit_final(
+                self.state.clone(),
+                &self.server,
+                &self.op,
+                self.source,
+                &self.session,
+            );
+        }
+    }
+}
+
+impl Drop for ExecWorker {
+    fn drop(&mut self) {
+        self.channel.take();
+        if let Some(lease) = self.lease.take() {
+            lease.release(self.healthy);
+        }
     }
 }
 
@@ -112,50 +295,134 @@ pub(crate) fn execute(
 ) -> Result<Value> {
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
     let server = route.target();
-    let mut execution = Job::new(&server.id);
+    let mut execution = ExecSession::new(&server.id);
     execution.server_name = server.name.clone();
     execution.command = op.command.clone();
     execution.source = source.into();
-    let job = Arc::new(execution);
+    let session = Arc::new(execution);
 
-    job.data.lock().unwrap().hidden = true;
-    // Register before any connection work: an emergency stop (server disable,
-    // delete, trust revocation) can then find and close this task instead of
-    // racing a command that is already being submitted.
-    state.jobs.register(&job);
+    session.data.lock().unwrap().hidden = true;
+    state.exec_sessions.register(&session);
 
-    struct Foreground(Arc<Job>, Arc<AppState>);
+    struct Foreground(Arc<ExecSession>, Arc<AppState>);
     impl Drop for Foreground {
         fn drop(&mut self) {
             let mut data = self.0.data.lock().unwrap();
             data.decided = true;
-            let retained = data.retained;
-            if !retained {
+            let published = !data.hidden;
+            let unsettled = data.submitted && !matches!(data.status, "exited" | "closed");
+            if !published {
                 data.close = true;
+                if unsettled {
+                    data.hidden = false;
+                }
             }
             self.0.changed.notify_all();
             drop(data);
-            if !retained {
-                self.1.jobs.remove(&self.0.id);
+            if !published && !unsettled {
+                self.1.exec_sessions.remove(&self.0.id);
             }
         }
     }
-    let _foreground = Foreground(job.clone(), state.clone());
+    let _foreground = Foreground(session.clone(), state.clone());
+
+    let retain = settings.retain_exec_session && server.permits_mcp("exec_session");
 
     let (mut lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
-    // Synchronization boundary: re-confirm that the server is still enabled,
-    // the SSH path unchanged and the task not cancelled before committing.
+    if let Err(error) = channel.handle_extended_data(ssh2::ExtendedData::Merge) {
+        let reason = error.to_string();
+        session.finish("closed", None, None, Some(reason.clone()));
+        return Err(error_with_details(
+            "SSH_CHANNEL_FAILED",
+            "Cannot merge stdout and stderr on this channel; the command was not sent",
+            json!({"session_id":session.id,"command_sent":false,"outcome_unknown":false,"reason":reason}),
+        ));
+    }
+    let (worker_tx, worker_rx) = mpsc::sync_channel::<ExecWorker>(1);
+    std::thread::Builder::new()
+        .name("ssh-exec".into())
+        .spawn(move || {
+            if let Ok(worker) = worker_rx.recv() {
+                worker.run();
+            }
+        })
+        .map_err(|error| {
+            error_with_details(
+                "SSH_WORKER_FAILED",
+                "Cannot start SSH worker; the command was not sent",
+                json!({"command_sent":false,"outcome_unknown":false,"reason":error.to_string()}),
+            )
+        })?;
     crate::operation::guard_commit(state, route, cancel)?;
+    // Waiting for a pooled connection may have taken a while: re-check the
+    // live permissions before anything is sent to the server. Commands that
+    // were already submitted are never re-validated.
+    if source == "mcp" {
+        let live = state
+            .server(&server.id)
+            .map_err(|error| crate::error::with_stage(error, "authorization"))?;
+        crate::files::require_mcp_permissions(&live, &["exec"])
+            .map_err(|error| crate::error::with_stage(error, "authorization"))?;
+    }
+    let live_settings = state.settings.lock().unwrap().clone();
+    crate::security::check(&live_settings, op, source)
+        .map_err(|error| crate::error::with_stage(error, "policy"))?;
+    // The command policy may also have changed while waiting for the pool.
+    let assessment = crate::security::policy::assess(&op.command, &live_settings);
+    match assessment.decision {
+        crate::security::policy::Decision::Allow => {}
+        crate::security::policy::Decision::Deny => {
+            return Err(error_with_details(
+                "COMMAND_POLICY_DENIED",
+                "Command policy changed before it was committed; the command was not sent",
+                json!({
+                    "command_sent":false,
+                    "outcome_unknown":false,
+                    "reason":assessment.reason,
+                    "risk":assessment.risk,
+                    "matched_rules":assessment.matched_rules,
+                }),
+            ));
+        }
+        // An approval granted before the pool wait stays valid; anything else
+        // returns to the agent so it can go through the approval flow again.
+        crate::security::policy::Decision::RequireApproval if approval.is_none() => {
+            if live_settings.approval_mode {
+                return Err(error_with_details(
+                    "APPROVAL_REQUIRED",
+                    "Command policy changed before it was committed; this command now requires one-time approval",
+                    json!({
+                        "command":op.command,
+                        "reason":assessment.reason,
+                        "risk":assessment.risk,
+                        "matched_rules":assessment.matched_rules,
+                        "uncertain":assessment.uncertain,
+                        "next_tool":"exec_approved",
+                        "next_action":"Call exec_approved with the same server_id, command and wait_secs",
+                        "command_sent":false,
+                        "outcome_unknown":false,
+                    }),
+                ));
+            }
+            return Err(error_with_details(
+                "APPROVAL_DISABLED",
+                "Command policy changed before it was committed and approval mode is disabled",
+                json!({
+                    "reason":assessment.reason,
+                    "risk":assessment.risk,
+                    "matched_rules":assessment.matched_rules,
+                    "next_action":"Enable approval mode in desktop settings to allow a one-time approval",
+                    "command_sent":false,
+                    "outcome_unknown":false,
+                }),
+            ));
+        }
+        crate::security::policy::Decision::RequireApproval => {}
+    }
     let reused = lease.reused();
-    let handoff = lease.handle();
 
     {
-        // Commit boundary: the close/cancel state is re-read on the live job
-        // immediately before submission. The job state lock is not held across
-        // the blocking SSH call; if an emergency stop lands between this check
-        // and the submission, the worker closes the channel and the command is
-        // reported with an unknown outcome instead of a clean cancellation.
-        let data = job.data.lock().unwrap();
+        let mut data = session.data.lock().unwrap();
         anyhow::ensure!(
             !data.close,
             error_with_details(
@@ -164,17 +431,19 @@ pub(crate) fn execute(
                 json!({"command_sent":false,"outcome_unknown":false}),
             )
         );
+        data.submitted = true;
     }
-    channel
-        .exec(&command_with_login_path(server, &op.command))
-        .map_err(|error| {
-            let message = error.to_string();
-            error_with_details(
-                "SSH_SUBMIT_FAILED",
-                "Command submission failed; it was not retried and the remote outcome is unknown",
-                json!({"command_sent":false,"outcome_unknown":true,"reason":message}),
-            )
-        })?;
+    if let Err(error) = channel.exec(&command_with_login_path(server, &op.command)) {
+        let reason = error.to_string();
+        session.finish("disconnected", None, None, Some(reason.clone()));
+        return Err(error_with_details(
+            "SSH_SUBMIT_FAILED",
+            "Command submission failed; it was not retried and the remote outcome is unknown",
+            json!({"session_id":session.id,"outcome_unknown":true,"reason":reason}),
+        ));
+    }
+    // Commands run non-interactively: stdin is closed by the worker while it
+    // pumps output, so nothing may wait on stdin after submission.
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,
@@ -184,224 +453,186 @@ pub(crate) fn execute(
     if let Some(approval) = approval {
         connection["approval_id"] = json!(approval.id);
     }
-    job.set_connection(connection);
-    let worker_job = job.clone();
-    let weak = Arc::downgrade(state);
-    let worker_server = server.clone();
-    let worker_op = op.clone();
-    std::thread::Builder::new()
-        .name("ssh-exec".into())
-        .spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || -> Result<Option<i32>> {
-                    let mut bytes = [0; 8192];
-                    loop {
-                        if worker_job.data.lock().unwrap().close {
-                            let _ = channel.close();
-                            let _ =
-                                lease
-                                    .session()
-                                    .disconnect(None, "Execution session closed", None);
-                            return Ok(None);
-                        }
-
-                        for stream_id in [0, 1] {
-                            let mut stream = channel.stream(stream_id);
-                            for _ in 0..16 {
-                                match stream.read(&mut bytes) {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        let mut data = worker_job.data.lock().unwrap();
-                                        if stream_id == 0 {
-                                            data.stdout.append(&bytes[..n]);
-                                        } else {
-                                            data.stderr.append(&bytes[..n]);
-                                        }
-                                        worker_job.changed.notify_all();
-                                    }
-                                    Err(error)
-                                        if error.kind() == std::io::ErrorKind::WouldBlock =>
-                                    {
-                                        break
-                                    }
-                                    Err(error) => return Err(error.into()),
-                                }
-                            }
-                        }
-                        if channel.eof() {
-                            match channel.wait_close() {
-                                Ok(()) => {
-                                    if channel.exit_signal()?.exit_signal.is_some() {
-                                        anyhow::bail!(
-                                            "SSH command ended by signal; exit code unknown"
-                                        );
-                                    }
-                                    return Ok(Some(channel.exit_status()?));
-                                }
-                                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {}
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                },
-            ));
-            drop(channel);
-            let (healthy, status, code, error) = match outcome {
-                Ok(Ok(Some(code))) => (true, "exited", Some(code), None),
-                Ok(Ok(None)) => (false, "closed", None, None),
-                Ok(Err(error)) => (
-                    false,
-                    "disconnected",
-                    None,
-                    Some(crate::error::error_message(&error)),
-                ),
-                Err(_) => (
-                    false,
-                    "disconnected",
-                    None,
-                    Some("SSH worker stopped unexpectedly".into()),
-                ),
-            };
-            worker_job.finish(status, code, error);
-
-            let mut data = worker_job.data.lock().unwrap();
-            while !data.decided {
-                data = worker_job.changed.wait(data).unwrap();
-            }
-            let retained = data.retained;
-            drop(data);
-            lease.release(healthy);
-            if retained {
-                audit_final(weak, &worker_server, &worker_op, source, &worker_job);
-            }
-        })
-        .context("Cannot start SSH worker")?;
-    let timeout = Duration::from_secs(if op.timeout_secs == 0 {
-        settings.command_timeout_secs
+    session.set_connection(connection);
+    let worker = ExecWorker {
+        session: session.clone(),
+        channel: Some(channel),
+        lease: Some(lease),
+        healthy: false,
+        eof_failure: None,
+        state: Arc::downgrade(state),
+        server: server.clone(),
+        op: op.clone(),
+        source,
+    };
+    worker_tx.send(worker).map_err(|_| {
+        session.finish(
+            "disconnected",
+            None,
+            None,
+            Some("SSH worker disconnected".into()),
+        );
+        error_with_details(
+            "SSH_WORKER_FAILED",
+            "Command was sent but the SSH worker disconnected",
+            json!({"session_id":session.id,"command_sent":true,"outcome_unknown":true}),
+        )
+    })?;
+    let timeout = Duration::from_secs(if op.wait_secs == 0 {
+        settings.command_wait_secs
     } else {
-        op.timeout_secs.clamp(1, 300)
+        op.wait_secs.clamp(1, 300)
     });
     let deadline = Instant::now() + timeout;
-    let (mut out, mut err) = (0, 0);
+    let mut cursor = 0;
     let mut last_progress = Instant::now() - Duration::from_millis(100);
     loop {
         if last_progress.elapsed() >= Duration::from_millis(100) {
-            (out, err) = crate::jobs::send_progress(progress, &job, out, err);
+            cursor = crate::exec_sessions::send_progress(progress, &session, cursor);
             last_progress = Instant::now();
         }
-        let mut data = job.data.lock().unwrap();
+        let data = session.data.lock().unwrap();
         if data.status != "running" {
-            data.close = true;
-            job.changed.notify_all();
+            let status = data.status;
             drop(data);
-            let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
-            if value["status"] == "exited" {
-                value.as_object_mut().unwrap().remove("job_id");
-                value["command_sent"] = json!(true);
-                value["outcome_unknown"] = json!(false);
+            if status == "closed" {
+                return close_foreground(
+                    &session,
+                    "OPERATION_CANCELLED",
+                    "Execution session was closed before the command finished",
+                );
+            }
+            let mut value = session.final_view(crate::exec_sessions::READ_BUDGET)?;
+            value["command_sent"] = json!(true);
+            value["outcome_unknown"] = json!(status != "exited");
+            if status == "exited" {
+                value.as_object_mut().unwrap().remove("session_id");
                 return Ok(value);
             }
             return Err(error_with_details(
                 "SSH_DISCONNECTED",
                 "SSH disconnected; final exit status is unknown",
-                json!({
-                    "command_sent": true,
-                    "outcome_unknown": true,
-                    "result": value,
-                }),
+                value,
             ));
         }
-        if Instant::now() >= deadline {
-            drop(data);
-            let failure = if !settings.exec_timeout_to_job {
-                Some((
-                    "EXEC_TIMEOUT",
-                    "Command timed out; job retention is disabled",
-                ))
-            } else if !server.permits_mcp("job") {
-                Some((
-                    "JOB_PERMISSION_DENIED",
-                    "Command timed out; missing job permission prevents retention",
-                ))
-            } else {
-                // Ordering (must all succeed before the job is exposed):
-                //   1. acquire the background slot,
-                //   2. convert the connection role,
-                //   3. update task state,
-                //   4. publish. Conversion failure rolls back counts and keeps
-                //      the unfinished task tracked internally.
-                match state.jobs.reserve_slot(&job) {
-                    Err(_) => Some((
-                        "JOB_LIMIT",
-                        "Cannot retain session: server already has 4 active jobs",
-                    )),
-                    Ok(()) => {
-                        if handoff.promote_to_job() {
-                            state.jobs.publish(&job);
-                            None
-                        } else {
-                            state.jobs.rollback_retain(&job);
-                            Some((
-                                "SOURCE_CHANGED",
-                                "Server configuration changed before job handoff; the command was not retained",
-                            ))
-                        }
-                    }
-                }
-            };
-            if let Some((code, reason)) = failure {
-                let close_confirmed = job.close();
-                let mut value = job.snapshot(0, 0, crate::jobs::CAPACITY * 2)?;
-                value["close_confirmed"] = json!(close_confirmed);
-                value["command_sent"] = json!(true);
-                value["outcome_unknown"] = json!(true);
-                return Err(error_with_details(code, reason, value));
-            }
-
-            let status = job.data.lock().unwrap().status;
-            let value = json!({
-                "job_id": job.id,
-                "server_id": server.id,
-                "status": status,
-                "command_sent": true,
-                "outcome_unknown": false,
-            });
-            if let Err(error) = state.log(
-                server,
-                source,
-                op,
-                &Ok(value.clone()),
-                timeout.as_millis() as u64,
-            ) {
-                eprintln!("Job handoff audit failed for {}: {error:#}", job.id);
-            }
-            job.changed.notify_all();
-            return Ok(value);
+        let closing = data.close;
+        let expired = Instant::now() >= deadline;
+        if !closing && !expired {
+            let _guard = session
+                .changed
+                .wait_timeout(data, Duration::from_millis(100))
+                .unwrap();
+            continue;
         }
-        let _guard = job
-            .changed
-            .wait_timeout(data, Duration::from_millis(100))
-            .unwrap();
+        drop(data);
+        if closing {
+            return close_foreground(
+                &session,
+                "OPERATION_CANCELLED",
+                "Execution session was closed before the command finished",
+            );
+        }
+        let failure = if cancel.is_cancelled() {
+            Some((
+                "OPERATION_CANCELLED",
+                "Execution was cancelled before the session was handed off",
+            ))
+        } else if !retain {
+            Some(if settings.retain_exec_session {
+                (
+                    "SESSION_PERMISSION_DENIED",
+                    "Initial wait expired; this server does not permit exec_session, so the session cannot be retained",
+                )
+            } else {
+                (
+                    "EXEC_TIMEOUT",
+                    "Initial wait expired; session retention is disabled",
+                )
+            })
+        } else if !route.is_current() {
+            Some((
+                "SOURCE_CHANGED",
+                "Server configuration changed before session handoff",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = failure {
+            return close_foreground(&session, code, reason);
+        }
+        state.exec_sessions.publish(&session);
+
+        let mut value = session.snapshot(0, crate::exec_sessions::READ_BUDGET)?;
+        value["command_sent"] = json!(true);
+        value["outcome_unknown"] = json!(matches!(
+            value["status"].as_str(),
+            Some("closed" | "disconnected")
+        ));
+        if let Err(error) = state.log(
+            server,
+            source,
+            op,
+            &Ok(value.clone()),
+            timeout.as_millis() as u64,
+        ) {
+            eprintln!(
+                "Execution session handoff audit failed for {}: {error:#}",
+                session.id
+            );
+        }
+        session.changed.notify_all();
+        return Ok(value);
     }
 }
 
-fn audit_final(state: Weak<AppState>, server: &Server, op: &Operation, source: &str, job: &Job) {
+fn close_foreground(
+    session: &ExecSession,
+    code: &'static str,
+    reason: &'static str,
+) -> Result<Value> {
+    let state = session.close();
+    let mut value = session.final_view(crate::exec_sessions::READ_BUDGET)?;
+    value["command_sent"] = json!(true);
+    value["outcome_unknown"] = json!(state != CloseState::Exited);
+    match state {
+        CloseState::Exited => {
+            value.as_object_mut().unwrap().remove("session_id");
+            Ok(value)
+        }
+        CloseState::Closed => {
+            value.as_object_mut().unwrap().remove("session_id");
+            value["channel_closed"] = json!(true);
+            Err(error_with_details(code, reason, value))
+        }
+        CloseState::Pending | CloseState::Disconnected => {
+            session.data.lock().unwrap().hidden = false;
+            Err(error_with_details(code, reason, value))
+        }
+    }
+}
+
+fn audit_final(
+    state: Weak<AppState>,
+    server: &Server,
+    op: &Operation,
+    source: &str,
+    session: &ExecSession,
+) {
     if let Some(state) = state.upgrade() {
         let mut op = op.clone();
-        op.kind = "job".into();
-        op.job_action = "finish".into();
-        op.job_id = job.id.clone();
-        let result = job.snapshot(0, 0, 16384);
+        op.kind = "exec_session".into();
+        op.session_action = "finish".into();
+        op.session_id = session.id.clone();
+        let result = session.final_view(16384);
         if let Err(error) = state.log_event(
             server,
             source,
             &op,
             &result,
-            job.started.elapsed().as_millis() as u64,
-            crate::model::AuditEventKind::JobFinished,
+            session.started.elapsed().as_millis() as u64,
+            crate::model::AuditEventKind::ExecSessionFinished,
         ) {
-            eprintln!("Job final audit failed: {error:#}");
+            eprintln!("Execution session final audit failed: {error:#}");
         }
     }
 }

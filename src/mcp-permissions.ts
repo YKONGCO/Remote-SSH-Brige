@@ -28,8 +28,8 @@ export const permissionGroups = [
   {
     id: "exec",
     title: "命令执行",
-    description: "执行命令和管理后台任务",
-    operations: ["exec", "job"],
+    description: "执行命令和管理执行会话",
+    operations: ["exec", "exec_session"],
   },
   {
     id: "terminal",

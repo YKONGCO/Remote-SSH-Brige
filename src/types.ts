@@ -36,7 +36,10 @@ export type AuditOutcome =
   | "unknown"
   | "failed";
 export type AuditEventKind =
-  "tool_call" | "job_finished" | "approval_decision" | "transfer_finished";
+  | "tool_call"
+  | "exec_session_finished"
+  | "approval_decision"
+  | "transfer_finished";
 export interface Audit {
   id: string;
   time: string;
@@ -202,7 +205,8 @@ export const labels: Record<string, string> = {
   security_approve: "批准操作",
   security_reject: "拒绝操作",
   exec: "命令执行",
-  job: "后台任务",
+  exec_session: "执行会话",
+  job: "执行会话",
   upload_file: "上传文件",
   download_file: "下载文件",
   transfer: "文件传输",
@@ -224,3 +228,10 @@ export const labels: Record<string, string> = {
   terminal_write: "终端输入",
   terminal_close: "关闭终端",
 };
+export function isExecSession(kind: string) {
+  return kind === "exec_session" || kind === "job";
+}
+export function sessionReference(data: Record<string, unknown>) {
+  const value = data.session_id ?? data.job_id;
+  return typeof value === "string" ? value : null;
+}

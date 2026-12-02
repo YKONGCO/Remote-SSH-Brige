@@ -8,9 +8,9 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Jobs } from "../components/Jobs";
+import { ExecSessions } from "../components/ExecSessions";
 import { api } from "../api";
-import type { JobInfo } from "../jobs";
+import type { ExecSessionInfo } from "../exec-sessions";
 
 vi.mock("../api", () => ({ api: vi.fn() }));
 beforeAll(() => {
@@ -26,8 +26,8 @@ afterEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
 });
-const running: JobInfo = {
-  job_id: "job_running",
+const running: ExecSessionInfo = {
+  session_id: "exec_running",
   server_id: "server-a",
   server_name: "生产服务器",
   command: "tail -f /var/log/app.log",
@@ -35,14 +35,14 @@ const running: JobInfo = {
   created_at: "2026-11-01T10:00:00Z",
   status: "running",
   exit_code: null,
+  exit_signal: null,
   error: null,
   duration_ms: 32000,
-  stdout_end_cursor: 0,
-  stderr_end_cursor: 0,
+  output_end_cursor: 0,
 };
-const exited: JobInfo = {
+const exited: ExecSessionInfo = {
   ...running,
-  job_id: "job_exited",
+  session_id: "exec_exited",
   server_id: "server-b",
   server_name: "开发服务器",
   command: "sleep 40 && echo completed",
@@ -50,15 +50,15 @@ const exited: JobInfo = {
   exit_code: 7,
 };
 
-test("polls running jobs only while visible and backs off when they exit", async () => {
+test("polls running sessions only while visible and backs off when they exit", async () => {
   vi.useFakeTimers();
   const visibility = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
   vi.mocked(api)
-    .mockResolvedValueOnce({ jobs: [running] })
-    .mockResolvedValueOnce({ jobs: [running] })
-    .mockResolvedValue({ jobs: [{ ...running, status: "exited" }] });
+    .mockResolvedValueOnce({ sessions: [running] })
+    .mockResolvedValueOnce({ sessions: [running] })
+    .mockResolvedValue({ sessions: [{ ...running, status: "exited" }] });
   await act(async () => {
-    render(<Jobs notify={vi.fn()} />);
+    render(<ExecSessions notify={vi.fn()} />);
   });
   expect(api).toHaveBeenCalledTimes(1);
   expect(screen.getByText(running.command)).toBeTruthy();
@@ -87,120 +87,120 @@ test("polls running jobs only while visible and backs off when they exit", async
   expect(api).toHaveBeenCalledTimes(3);
 });
 
-test("后台任务 list starts with running sessions and filters retained history by status and search", async () => {
-  vi.mocked(api).mockResolvedValue({ jobs: [running, exited] });
+test("执行会话 list starts with running sessions and filters retained history by status and search", async () => {
+  vi.mocked(api).mockResolvedValue({ sessions: [running, exited] });
   const user = userEvent.setup();
-  render(<Jobs notify={vi.fn()} />);
+  render(<ExecSessions notify={vi.fn()} />);
   await screen.findByText(running.command);
   expect(screen.queryByText(exited.command)).toBeNull();
   await user.click(screen.getByRole("tab", { name: "全部" }));
   expect(screen.getByText(exited.command)).toBeTruthy();
   await user.type(
-    screen.getByRole("textbox", { name: "搜索后台任务" }),
+    screen.getByRole("textbox", { name: "搜索执行会话" }),
     "开发服务器",
   );
   expect(screen.getByText(exited.command)).toBeTruthy();
   expect(screen.queryByText(running.command)).toBeNull();
 });
 
-test("后台任务 output continues from returned cursors and shows the final exit code", async () => {
+test("执行会话 状态显示终止信号而不是退出码", async () => {
+  vi.mocked(api).mockResolvedValue({
+    sessions: [{ ...exited, exit_code: null, exit_signal: "SIGTERM" }],
+  });
+  const user = userEvent.setup();
+  render(<ExecSessions notify={vi.fn()} />);
+  await user.click(await screen.findByRole("tab", { name: "全部" }));
+  expect(screen.getByText(/已退出 · SIGTERM/)).toBeTruthy();
+});
+test("执行会话 output continues from the returned cursor and shows the final exit code", async () => {
   const user = userEvent.setup();
   const chunks = [
     {
-      stdout: "first\n",
-      stderr: "warn\n",
-      next_stdout_cursor: 6,
-      next_stderr_cursor: 5,
+      output: "first\n",
+      cursor: 6,
+      end_cursor: 13,
+      has_more: true,
+      omitted: 0,
       status: "running",
       exit_code: null,
-      stdout_has_more: true,
     },
     {
-      stdout: "second\n",
-      stderr: "",
-      next_stdout_cursor: 13,
-      next_stderr_cursor: 5,
+      output: "second\n",
+      cursor: 13,
+      end_cursor: 13,
+      has_more: false,
+      omitted: 0,
       status: "exited",
       exit_code: 7,
-      stdout_has_more: false,
     },
   ];
   vi.mocked(api).mockImplementation(async (command, args) => {
-    if (command === "list_jobs") return { jobs: [running] } as never;
-    expect(command).toBe("job");
+    if (command === "list_exec_sessions")
+      return { sessions: [running] } as never;
+    expect(command).toBe("exec_session");
     expect(args?.action).toBe("read");
-    return {
-      error: null,
-      stdout_truncated: false,
-      stderr_truncated: false,
-      stderr_has_more: false,
-      ...chunks.shift(),
-    } as never;
+    return { error: null, ...chunks.shift() } as never;
   });
-  render(<Jobs notify={vi.fn()} />);
+  render(<ExecSessions notify={vi.fn()} />);
   await screen.findByText(running.command);
   await user.click(
-    screen.getByRole("button", { name: "查看后台任务 job_running" }),
+    screen.getByRole("button", { name: "查看执行会话 exec_running" }),
   );
   await waitFor(() =>
-    expect(screen.getByLabelText("后台任务标准输出").textContent).toBe(
+    expect(screen.getByLabelText("执行会话日志").textContent).toBe(
       "first\nsecond\n",
     ),
   );
-  expect(screen.getByLabelText("后台任务错误输出").textContent).toBe("warn\n");
   expect(
     within(screen.getByRole("dialog")).getByText(/已退出.*7/),
   ).toBeTruthy();
-  expect(api).toHaveBeenCalledWith("job", {
+  expect(api).toHaveBeenCalledWith("exec_session", {
     serverId: "server-a",
-    jobId: "job_running",
+    sessionId: "exec_running",
     action: "read",
-    stdoutCursor: 6,
-    stderrCursor: 5,
+    cursor: 6,
   });
 });
 
-test("closing a 后台任务 requires confirmation and refreshes the list after closing", async () => {
+test("closing a 执行会话 requires confirmation and refreshes the list after closing", async () => {
   const user = userEvent.setup(),
     notify = vi.fn();
   let closed = false;
   vi.mocked(api).mockImplementation(async (command, args) => {
-    if (command === "list_jobs")
+    if (command === "list_exec_sessions")
       return {
-        jobs: [closed ? { ...running, status: "closed" } : running],
+        sessions: [closed ? { ...running, status: "closed" } : running],
       } as never;
     expect(args).toEqual({
       serverId: "server-a",
-      jobId: "job_running",
+      sessionId: "exec_running",
       action: "close",
     });
     closed = true;
     return { status: "closed" } as never;
   });
-  render(<Jobs notify={notify} />);
+  render(<ExecSessions notify={notify} />);
   await screen.findByText(running.command);
   await user.click(
-    screen.getByRole("button", { name: "关闭后台任务 job_running" }),
+    screen.getByRole("button", { name: "关闭执行会话 exec_running" }),
   );
   await user.click(screen.getByRole("button", { name: "取消" }));
   expect(closed).toBe(false);
   await user.click(
-    screen.getByRole("button", { name: "关闭后台任务 job_running" }),
+    screen.getByRole("button", { name: "关闭执行会话 exec_running" }),
   );
   await user.click(screen.getByRole("button", { name: "关闭会话" }));
-  await waitFor(() =>
-    expect(notify).toHaveBeenCalledWith("后台任务会话已关闭"),
-  );
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("执行会话已关闭"));
   expect(closed).toBe(true);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-test("failed 后台任务 loading can be retried", async () => {
+test("failed 执行会话 loading can be retried", async () => {
   const user = userEvent.setup();
   vi.mocked(api)
     .mockRejectedValueOnce(new Error("读取失败"))
-    .mockResolvedValue({ jobs: [running] });
-  render(<Jobs notify={vi.fn()} />);
+    .mockResolvedValue({ sessions: [running] });
+  render(<ExecSessions notify={vi.fn()} />);
   expect((await screen.findByRole("alert")).textContent).toContain("读取失败");
   await user.click(screen.getByRole("button", { name: "重试加载" }));
   await screen.findByText(running.command);
@@ -209,28 +209,26 @@ test("failed 后台任务 loading can be retried", async () => {
 test("incomplete UTF-8 output waits for more bytes instead of spinning on the same cursor", async () => {
   const user = userEvent.setup();
   vi.mocked(api).mockImplementation(async (command) => {
-    if (command === "list_jobs") return { jobs: [running] } as never;
+    if (command === "list_exec_sessions")
+      return { sessions: [running] } as never;
     return {
-      stdout: "",
-      stderr: "",
-      next_stdout_cursor: 0,
-      next_stderr_cursor: 0,
+      output: "",
+      cursor: 0,
+      end_cursor: 12,
+      has_more: true,
+      omitted: 0,
       status: "running",
       exit_code: null,
       error: null,
-      stdout_truncated: false,
-      stderr_truncated: false,
-      stdout_has_more: true,
-      stderr_has_more: false,
     } as never;
   });
-  render(<Jobs notify={vi.fn()} />);
+  render(<ExecSessions notify={vi.fn()} />);
   await screen.findByText(running.command);
   await user.click(
-    screen.getByRole("button", { name: "查看后台任务 job_running" }),
+    screen.getByRole("button", { name: "查看执行会话 exec_running" }),
   );
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(
-    vi.mocked(api).mock.calls.filter(([command]) => command === "job"),
+    vi.mocked(api).mock.calls.filter(([command]) => command === "exec_session"),
   ).toHaveLength(1);
 });

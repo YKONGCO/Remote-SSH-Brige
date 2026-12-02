@@ -250,8 +250,6 @@ impl Handle {
         }
         Ok(())
     }
-    /// Whether the task is paused or cancelled, for waiters that cannot return
-    /// an error (connection and scheduler waits).
     pub(crate) fn stopping(&self) -> bool {
         matches!(self.control.load(Ordering::Acquire), 1 | 4)
     }
@@ -432,7 +430,7 @@ impl TransferManager {
             .iter()
             .filter(|(_, h)| {
                 let v = h.snapshot();
-                v.status == "completed"
+                matches!(v.status.as_str(), "completed" | "cancelled")
                     && chrono::DateTime::parse_from_rfc3339(
                         v.finished_at.as_deref().unwrap_or(&v.created_at),
                     )
@@ -1175,7 +1173,6 @@ pub async fn start(state: Arc<AppState>, mut op: Operation, source: &'static str
                 .as_ref()
                 .map(|s| s.remote_path.clone())
                 .unwrap_or_default();
-            // Audit write failure must not override the real operation result.
             if let Err(error) = state.log(&server, source, &op, &result, 0) {
                 eprintln!("Audit write failed for transfer start: {error:#}");
             }
@@ -1365,15 +1362,6 @@ pub fn copy_file(
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Path and safety re-check before an already authorized transfer commits a
-/// remote change.
-///
-/// Authorization is snapshotted when the task is created (and re-checked when a
-/// paused task is resumed), so it is not repeated here. What must still hold at
-/// commit time is the emergency set: the server exists and is enabled, the SSH
-/// connection identity and the full route are unchanged, the global safety
-/// policy still allows the operation, and the resolved local path is the one
-/// that was authorized.
 pub fn validate_commit(
     state: &AppState,
     server: &Server,
