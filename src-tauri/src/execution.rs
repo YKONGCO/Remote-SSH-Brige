@@ -34,6 +34,7 @@ struct ExecWorker {
     channel: Option<ssh2::Channel>,
     lease: Option<crate::ssh::pool::SessionLease>,
     healthy: bool,
+    eof_failure: Option<String>,
     state: Weak<AppState>,
     server: Server,
     op: Operation,
@@ -45,11 +46,22 @@ impl ExecWorker {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.work()))
             .unwrap_or_else(|_| Outcome::Unknown("SSH worker stopped unexpectedly".into()));
         match outcome {
+            // A normal exit outranks any earlier stdin EOF problem.
             Outcome::Exited(code) => self.settle("exited", Some(code), None, None, true),
             Outcome::Signaled(signal) => self.settle("exited", None, None, Some(signal), true),
-            Outcome::Closed => self.settle("closed", None, None, None, false),
+            // The command may still be waiting for input we never closed.
+            Outcome::Closed => {
+                let eof_failure = self.eof_failure.take();
+                self.settle("closed", None, eof_failure, None, false)
+            }
             Outcome::Unknown(reason) => {
-                self.settle("disconnected", None, Some(reason), None, false)
+                let error = match self.eof_failure.take() {
+                    Some(eof_failure) => {
+                        format!("{reason}\nstdin could not be closed: {eof_failure}")
+                    }
+                    None => reason,
+                };
+                self.settle("disconnected", None, Some(error), None, false)
             }
         }
     }
@@ -140,12 +152,15 @@ impl ExecWorker {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(error) => {
-                    eprintln!("Failed to close remote stdin after submitting a command: {error}");
+                    let reason = error.to_string();
+                    eprintln!("Failed to close remote stdin after submitting a command: {reason}");
+                    self.eof_failure = Some(reason);
                     return;
                 }
             }
         }
-        eprintln!("Remote stdin could not be closed; the command may be waiting for input");
+        self.eof_failure =
+            Some("remote stdin could not be closed; the command may be waiting for input".into());
     }
 
     fn settle(
@@ -352,6 +367,58 @@ pub(crate) fn execute(
     let live_settings = state.settings.lock().unwrap().clone();
     crate::security::check(&live_settings, op, source)
         .map_err(|error| crate::error::with_stage(error, "policy"))?;
+    // The command policy may also have changed while waiting for the pool.
+    let assessment = crate::security::policy::assess(&op.command, &live_settings);
+    match assessment.decision {
+        crate::security::policy::Decision::Allow => {}
+        crate::security::policy::Decision::Deny => {
+            return Err(error_with_details(
+                "COMMAND_POLICY_DENIED",
+                "Command policy changed before it was committed; the command was not sent",
+                json!({
+                    "command_sent":false,
+                    "outcome_unknown":false,
+                    "reason":assessment.reason,
+                    "risk":assessment.risk,
+                    "matched_rules":assessment.matched_rules,
+                }),
+            ));
+        }
+        // An approval granted before the pool wait stays valid; anything else
+        // returns to the agent so it can go through the approval flow again.
+        crate::security::policy::Decision::RequireApproval if approval.is_none() => {
+            if live_settings.approval_mode {
+                return Err(error_with_details(
+                    "APPROVAL_REQUIRED",
+                    "Command policy changed before it was committed; this command now requires one-time approval",
+                    json!({
+                        "command":op.command,
+                        "reason":assessment.reason,
+                        "risk":assessment.risk,
+                        "matched_rules":assessment.matched_rules,
+                        "uncertain":assessment.uncertain,
+                        "next_tool":"exec_approved",
+                        "next_action":"Call exec_approved with the same server_id, command and wait_secs",
+                        "command_sent":false,
+                        "outcome_unknown":false,
+                    }),
+                ));
+            }
+            return Err(error_with_details(
+                "APPROVAL_DISABLED",
+                "Command policy changed before it was committed and approval mode is disabled",
+                json!({
+                    "reason":assessment.reason,
+                    "risk":assessment.risk,
+                    "matched_rules":assessment.matched_rules,
+                    "next_action":"Enable approval mode in desktop settings to allow a one-time approval",
+                    "command_sent":false,
+                    "outcome_unknown":false,
+                }),
+            ));
+        }
+        crate::security::policy::Decision::RequireApproval => {}
+    }
     let reused = lease.reused();
 
     {
@@ -392,6 +459,7 @@ pub(crate) fn execute(
         channel: Some(channel),
         lease: Some(lease),
         healthy: false,
+        eof_failure: None,
         state: Arc::downgrade(state),
         server: server.clone(),
         op: op.clone(),

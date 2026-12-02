@@ -126,19 +126,20 @@ impl Buffer {
                 bytes.truncate(valid);
             }
         }
-        // Nothing decodable remains only when a character was cut by the
-        // eviction gap between head and tail; a character that merely has not
-        // been fully received yet must keep the cursor where it is so the
-        // caller waits for the remaining bytes.
-        if bytes.is_empty() && pos < self.end && tail_start > head_end {
-            let boundary = if pos < head_end && self.head_ends_mid_char(pos) {
-                tail_start
-            } else {
-                pos
-            };
-            let next = (boundary + self.continuation_run(boundary)).max(pos + 1);
+        // A character can only be cut by eviction when it started inside the
+        // head and the gap swallowed its continuation bytes. A character at
+        // the end of the tail that merely has not been fully received yet
+        // must keep the cursor where it is so the caller waits for the
+        // remaining bytes, no matter whether the buffer evicted earlier data.
+        if bytes.is_empty()
+            && pos < self.end
+            && pos < head_end
+            && tail_start > head_end
+            && self.head_ends_mid_char(pos)
+        {
+            let next = (tail_start + self.continuation_run(tail_start)).min(self.end);
             omitted += next - pos;
-            pos = next.min(self.end);
+            pos = next;
         }
         let mut text = String::new();
         if omitted > 0 {
@@ -762,6 +763,34 @@ mod tests {
         let chunk = buffer.read(0, CAPACITY, true);
         assert_eq!(chunk.next, 1);
         assert!(chunk.text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn a_character_after_eviction_waits_instead_of_being_skipped() {
+        let mut buffer = Buffer::default();
+        buffer.append(&vec![b'a'; HEAD - 1]);
+        buffer.append(&vec![b'b'; TAIL + 3]);
+        assert!(buffer.tail_start() > buffer.head.len() as u64);
+        // The buffer already evicted data: a new incomplete character at the
+        // end of the tail must still wait instead of being skipped.
+        buffer.append(&[0xE4]);
+        let cursor = buffer.end - 1;
+        let chunk = buffer.read(cursor, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", cursor, 0));
+        let chunk = buffer.read(cursor, CAPACITY, false);
+        assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", cursor, 0));
+        // The remaining bytes arrive and complete the character in order.
+        buffer.append(&[0xB8, 0xAD]);
+        let chunk = buffer.read(cursor, CAPACITY, true);
+        assert_eq!(
+            (text(&chunk), chunk.next, chunk.omitted),
+            ("中", buffer.end, 0)
+        );
+        // Paging before the incomplete character still reports the gap once.
+        let chunk = buffer.read(0, 4, false);
+        assert_eq!(text(&chunk), "aaaa");
+        assert_eq!(chunk.next, 4);
+        assert_eq!(chunk.omitted, 0);
     }
 
     #[test]
