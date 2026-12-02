@@ -197,7 +197,8 @@ export async function runTransferChecks({
     check(
       "Deletion protection hides effective MCP deletion permission",
       protectedServer.deletion_protected &&
-        !protectedServer.capabilities.includes("remove_path"),
+        !protectedServer.permissions.includes("delete") &&
+        !Object.hasOwn(protectedServer, "partial_permissions"),
     );
     const tools = await client.listTools();
     check(

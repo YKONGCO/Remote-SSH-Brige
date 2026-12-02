@@ -487,6 +487,36 @@ fn granted(permissions: &[String], kind: &str) -> bool {
         || (kind == "exec_session" && permissions.iter().any(|permission| permission == "job"))
 }
 
+/// The eight permission groups shown in the UI and reported to MCP clients by
+/// `server_info` instead of the raw operation list.
+pub const MCP_PERMISSION_GROUPS: &[(&str, &[&str])] = &[
+    ("read", &["read_file", "list_files", "stat_file"]),
+    ("write", &["write_file", "edit_file"]),
+    ("upload", &["upload_file"]),
+    ("download", &["download_file"]),
+    ("exec", &["exec", "exec_session"]),
+    (
+        "terminal",
+        &[
+            "list_terminals",
+            "terminal_open",
+            "terminal_read",
+            "terminal_write",
+            "terminal_close",
+        ],
+    ),
+    (
+        "port_forward",
+        &[
+            "port_forward_open",
+            "port_forward_list",
+            "port_forward_read",
+            "port_forward_close",
+        ],
+    ),
+    ("delete", &["remove_path"]),
+];
+
 impl Server {
     pub fn permits_mcp(&self, kind: &str) -> bool {
         if !self.enabled || !self.mcp_enabled || !MCP_OPERATIONS.contains(&kind) {
@@ -511,6 +541,36 @@ impl Server {
             .copied()
             .filter(|kind| self.permits_mcp(kind))
             .collect()
+    }
+
+    /// Aggregates the underlying MCP permissions into the eight groups shown
+    /// in the UI. Returns the groups that are fully granted and usable, plus
+    /// the underlying operations that actually work for every partially
+    /// granted group. Keep the ids and operations in sync with
+    /// `src/mcp-permissions.ts`.
+    pub fn mcp_permission_groups(
+        &self,
+        available: &[&str],
+    ) -> (Vec<&'static str>, Vec<(&'static str, Vec<&'static str>)>) {
+        let configured = self.effective_mcp_permissions();
+        let mut groups = Vec::new();
+        let mut partial = Vec::new();
+        for (group, operations) in MCP_PERMISSION_GROUPS {
+            let usable: Vec<&str> = operations
+                .iter()
+                .copied()
+                .filter(|kind| configured.contains(kind) && available.contains(kind))
+                .collect();
+            if usable.is_empty() {
+                continue;
+            }
+            if usable.len() == operations.len() {
+                groups.push(*group);
+            } else {
+                partial.push((*group, usable));
+            }
+        }
+        (groups, partial)
     }
 }
 
@@ -774,5 +834,74 @@ impl McpStatus {
         } else {
             format!("http://{}:{}/mcp", host, self.port)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_with(permissions: &[&str]) -> Server {
+        Server {
+            enabled: true,
+            mcp_enabled: true,
+            mcp_permissions: Some(permissions.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fully_granted_groups_are_listed_without_partial_permissions() {
+        let server = server_with(&[
+            "read_file",
+            "list_files",
+            "stat_file",
+            "write_file",
+            "edit_file",
+            "exec",
+            "exec_session",
+        ]);
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert_eq!(groups, ["read", "write", "exec"]);
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn a_partially_granted_group_reports_its_usable_operations() {
+        let server = server_with(&["exec"]);
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert!(groups.is_empty());
+        assert_eq!(partial, [("exec", vec!["exec"])]);
+    }
+
+    #[test]
+    fn global_switches_turn_a_group_partial_or_remove_it() {
+        let server = server_with(&["exec", "exec_session", "remove_path"]);
+        // A disabled exec submission leaves only session management.
+        let (groups, partial) = server.mcp_permission_groups(&["exec_session", "remove_path"]);
+        assert_eq!(groups, ["delete"]);
+        assert_eq!(partial, [("exec", vec!["exec_session"])]);
+        // Deletion protection removes the delete group entirely.
+        let (groups, partial) = server.mcp_permission_groups(&["exec", "exec_session"]);
+        assert_eq!(groups, ["exec"]);
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn legacy_master_switches_map_to_the_same_groups() {
+        let server = Server {
+            enabled: true,
+            mcp_enabled: true,
+            allow_exec: true,
+            allow_write: true,
+            allow_terminal: true,
+            ..Default::default()
+        };
+        let available: Vec<&str> = server.effective_mcp_permissions();
+        let (groups, partial) = server.mcp_permission_groups(&available);
+        assert_eq!(groups, ["read", "exec", "terminal"]);
+        assert_eq!(partial, [("write", vec!["write_file"])]);
     }
 }

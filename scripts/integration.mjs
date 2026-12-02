@@ -1055,12 +1055,12 @@ try {
   });
   check(
     "Discovery exposes precise tool permissions",
-    limitedHost.capabilities.includes("read_file") &&
-      !limitedHost.capabilities.includes("exec") &&
-      !limitedHost.capabilities.includes("upload_file") &&
-      limitedHost.capabilities.includes("terminal_open") &&
-      limitedHost.capabilities.includes("terminal_read") &&
-      limitedHost.capabilities.includes("terminal_close"),
+    limitedHost.partial_permissions.read.includes("read_file") &&
+      !limitedHost.permissions.includes("exec") &&
+      !limitedHost.permissions.includes("upload") &&
+      limitedHost.partial_permissions.terminal.includes("terminal_open") &&
+      limitedHost.partial_permissions.terminal.includes("terminal_read") &&
+      limitedHost.partial_permissions.terminal.includes("terminal_close"),
   );
   entries.set("/workspace/limited.txt", Buffer.from("limited read"));
   const limitedText = await value("read_file", {
@@ -1070,7 +1070,7 @@ try {
   check(
     "Limited file grants do not imply shell permission",
     limitedText.content === "limited read" &&
-      !limitedHost.capabilities.includes("exec"),
+      !limitedHost.permissions.includes("exec"),
   );
   for (const [kind, args] of [
     ["write_file", { path: "/workspace/limited.txt", content: "denied" }],

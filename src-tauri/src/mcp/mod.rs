@@ -179,7 +179,7 @@ impl RemoteMcp {
                 && !command_policy.exec_disabled
                 && !policy.remote_read_only;
             let approval_available = exec_available && policy.approval_mode;
-            let capabilities: Vec<_> = server
+            let available: Vec<_> = server
                 .effective_mcp_permissions()
                 .into_iter()
                 .filter(|kind| *kind != "remove_path" || !policy.deletion_protection)
@@ -214,11 +214,23 @@ impl RemoteMcp {
                 .collect();
             Ok(match a.topic {
                 ServerInfoTopic::Permissions => {
-                    serde_json::json!({
+                    let (groups, partial) = server.mcp_permission_groups(&available);
+                    let mut info = serde_json::json!({
                         "read_only":policy.remote_read_only,
                         "deletion_protected":policy.deletion_protection,
-                        "capabilities":capabilities,
-                    })
+                        "permissions":groups,
+                    });
+                    if !partial.is_empty() {
+                        info["partial_permissions"] = serde_json::Value::Object(
+                            partial
+                                .into_iter()
+                                .map(|(group, operations)| {
+                                    (group.to_string(), serde_json::json!(operations))
+                                })
+                                .collect(),
+                        );
+                    }
+                    info
                 }
                 ServerInfoTopic::Transfers => {
                     let upload = !policy.remote_read_only
