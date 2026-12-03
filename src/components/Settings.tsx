@@ -1,6 +1,7 @@
 import { api, desktop } from "../api";
 import type {
   CommandPolicy,
+  McpTokenRotation,
   RuntimeSettings,
   NumericRuntimeSetting,
 } from "../runtime-settings";
@@ -16,7 +17,6 @@ import {
   defaultTransferSettings,
   defaultAdvancedMcpTools,
   effectiveCommandPolicy,
-  advancedShell,
   validProtectedCommandRules,
   parseProtectedCommandRules,
   MAX_COMMAND_RULES,
@@ -164,15 +164,6 @@ export function Settings({
     } catch (e) {
       setError(String(e));
     }
-  }
-  function setAdvancedShell(enabled: boolean) {
-    void updateCommand({
-      allow_pipes: enabled,
-      allow_redirection: enabled,
-      allow_compound: enabled,
-      allow_scripts: enabled,
-      allow_substitution: enabled,
-    });
   }
   async function loadRuntime() {
     const request = ++loadRequest.current;
@@ -429,6 +420,7 @@ export function Settings({
       | "deletion_protection"
       | "remote_read_only"
       | "mcp_auto_start"
+      | "mcp_auto_sync_clients"
       | "approval_mode"
       | "retain_exec_session",
     label: string,
@@ -447,15 +439,8 @@ export function Settings({
       </button>
     );
   }
-  function commandToggle(
-    name: "allow_advanced_shell" | "exec_disabled",
-    label: string,
-  ) {
-    const checked = policy
-      ? name === "allow_advanced_shell"
-        ? advancedShell(policy)
-        : policy[name]
-      : false;
+  function commandToggle(name: "exec_disabled", label: string) {
+    const checked = policy ? policy[name] : false;
     return (
       <button
         type="button"
@@ -466,8 +451,7 @@ export function Settings({
         disabled={!runtime || saving}
         onClick={() => {
           if (!policy) return;
-          if (name === "allow_advanced_shell") setAdvancedShell(!checked);
-          else void updateCommand({ [name]: !checked });
+          void updateCommand({ [name]: !checked });
         }}
       >
         <span />
@@ -556,25 +540,54 @@ export function Settings({
         <div className="settings-card">
           <Row
             title="自动启动 MCP 服务"
-            description="打开应用时使用上次成功启动的地址和端口。"
+            description="打开应用时自动启动服务。"
           >
             {runtimeToggle("mcp_auto_start", "自动启动 MCP 服务")}
           </Row>
           <Row
+            title="自动同步客户端配置"
+            description="自动保持已配置客户端的连接信息为最新。"
+          >
+            {runtimeToggle("mcp_auto_sync_clients", "自动同步客户端配置")}
+          </Row>
+          <Row
+            title="Token 更新策略"
+            description="手动更新长期沿用当前 Token，应用启动时更新则每次打开应用更换。"
+          >
+            <SelectField
+              className="setting-select"
+              aria-label="Token 更新策略"
+              disabled={!runtime || saving}
+              value={runtime?.mcp_token_rotation ?? ""}
+              onValueChange={(value) =>
+                void updateRuntime(
+                  "mcp_token_rotation",
+                  value as McpTokenRotation,
+                )
+              }
+            >
+              {!runtime && (
+                <option value="">{loadFailed ? "加载失败" : "加载中…"}</option>
+              )}
+              <option value="manual">手动更新</option>
+              <option value="on_app_start">应用启动时更新</option>
+            </SelectField>
+          </Row>
+          <Row
             title="交互式终端"
-            description="允许 Agent 在已授权的服务器上使用交互式 Shell，不经过 Exec 命令保护。"
+            description="允许 Agent 使用交互式终端。"
           >
             {advancedToggle("terminal", "交互式终端")}
           </Row>
           <Row
             title="端口转发"
-            description="允许 Agent 在已授权的服务器上创建和管理 SSH 端口转发。"
+            description="允许 Agent 创建和管理端口转发。"
           >
             {advancedToggle("port_forward", "端口转发")}
           </Row>
           <Row
             title="默认命令等待时间"
-            description="首次返回执行结果前的等待时间，可按次调整。"
+            description="命令首次输出的等待时间。"
           >
             {runtimeSelect(
               "command_wait_secs",
@@ -585,7 +598,7 @@ export function Settings({
           </Row>
           <Row
             title="保留执行会话"
-            description="允许继续读取超过等待时间的命令，需服务器授权执行会话；长期任务建议使用 nohup 或 tmux。"
+            description="超时后仍可继续读取命令输出。"
           >
             {runtimeToggle("retain_exec_session", "保留执行会话")}
           </Row>
@@ -596,19 +609,19 @@ export function Settings({
         <div className="settings-card">
           <Row
             title="只读保护"
-            description="禁止远端文件修改及命令执行，仅允许受支持的读取操作。"
+            description="只允许读取，禁止修改远端文件和执行命令。"
           >
             {runtimeToggle("remote_read_only", "只读保护")}
           </Row>
           <Row
             title="删除保护"
-            description="禁止通过文件管理功能删除远端文件，不限制 Shell 命令。"
+            description="禁止删除远端文件。"
           >
             {runtimeToggle("deletion_protection", "删除保护")}
           </Row>
           <Row
             title="允许高危命令审批"
-            description="开启后，Agent 可通过 exec_approved 申请执行受保护命令。关闭后直接拒绝。"
+            description="受保护命令需在应用中审批后才会执行。"
           >
             {runtimeToggle("approval_mode", "允许高危命令审批")}
           </Row>
@@ -796,19 +809,13 @@ export function Settings({
         <div className="settings-card">
           <Row
             title="禁止命令执行"
-            description="禁用所有服务器的 MCP 命令执行，包括审批执行。"
+            description="禁止所有命令执行，包括已审批的命令。"
           >
             {commandToggle("exec_disabled", "禁止命令执行")}
           </Row>
           <Row
-            title="允许 Shell 高级功能"
-            description="允许管道、重定向、组合命令及脚本。命中受保护规则时仍需审批。"
-          >
-            {commandToggle("allow_advanced_shell", "允许 Shell 高级功能")}
-          </Row>
-          <Row
             title="审批等待时间"
-            description="超时后自动拒绝。修改仅影响新请求。"
+            description="审批超时后自动拒绝。"
           >
             {runtimeSelect(
               "approval_timeout_secs",

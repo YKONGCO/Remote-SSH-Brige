@@ -555,11 +555,6 @@ settingsDB
       deletion_protection: false,
       command_policy: {
         protected_commands: [],
-        allow_pipes: true,
-        allow_redirection: true,
-        allow_compound: true,
-        allow_scripts: true,
-        allow_substitution: true,
         exec_disabled: false,
       },
       remote_read_only: false,
@@ -594,6 +589,7 @@ const proc = spawn(binary, [work, "18929"], {
   cwd: root,
   windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"],
+  env: { ...process.env, REMOTE_SSH_BRIGE_MCP_TOKEN: "remote-ssh-brige-e2e-token" },
 });
 let stderr = "";
 proc.stderr.on("data", (b) => (stderr += b));

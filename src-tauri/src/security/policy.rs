@@ -349,58 +349,11 @@ fn walk(
         if depth > MAX_SYNTAX_DEPTH {
             return Err("Shell syntax nesting exceeds 128 levels".into());
         }
-        match node.kind() {
-            "pipeline" => require(policy.allow_pipes, "Pipes are not allowed")?,
-            "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
-                require(policy.allow_redirection, "Redirection is not allowed")?
-            }
-            "command_substitution" | "process_substitution" => require(
-                policy.allow_substitution,
-                "Command substitution is not allowed",
-            )?,
-            "list" | "subshell" | "compound_statement" => {
-                require(policy.allow_compound, "Compound commands are not allowed")?
-            }
-            "function_definition"
-            | "if_statement"
-            | "for_statement"
-            | "c_style_for_statement"
-            | "while_statement"
-            | "case_statement"
-            | "variable_assignment"
-            | "variable_assignments"
-            | "declaration_command"
-            | "unset_command"
-            | "test_command"
-            | "expansion"
-            | "simple_expansion"
-            | "arithmetic_expansion"
-            | "brace_expression" => require(
-                policy.allow_scripts,
-                "Scripts, variables and control structures are not allowed",
-            )?,
-            "command" => inspect_command(node, source, policy, nesting, analysis)?,
-            ";" | "&" | "&&" | "||" => {
-                require(policy.allow_compound, "Compound commands are not allowed")?
-            }
-            _ => {}
+        if node.kind() == "command" {
+            inspect_command(node, source, policy, nesting, analysis)?;
         }
         let mut cursor = node.walk();
         let children: Vec<_> = node.children(&mut cursor).collect();
-
-        if matches!(
-            node.kind(),
-            "program" | "command_substitution" | "process_substitution"
-        ) {
-            let count = children
-                .iter()
-                .filter(|child| child.is_named() && child.kind() != "comment")
-                .count();
-            require(
-                count <= 1 || policy.allow_compound,
-                "Compound or multiline commands are not allowed",
-            )?;
-        }
         pending.extend(children.into_iter().map(|child| (child, depth + 1)));
     }
     Ok(())
@@ -621,38 +574,8 @@ fn inspect_words(
     }
 
     let shell = ["sh", "bash", "dash", "zsh", "ksh", "ash", "fish"].contains(&name);
-    let interpreter = [
-        "eval",
-        "source",
-        ".",
-        "perl",
-        "ruby",
-        "node",
-        "nodejs",
-        "php",
-        "lua",
-        "awk",
-        "gawk",
-        "mawk",
-        "sed",
-        "pwsh",
-        "powershell",
-    ]
-    .contains(&name)
-        || name.starts_with("python");
-    let script_file = [
-        ".sh", ".bash", ".py", ".pl", ".rb", ".js", ".mjs", ".php", ".lua", ".ps1",
-    ]
-    .iter()
-    .any(|extension| name.ends_with(extension));
-    let custom_path = !trusted_executable(first);
 
-    if !policy.allow_scripts {
-        require(
-            !(interpreter || script_file || custom_path || (shell && !version_only(args))),
-            "Scripts, interpreters and custom executable paths are not allowed",
-        )?;
-    } else if shell {
+    if shell {
         inspect_shell(
             name,
             args,
@@ -1207,35 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn advanced_shell_limits_and_invalid_input_are_denied() {
-        let pipes_off = CommandPolicy {
-            allow_pipes: false,
-            ..Default::default()
-        };
-        assert_eq!(classify("ls | grep x", pipes_off).decision, Decision::Deny);
-        let scripts_off = CommandPolicy {
-            allow_scripts: false,
-            ..Default::default()
-        };
-        for command in [
-            "python script.py",
-            "./deploy.sh",
-            "/opt/tools/report",
-            "bash script.sh",
-            "bash -c 'pwd'",
-        ] {
-            assert_eq!(
-                classify(command, scripts_off.clone()).decision,
-                Decision::Deny,
-                "{command}"
-            );
-        }
-        assert_eq!(classify("FOO=1 ls", scripts_off).decision, Decision::Deny);
-        let compound_off = CommandPolicy {
-            allow_compound: false,
-            ..Default::default()
-        };
-        assert_eq!(classify("ls; ls", compound_off).decision, Decision::Deny);
+    fn invalid_input_and_disabled_execution_are_denied() {
         assert_eq!(
             classify("ls 'unterminated", CommandPolicy::default()).decision,
             Decision::Deny

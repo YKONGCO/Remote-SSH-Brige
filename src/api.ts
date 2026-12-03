@@ -347,6 +347,13 @@ export async function api<T = unknown>(
     };
     if (typeof next.mcp_auto_start !== "boolean")
       throw new Error("MCP 自动启动设置无效");
+    if (typeof next.mcp_auto_sync_clients !== "boolean")
+      throw new Error("客户端自动同步设置无效");
+    if (
+      next.mcp_token_rotation !== "on_app_start" &&
+      next.mcp_token_rotation !== "manual"
+    )
+      throw new Error("Token 更新策略无效");
     if (typeof next.close_to_tray !== "boolean")
       throw new Error("关闭窗口设置无效");
     if (
@@ -363,14 +370,7 @@ export async function api<T = unknown>(
         (key) => !(key in defaultCommandPolicy),
       ) ||
         (
-          [
-            "allow_pipes",
-            "allow_redirection",
-            "allow_compound",
-            "allow_scripts",
-            "allow_substitution",
-            "exec_disabled",
-          ] as const
+          ["exec_disabled"] as const
         ).some((key) => typeof next.command_policy![key] !== "boolean"))
     )
       throw new Error("命令权限设置无效");
@@ -517,6 +517,8 @@ export async function api<T = unknown>(
     throw new Error(
       "MCP 服务需要在 Tauri 桌面应用中启动，浏览器只提供界面演示。",
     );
+  if (command === "rotate_mcp_token")
+    throw new Error("更新 Token 需要在 Tauri 桌面应用中使用。");
   if (command.startsWith("update_"))
     throw new Error("自动更新需要在桌面应用中使用。");
   throw new Error("未知操作");

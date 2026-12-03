@@ -210,7 +210,7 @@ function assertOnlyVersionLines(file, beforeLines, afterLines, changedIndices) {
 function planUpdates(targets, version) {
   const updates = [];
   for (const target of targets) {
-    const before = readProjectFile(target.file);
+    const before = readProjectFile(target.file).replace(/\r\n/g, "\n");
     const beforeLines = before.split("\n");
     const afterLines = beforeLines.slice();
     const changes = [];

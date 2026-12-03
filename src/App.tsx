@@ -700,6 +700,15 @@ export default function App() {
       setMcpBusy(false);
     }
   };
+  const rotateMcpToken = async () => {
+    try {
+      await api("rotate_mcp_token");
+      await refresh();
+      notify("MCP Token 已更新，旧 Token 已失效");
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
   return (
     <div className="app" onClick={() => menu && setMenu("")}>
       <WindowBar
@@ -1382,6 +1391,7 @@ export default function App() {
               toggle={toggleMcp}
               edit={setModal}
               notify={notify}
+              rotateToken={rotateMcpToken}
             />
           )}
           {page === "settings" && <Settings initialRuntime={runtimeSettings} />}

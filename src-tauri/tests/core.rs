@@ -696,8 +696,7 @@ fn runtime_settings_persist_and_reject_invalid_updates() {
         close_to_tray: false,
         approval_timeout_secs: 15,
         command_policy: Some(remote_ssh_brige_lib::model::CommandPolicy {
-            allow_pipes: true,
-            allow_redirection: true,
+            protected_commands: vec!["curl".into()],
             ..Default::default()
         }),
         upload_limit_mib: 123,
@@ -937,6 +936,7 @@ async fn mcp_start_stop_and_restart_releases_listener() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = workspace();
     let state = AppState::open(dir.clone()).unwrap();
+    remote_ssh_brige_lib::mcp::init_token(&state).unwrap();
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
@@ -972,7 +972,8 @@ async fn mcp_start_stop_and_restart_releases_listener() {
         .await
         .unwrap();
     assert_eq!(second.host, "0.0.0.0");
-    assert_ne!(first.token, second.token);
+    // 重启 MCP 服务沿用应用级 Token，不再随服务启动重新生成。
+    assert_eq!(first.token, second.token);
     for (credential, request_host, expected) in [
         ("invalid", "192.168.1.10", "HTTP/1.1 401"),
         (second.token.as_str(), "untrusted.example", "HTTP/1.1 403"),
