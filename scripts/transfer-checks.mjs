@@ -16,6 +16,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { runRecoveryChecks } from "./transfer-recovery-checks.mjs";
 import { createTransferReadGate } from "./transfer-read-gate.mjs";
 
+const mcpEnv = {
+  ...process.env,
+  REMOTE_SSH_BRIGE_MCP_TOKEN: "remote-ssh-brige-e2e-token",
+};
+
 export async function runTransferChecks({
   binary,
   work,
@@ -83,7 +88,7 @@ export async function runTransferChecks({
   let proc = spawn(binary, [dir, "18930"], {
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, REMOTE_SSH_BRIGE_MCP_TOKEN: "remote-ssh-brige-e2e-token" },
+    env: mcpEnv,
   });
   let stderr = "";
   proc.stderr.on("data", (b) => (stderr += b));
@@ -595,6 +600,7 @@ export async function runTransferChecks({
         proc = spawn(binary, [dir, "18930"], {
           windowsHide: true,
           stdio: ["ignore", "pipe", "pipe"],
+          env: mcpEnv,
         });
         proc.stderr.on("data", (b) => (log += b));
         proc.on("error", (e) => (log += e.message));
