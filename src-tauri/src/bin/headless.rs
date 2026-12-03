@@ -8,7 +8,13 @@ async fn main() -> anyhow::Result<()> {
     let port = args.next().unwrap_or_else(|| "18920".into()).parse()?;
     let host = args.next().unwrap_or_else(|| "127.0.0.1".into());
     let state = AppState::open(dir.into())?;
-    mcp::init_token(&state)?;
+    // Test harnesses inject a token via REMOTE_SSH_BRIGE_MCP_TOKEN to stay
+    // independent of the system credential store; other processes would
+    // otherwise block on keychain access prompts (e.g. macOS CI).
+    match std::env::var("REMOTE_SSH_BRIGE_MCP_TOKEN") {
+        Ok(token) if !token.trim().is_empty() => mcp::apply_token(&state, token.trim()),
+        _ => mcp::init_token(&state)?,
+    }
     let status = mcp::start_on(state.clone(), port, &host).await?;
     eprintln!("{}", serde_json::to_string(&status)?);
     tokio::signal::ctrl_c().await?;
