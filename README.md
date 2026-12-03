@@ -29,7 +29,7 @@ Remote SSH Bridge 是一款 **remote ssh mcp** 桌面应用，可将 SSH 服务�
 3. 为服务器启用 MCP 访问，并只授予需要的工具权限。
 4. 在「MCP 服务」启动服务，然后在客户端配置页面选择或复制连接配置。
 
-默认 MCP 地址为 `http://127.0.0.1:18920/mcp`，使用 Streamable HTTP 和 Bearer Token。重启 MCP 服务后，手动配置的客户端需要更新 Token。
+默认 MCP 地址为 `http://127.0.0.1:18920/mcp`，使用 Streamable HTTP 和 Bearer Token。Token 持久化存储，默认仅在手动更新时才会变化（可在设置中将更新策略改为「应用启动时更新」）；更新 Token 后 MCP 服务无需重启，但手动配置的客户端需要更新 Token 才能重新连接。设置中可开启「自动同步客户端配置」，应用会在 MCP 服务启动、地址端口变化或 Token 更新时，自动更新已配置客户端的连接配置。
 
 ## 功能
 

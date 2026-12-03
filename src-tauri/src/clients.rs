@@ -1,4 +1,5 @@
 use crate::model::{McpStatus, MCP_SERVER_NAME};
+use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use serde::Serialize;
@@ -244,6 +245,18 @@ pub fn list(targets: &[ClientTarget], status: &McpStatus) -> Vec<ClientConnectio
             }
         })
         .collect()
+}
+
+/// Refreshes configured clients only when automatic synchronization is
+/// enabled and the MCP service is running; individual client failures are
+/// aggregated without stopping the service.
+pub fn sync_enabled(state: &AppState, targets: &[ClientTarget]) -> Result<()> {
+    let settings = state.settings.lock().unwrap().clone();
+    let status = state.mcp.lock().unwrap().clone();
+    if !settings.mcp_auto_sync_clients || !status.running {
+        return Ok(());
+    }
+    refresh_configured(targets, &status)
 }
 
 pub fn refresh_configured(targets: &[ClientTarget], status: &McpStatus) -> Result<()> {

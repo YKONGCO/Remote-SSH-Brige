@@ -9,7 +9,7 @@ pub const MAX_INLINE_TRANSFER_MIB: u64 = 256;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 
-pub const SETTINGS_VERSION: u32 = 5;
+pub const SETTINGS_VERSION: u32 = 6;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -25,6 +25,8 @@ pub struct RuntimeSettings {
     pub settings_version: u32,
     pub close_to_tray: bool,
     pub mcp_auto_start: bool,
+    pub mcp_auto_sync_clients: bool,
+    pub mcp_token_rotation: McpTokenRotation,
     pub mcp_host: String,
     pub mcp_port: u16,
     pub deletion_protection: bool,
@@ -44,6 +46,14 @@ pub struct RuntimeSettings {
     pub max_terminals: usize,
     pub advanced_mcp_tools: AdvancedMcpTools,
     pub transfers: crate::transfer::TransferSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTokenRotation {
+    OnAppStart,
+    #[default]
+    Manual,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -75,6 +85,8 @@ impl Default for RuntimeSettings {
             settings_version: SETTINGS_VERSION,
             close_to_tray: true,
             mcp_auto_start: true,
+            mcp_auto_sync_clients: true,
+            mcp_token_rotation: McpTokenRotation::Manual,
             mcp_host: "127.0.0.1".into(),
             mcp_port: 18920,
             deletion_protection: true,
@@ -179,47 +191,19 @@ impl RuntimeSettings {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CommandPolicy {
     pub protected_commands: Vec<String>,
-    #[serde(default = "default_true")]
-    pub allow_pipes: bool,
-    #[serde(default = "default_true")]
-    pub allow_redirection: bool,
-    #[serde(default = "default_true")]
-    pub allow_compound: bool,
-    #[serde(default = "default_true")]
-    pub allow_scripts: bool,
-    #[serde(default = "default_true")]
-    pub allow_substitution: bool,
 
     pub exec_disabled: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_whitelist: Option<Vec<String>>,
-}
-impl Default for CommandPolicy {
-    fn default() -> Self {
-        Self {
-            protected_commands: vec![],
-            allow_pipes: true,
-            allow_redirection: true,
-            allow_compound: true,
-            allow_scripts: true,
-            allow_substitution: true,
-            exec_disabled: false,
-            legacy_whitelist: None,
-        }
-    }
 }
 
 impl CommandPolicy {
@@ -308,6 +292,16 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
         .and_then(serde_json::Value::as_object_mut)
     {
         policy.remove("allow_mcp_terminal");
+        // Shell 高级功能不再提供设置，始终允许。
+        for key in [
+            "allow_pipes",
+            "allow_redirection",
+            "allow_compound",
+            "allow_scripts",
+            "allow_substitution",
+        ] {
+            policy.remove(key);
+        }
     }
     object
         .entry("advanced_mcp_tools")
@@ -336,11 +330,6 @@ fn migrate_command_policy(
 ) -> serde_json::Value {
     let Some(serde_json::Value::Object(mut old)) = old else {
         return serde_json::to_value(CommandPolicy {
-            allow_pipes: !block_dangerous,
-            allow_redirection: !block_dangerous,
-            allow_compound: !block_dangerous,
-            allow_scripts: !block_dangerous,
-            allow_substitution: !block_dangerous,
             legacy_whitelist: block_dangerous.then(|| {
                 LEGACY_DIAGNOSTIC_COMMANDS
                     .iter()
@@ -369,16 +358,6 @@ fn migrate_command_policy(
         .remove("diagnostic_only")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let unified = old
-        .remove("allow_advanced_shell")
-        .and_then(|value| value.as_bool());
-    let advanced = |name: &str| {
-        unified.unwrap_or_else(|| {
-            old.get(name)
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false)
-        })
-    };
     let legacy_whitelist = match execution_mode.as_deref() {
         Some("whitelist") => Some(allowed_commands),
         Some("disabled" | "unrestricted") => None,
@@ -392,11 +371,6 @@ fn migrate_command_policy(
     };
     serde_json::to_value(CommandPolicy {
         protected_commands: blocked_commands,
-        allow_pipes: advanced("allow_pipes"),
-        allow_redirection: advanced("allow_redirection"),
-        allow_compound: advanced("allow_compound"),
-        allow_scripts: advanced("allow_scripts"),
-        allow_substitution: advanced("allow_substitution"),
         exec_disabled: execution_mode.as_deref() == Some("disabled"),
         legacy_whitelist,
     })

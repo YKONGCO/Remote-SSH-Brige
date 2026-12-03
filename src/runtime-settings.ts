@@ -1,13 +1,8 @@
 export const MAX_TRANSFER_MIB = 8_589_934_591;
 export const RUNTIME_SETTINGS_CHANGED = "runtime-settings-changed";
-export const SETTINGS_VERSION = 5;
+export const SETTINGS_VERSION = 6;
 export interface CommandPolicy {
   protected_commands: string[];
-  allow_pipes: boolean;
-  allow_redirection: boolean;
-  allow_compound: boolean;
-  allow_scripts: boolean;
-  allow_substitution: boolean;
   exec_disabled: boolean;
   legacy_whitelist?: string[] | null;
 }
@@ -57,22 +52,8 @@ export function validProtectedCommandRules(rules: unknown) {
     })
   );
 }
-export function advancedShell(policy: CommandPolicy) {
-  return (
-    policy.allow_pipes &&
-    policy.allow_redirection &&
-    policy.allow_compound &&
-    policy.allow_scripts &&
-    policy.allow_substitution
-  );
-}
 export const defaultCommandPolicy: CommandPolicy = {
   protected_commands: [],
-  allow_pipes: true,
-  allow_redirection: true,
-  allow_compound: true,
-  allow_scripts: true,
-  allow_substitution: true,
   exec_disabled: false,
   legacy_whitelist: null,
 };
@@ -89,10 +70,13 @@ export const defaultAdvancedMcpTools: AdvancedMcpTools = {
   terminal: false,
   port_forward: true,
 };
+export type McpTokenRotation = "on_app_start" | "manual";
 export interface RuntimeSettings {
   settings_version?: number;
   close_to_tray: boolean;
   mcp_auto_start: boolean;
+  mcp_auto_sync_clients: boolean;
+  mcp_token_rotation: McpTokenRotation;
   mcp_host: string;
   mcp_port: number;
   deletion_protection: boolean;
@@ -136,6 +120,8 @@ export const defaultRuntimeSettings: RuntimeSettings = {
   settings_version: SETTINGS_VERSION,
   close_to_tray: true,
   mcp_auto_start: true,
+  mcp_auto_sync_clients: true,
+  mcp_token_rotation: "manual",
   mcp_host: "127.0.0.1",
   mcp_port: 18920,
   deletion_protection: true,

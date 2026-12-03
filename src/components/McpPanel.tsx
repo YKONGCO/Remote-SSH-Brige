@@ -22,6 +22,7 @@ import type { McpStatus, Server } from "../types";
 import { mcpPermissionSummary } from "../mcp-permissions";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { ModalFrame, DialogTitle } from "./ModalFrame";
 import claudeIcon from "../assets/clients/claude-color.svg";
 import codexIcon from "../assets/clients/openai.svg";
 import geminiIcon from "../assets/clients/gemini-color.svg";
@@ -41,9 +42,13 @@ function mcpUrl(host: string, port: number) {
 function ManualMcpConfig({
   status,
   notify,
+  rotating,
+  onRotateToken,
 }: {
   status: McpStatus;
   notify: (message: string, error?: boolean) => void;
+  rotating: boolean;
+  onRotateToken: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [remoteAddress, setRemoteAddress] = useState("");
@@ -76,6 +81,15 @@ function ManualMcpConfig({
           <FileCode2 size={16} />
           客户端配置
         </h2>
+        <Button
+          variant="outline"
+          className="btn small"
+          disabled={!desktop || rotating}
+          onClick={onRotateToken}
+        >
+          <RefreshCw size={14} className={rotating ? "spinning" : undefined} />
+          {rotating ? "更新中…" : "更新 Token"}
+        </Button>
         <Button
           variant="outline"
           className="btn small"
@@ -128,6 +142,7 @@ export function McpPanel({
   toggle,
   edit,
   notify,
+  rotateToken,
 }: {
   status: McpStatus;
   servers: Server[];
@@ -139,10 +154,13 @@ export function McpPanel({
   toggle: () => Promise<void>;
   edit: (server: Server) => void;
   notify: (message: string, error?: boolean) => void;
+  rotateToken?: () => Promise<void>;
 }) {
   const [clients, setClients] = useState<McpClient[]>([]);
   const [loading, setLoading] = useState(true);
   const [configuring, setConfiguring] = useState("");
+  const [rotating, setRotating] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
@@ -176,6 +194,19 @@ export function McpPanel({
       setError(String(e));
     } finally {
       setConfiguring("");
+    }
+  }
+  async function rotate() {
+    if (!rotateToken || rotating) return;
+    setRotating(true);
+    setError("");
+    try {
+      await rotateToken();
+      setConfirmRotate(false);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRotating(false);
     }
   }
   return (
@@ -249,6 +280,51 @@ export function McpPanel({
           </p>
         )}
       </section>
+      {confirmRotate && (
+        <ModalFrame
+          className="compact-modal"
+          onClose={() => {
+            if (!rotating) setConfirmRotate(false);
+          }}
+        >
+          <div className="modal-layout">
+            <div className="modal-head">
+              <DialogTitle asChild>
+                <h2>更新 MCP Token</h2>
+              </DialogTitle>
+            </div>
+            <div className="modal-body">
+              <p>
+                更新后将生成新 Token 并保存到系统凭据存储，旧 Token
+                立即失效；自动同步开启时会更新已配置客户端，部分客户端需要重新连接才能生效。
+              </p>
+              <p>更新无需重启 MCP 服务，正在执行的任务不受影响。</p>
+              {error && (
+                <p role="alert" className="error-inline">
+                  {error}
+                </p>
+              )}
+            </div>
+            <div className="modal-foot flex gap-2 justify-end">
+              <Button
+                variant="outline"
+                disabled={rotating}
+                onClick={() => setConfirmRotate(false)}
+              >
+                取消
+              </Button>
+              <Button
+                disabled={rotating}
+                aria-busy={rotating}
+                onClick={() => void rotate()}
+              >
+                <RefreshCw size={14} />
+                {rotating ? "更新中…" : "确认更新"}
+              </Button>
+            </div>
+          </div>
+        </ModalFrame>
+      )}
       <section className="mcp-clients-section">
         <div className="mcp-section-title">
           <h2>
@@ -349,11 +425,16 @@ export function McpPanel({
         )}
         <p className="mcp-note">
           {status.running
-            ? "服务重启后需更新客户端配置。"
+            ? "Token 更新后会自动同步已配置的客户端，部分客户端需重新连接后生效。"
             : "启动服务后可一键配置或手动接入。"}
         </p>
       </section>
-      <ManualMcpConfig status={status} notify={notify} />
+      <ManualMcpConfig
+        status={status}
+        notify={notify}
+        rotating={rotating}
+        onRotateToken={() => setConfirmRotate(true)}
+      />
       <section className="mcp-permissions">
         <div className="mcp-section-title">
           <h2>

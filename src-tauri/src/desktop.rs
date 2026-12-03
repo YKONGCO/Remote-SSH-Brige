@@ -495,7 +495,40 @@ fn save_runtime_settings(
     state: Shared<'_>,
     settings: model::RuntimeSettings,
 ) -> Result<model::RuntimeSettings, String> {
-    state.save_settings(settings).map_err(|e| format!("{e:#}"))
+    let previous_auto_sync = state.settings.lock().unwrap().mcp_auto_sync_clients;
+    let saved = state
+        .save_settings(settings)
+        .map_err(|e| format!("{e:#}"))?;
+    if !previous_auto_sync && saved.mcp_auto_sync_clients {
+        sync_clients_silently(&state);
+    }
+    Ok(saved)
+}
+
+fn sync_clients_silently(state: &std::sync::Arc<state::AppState>) {
+    let result = clients::targets().and_then(|targets| clients::sync_enabled(state, &targets));
+    if let Err(error) = result {
+        state.mcp.lock().unwrap().error = Some(format!("同步客户端配置：{error:#}"));
+    }
+}
+
+#[tauri::command]
+async fn rotate_mcp_token(state: Shared<'_>) -> Result<model::McpStatus, String> {
+    let state = state.inner().clone();
+    let _guard = state.service_lock.lock().await;
+    let shared = state.clone();
+    let result: anyhow::Result<()> = tokio::task::spawn_blocking(move || {
+        mcp::rotate_token(&shared)?;
+        if let Err(error) = clients::sync_enabled(&shared, &clients::targets()?) {
+            shared.mcp.lock().unwrap().error = Some(format!("同步客户端配置：{error:#}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    result.map_err(|e| format!("{e:#}"))?;
+    let status = state.mcp.lock().unwrap().clone();
+    Ok(status)
 }
 #[tauri::command]
 fn audit_details(state: Shared<'_>, id: String) -> Result<model::Audit, String> {
@@ -569,13 +602,16 @@ async fn start_mcp(
     if *state.update.lock().unwrap() != model::UpdaterPhase::Idle {
         return Err("UPDATE_IN_PROGRESS: MCP cannot start during an update".into());
     }
-    mcp::start_on(
+    let status = mcp::start_on(
         state.inner().clone(),
         port,
         host.as_deref().unwrap_or("127.0.0.1"),
     )
     .await
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("{e:#}"))?;
+    let shared = state.inner().clone();
+    let _ = tokio::task::spawn_blocking(move || sync_clients_silently(&shared)).await;
+    Ok(status)
 }
 #[tauri::command]
 async fn stop_mcp(state: Shared<'_>) -> Result<(), String> {
@@ -680,6 +716,9 @@ pub fn run() {
         }))
         .setup(|app| {
             let shared = state::AppState::open(app.path().app_data_dir()?)?;
+            if let Err(error) = mcp::init_token(&shared) {
+                shared.mcp.lock().unwrap().error = Some(format!("{error:#}"));
+            }
             tauri::async_runtime::block_on(mcp::startup::run(shared.clone()));
             let approval_app = app.handle().clone();
             *shared.approvals.notify.lock().unwrap() =
@@ -765,6 +804,7 @@ pub fn run() {
             mcp_status,
             start_mcp,
             stop_mcp,
+            rotate_mcp_token,
             update_status,
             update_prepare,
             update_begin_install,

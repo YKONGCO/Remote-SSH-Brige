@@ -5,7 +5,7 @@ pub(crate) mod startup;
 use crate::mcp::args::*;
 use crate::transfer::planner::{Direction, StartOptions, TransferRequest};
 use crate::{model::*, state::AppState};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     extract::{Request, State},
     http::StatusCode,
@@ -541,7 +541,7 @@ impl ServerHandler for RemoteMcp {
     }
 }
 async fn authorize(
-    State((token, state, address)): State<(String, Arc<AppState>, std::net::IpAddr)>,
+    State((state, address)): State<(Arc<AppState>, std::net::IpAddr)>,
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, (StatusCode, &'static str)> {
@@ -576,6 +576,7 @@ async fn authorize(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
+    let token = state.mcp_token.lock().unwrap().clone();
     if !bool::from(auth.as_bytes().ct_eq(token.as_bytes())) {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -608,6 +609,65 @@ pub async fn start(state: Arc<AppState>, port: u16) -> Result<McpStatus> {
     start_on(state, port, "127.0.0.1").await
 }
 
+const TOKEN_SERVICE: &str = "dev.remotedesk.mcp";
+const TOKEN_USER: &str = "mcp";
+
+pub fn generate_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn token_entry() -> Result<keyring::Entry> {
+    keyring::Entry::new(TOKEN_SERVICE, TOKEN_USER).context("无法访问系统凭据存储")
+}
+
+/// Loads the persisted token, generating and storing a new one when it is
+/// missing or when the rotation strategy regenerates it on every app start.
+/// Credential failures are reported instead of silently rotating.
+pub fn init_token(state: &Arc<AppState>) -> Result<()> {
+    let rotation = state.settings.lock().unwrap().mcp_token_rotation;
+    let entry = token_entry()?;
+    let stored = match entry.get_password() {
+        Ok(token) if !token.is_empty() => Some(token),
+        Ok(_) => None,
+        Err(keyring::Error::NoEntry) => None,
+        Err(error) => return Err(anyhow::anyhow!("读取 MCP Token 凭据失败：{error}")),
+    };
+    let token = match stored {
+        Some(token) if rotation == McpTokenRotation::Manual => token,
+        _ => {
+            let token = generate_token();
+            entry
+                .set_password(&token)
+                .context("保存 MCP Token 凭据失败")?;
+            token
+        }
+    };
+    *state.mcp_token.lock().unwrap() = token;
+    Ok(())
+}
+
+/// Replaces the runtime token after the new one has been persisted.
+pub fn apply_token(state: &Arc<AppState>, token: &str) {
+    *state.mcp_token.lock().unwrap() = token.to_string();
+    state.mcp.lock().unwrap().token = token.to_string();
+}
+
+/// Rotates the MCP token: persists it first, then swaps the runtime value so
+/// the authentication middleware picks it up without restarting the service.
+pub fn rotate_token(state: &Arc<AppState>) -> Result<String> {
+    let entry = token_entry()?;
+    let token = generate_token();
+    entry
+        .set_password(&token)
+        .context("保存 MCP Token 凭据失败")?;
+    apply_token(state, &token);
+    Ok(token)
+}
+
 pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<McpStatus> {
     let _guard = state.service_lock.lock().await;
     if state.mcp.lock().unwrap().running {
@@ -618,17 +678,17 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
         .trim()
         .parse()
         .map_err(|_| anyhow::anyhow!("Listen address must be a valid IPv4 or IPv6 address"))?;
+    let token = state.mcp_token.lock().unwrap().clone();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "MCP Token 尚未初始化，无法启动服务；请检查系统凭据存储后重启应用"
+    );
     let listener = tokio::net::TcpListener::bind((address, port)).await?;
 
     let mut settings = state.settings.lock().unwrap().clone();
     settings.mcp_host = address.to_string();
     settings.mcp_port = port;
     state.save_settings(settings)?;
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
     let cancel = CancellationToken::new();
     let shared = state.clone();
     let config = StreamableHttpServerConfig::default();
@@ -653,7 +713,7 @@ pub async fn start_on(state: Arc<AppState>, port: u16, host: &str) -> Result<Mcp
     let app = Router::new()
         .nest_service("/mcp", service)
         .layer(middleware::from_fn_with_state(
-            (token.clone(), state.clone(), address),
+            (state.clone(), address),
             authorize,
         ));
     let status = McpStatus {

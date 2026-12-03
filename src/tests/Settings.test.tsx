@@ -254,7 +254,7 @@ test("approval wait time persists for protected command approvals", async () => 
   expect(saved.approval_timeout_secs).toBe(5);
 });
 
-test("one advanced shell toggle controls all shell capabilities and leaves advanced MCP tools independent", async () => {
+test("advanced shell toggle is removed and advanced MCP tools stay independent", async () => {
   vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
   render(<Settings />);
   await act(async () => {});
@@ -266,34 +266,8 @@ test("one advanced shell toggle controls all shell capabilities and leaves advan
   expect(details.open).toBe(false);
   details.open = true;
   expect(
-    screen.getByText(
-      "允许管道、重定向、组合命令及脚本。命中受保护规则时仍需审批。",
-    ),
-  ).toBeTruthy();
-  const advanced = screen.getByRole("switch", {
-    name: "允许 Shell 高级功能",
-  });
-  expect(advanced.getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(advanced);
-  await waitFor(() => expect(advanced.hasAttribute("disabled")).toBe(false));
-  const firstSave = vi
-    .mocked(api)
-    .mock.calls.find(([command]) => command === "save_runtime_settings")![1]!
-    .settings as import("../runtime-settings").RuntimeSettings;
-  for (const key of [
-    "allow_pipes",
-    "allow_redirection",
-    "allow_compound",
-    "allow_scripts",
-    "allow_substitution",
-  ] as const)
-    expect(firstSave.command_policy?.[key]).toBe(false);
-  expect(firstSave.advanced_mcp_tools).toEqual({
-    terminal: false,
-    port_forward: true,
-  });
-  details.open = false;
-  expect(api).toHaveBeenCalledTimes(2);
+    screen.queryByRole("switch", { name: "允许 Shell 高级功能" }),
+  ).toBeNull();
   const terminal = screen.getByRole("switch", { name: "交互式终端" });
   expect(terminal.getAttribute("aria-checked")).toBe("false");
   fireEvent.click(terminal);
@@ -359,7 +333,6 @@ test("protected command dialog shows read-only builtin rules and saves custom ru
     "/opt/deploy",
     "docker rmi",
   ]);
-  expect(saved.command_policy?.allow_pipes).toBe(true);
 });
 
 test("legacy whitelist restriction stays visible until explicitly cleared", async () => {
@@ -432,7 +405,6 @@ test("command execution can be disabled without touching advanced shell permissi
     .mock.calls.find(([command]) => command === "save_runtime_settings")![1]!
     .settings as import("../runtime-settings").RuntimeSettings;
   expect(saved.command_policy?.exec_disabled).toBe(true);
-  expect(saved.command_policy?.allow_pipes).toBe(true);
   expect(saved.advanced_mcp_tools).toEqual({
     terminal: false,
     port_forward: true,

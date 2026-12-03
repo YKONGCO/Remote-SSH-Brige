@@ -555,11 +555,6 @@ settingsDB
       deletion_protection: false,
       command_policy: {
         protected_commands: [],
-        allow_pipes: true,
-        allow_redirection: true,
-        allow_compound: true,
-        allow_scripts: true,
-        allow_substitution: true,
         exec_disabled: false,
       },
       remote_read_only: false,

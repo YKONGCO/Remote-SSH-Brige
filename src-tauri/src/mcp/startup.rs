@@ -17,16 +17,24 @@ async fn run_with_targets(
         return;
     }
     let result = async {
-        let status = super::start_on(state.clone(), settings.mcp_port, &settings.mcp_host).await?;
+        super::start_on(state.clone(), settings.mcp_port, &settings.mcp_host).await?;
 
         let _guard = state.service_lock.lock().await;
-        tokio::task::spawn_blocking(move || clients::refresh_configured(&targets()?, &status))
-            .await??;
+        let shared = state.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            clients::sync_enabled(&shared, &targets()?)
+        })
+        .await??;
         Ok::<_, anyhow::Error>(())
     }
     .await;
     if let Err(error) = result {
-        state.mcp.lock().unwrap().error = Some(format!("自动启动 MCP：{error:#}"));
+        let message = if state.mcp.lock().unwrap().running {
+            format!("同步客户端配置：{error:#}")
+        } else {
+            format!("自动启动 MCP：{error:#}")
+        };
+        state.mcp.lock().unwrap().error = Some(message);
     }
 }
 
@@ -35,7 +43,7 @@ mod tests {
     use super::*;
     use crate::{
         mcp,
-        model::{McpStatus, RuntimeSettings},
+        model::{McpStatus, McpTokenRotation, RuntimeSettings},
     };
 
     fn workspace() -> (tempfile::TempDir, Arc<AppState>) {
@@ -44,10 +52,16 @@ mod tests {
         (dir, state)
     }
 
+    fn set_token(state: &AppState, token: &str) {
+        *state.mcp_token.lock().unwrap() = token.into();
+    }
+
     #[test]
     fn settings_default_to_auto_start_and_validate_endpoints() {
         let settings: RuntimeSettings = serde_json::from_str("{}").unwrap();
         assert!(settings.mcp_auto_start);
+        assert!(settings.mcp_auto_sync_clients);
+        assert_eq!(settings.mcp_token_rotation, McpTokenRotation::Manual);
         assert_eq!(settings.mcp_host, "127.0.0.1");
         assert_eq!(settings.mcp_port, 18920);
         for invalid in [
@@ -74,7 +88,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_rotates_client_tokens_and_remembers_successful_endpoints() {
+    async fn startup_reuses_the_app_token_and_refreshes_clients() {
         let (dir, state) = workspace();
         let targets = clients::targets_at(&dir.path().join("clients"));
         let old = McpStatus {
@@ -97,13 +111,14 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        set_token(&state, "app-token");
         let first_targets = targets.clone();
         run_with_targets(state.clone(), move || Ok(first_targets)).await;
         let first = state.mcp.lock().unwrap().clone();
         assert!(first.running);
         assert!(first.error.is_none());
         assert_eq!(first.port, port);
-        assert_ne!(first.token, old.token);
+        assert_eq!(first.token, "app-token");
         assert!(clients::list(&targets, &first)
             .iter()
             .all(|c| c.status == "configured"));
@@ -113,14 +128,75 @@ mod tests {
         let state = AppState::open(dir.path().join("data")).unwrap();
         assert!(state.settings.lock().unwrap().mcp_auto_start);
         assert_eq!(state.settings.lock().unwrap().mcp_port, port);
+        set_token(&state, "app-token");
         let second_targets = targets.clone();
         run_with_targets(state.clone(), move || Ok(second_targets)).await;
         let second = state.mcp.lock().unwrap().clone();
         assert!(second.running);
-        assert_ne!(second.token, first.token);
+        assert_eq!(second.token, first.token);
         assert!(clients::list(&targets, &second)
             .iter()
             .all(|c| c.status == "configured"));
+        mcp::stop(state).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarting_the_service_does_not_rotate_the_token() {
+        let (_dir, state) = workspace();
+        set_token(&state, "stable-token");
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        mcp::start_on(state.clone(), port, "127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(state.mcp.lock().unwrap().token, "stable-token");
+        mcp::stop(state.clone()).await.unwrap();
+        mcp::start_on(state.clone(), port, "127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(state.mcp.lock().unwrap().token, "stable-token");
+        mcp::stop(state).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_sync_disabled_leaves_client_files_untouched() {
+        let (dir, state) = workspace();
+        let targets = clients::targets_at(&dir.path().join("clients"));
+        let old = McpStatus {
+            running: true,
+            host: "127.0.0.1".into(),
+            port: 18920,
+            token: "old-token".into(),
+            error: None,
+        };
+        for target in &targets {
+            clients::install(target, &old).unwrap();
+        }
+        let sources: Vec<_> = targets
+            .iter()
+            .map(|target| std::fs::read_to_string(&target.path).unwrap())
+            .collect();
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        state
+            .save_settings(RuntimeSettings {
+                mcp_auto_start: true,
+                mcp_auto_sync_clients: false,
+                mcp_port: port,
+                ..Default::default()
+            })
+            .unwrap();
+        set_token(&state, "new-token");
+        let sync_targets = targets.clone();
+        run_with_targets(state.clone(), move || Ok(sync_targets)).await;
+        let status = state.mcp.lock().unwrap().clone();
+        assert!(status.running);
+        assert!(status.error.is_none());
+        for (target, source) in targets.iter().zip(&sources) {
+            assert_eq!(std::fs::read_to_string(&target.path).unwrap(), *source);
+        }
         mcp::stop(state).await.unwrap();
     }
 
@@ -133,6 +209,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        set_token(&state, "manual-token");
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
@@ -196,6 +273,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        set_token(&state, "app-token");
         let startup_targets = targets.clone();
         run_with_targets(state.clone(), move || Ok(startup_targets)).await;
         let status = state.mcp.lock().unwrap().clone();

@@ -102,17 +102,7 @@ fn dynamic_execution_and_possible_rule_matches_require_approval() {
 }
 
 #[test]
-fn base_policy_denials_cannot_be_overridden_by_approval() {
-    let pipes_off = CommandPolicy {
-        allow_pipes: false,
-        ..Default::default()
-    };
-    assert_eq!(decision("ls | grep x", pipes_off), Decision::Deny);
-    let scripts_off = CommandPolicy {
-        allow_scripts: false,
-        ..Default::default()
-    };
-    assert_eq!(decision("python script.py", scripts_off), Decision::Deny);
+fn invalid_input_and_disabled_execution_are_denied() {
     assert_eq!(
         decision("ls 'unterminated", CommandPolicy::default()),
         Decision::Deny
@@ -153,7 +143,6 @@ fn old_settings_migrate_without_silently_loosening_command_limits() {
         Some(vec!["ls".to_string(), "date".to_string()])
     );
     assert_eq!(policy.protected_commands, vec!["curl".to_string()]);
-    assert!(policy.allow_pipes);
 
     assert_eq!(assess("ls -la", &settings).decision, Decision::Allow);
     assert_eq!(
@@ -178,7 +167,6 @@ fn old_settings_migrate_without_silently_loosening_command_limits() {
         .as_ref()
         .unwrap()
         .contains(&"ls".to_string()));
-    assert!(!policy.allow_pipes);
     assert_eq!(assess("ls -la", &settings).decision, Decision::Allow);
     assert_eq!(
         assess("curl https://example.com", &settings).decision,
@@ -189,7 +177,6 @@ fn old_settings_migrate_without_silently_loosening_command_limits() {
     let settings: RuntimeSettings = serde_json::from_value(relaxed).unwrap();
     let policy = settings.effective_command_policy();
     assert!(policy.legacy_whitelist.is_none());
-    assert!(policy.allow_pipes);
     assert!(!settings.advanced_mcp_tools.terminal);
     assert!(settings.advanced_mcp_tools.port_forward);
 
@@ -250,7 +237,7 @@ fn version_four_settings_keep_their_execution_preferences() {
     let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
     assert_eq!(settings.command_wait_secs, 45);
     assert!(settings.retain_exec_session);
-    assert_eq!(settings.settings_version, 5);
+    assert_eq!(settings.settings_version, 6);
 }
 
 #[test]
