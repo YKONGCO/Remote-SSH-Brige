@@ -83,6 +83,7 @@ export async function runTransferChecks({
   let proc = spawn(binary, [dir, "18930"], {
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, REMOTE_SSH_BRIGE_MCP_TOKEN: "remote-ssh-brige-e2e-token" },
   });
   let stderr = "";
   proc.stderr.on("data", (b) => (stderr += b));
