@@ -39,7 +39,7 @@ function pending(
     command_bytes: 41,
     command_sha256: "a".repeat(64),
     server_sha256: "b".repeat(64),
-    timeout_secs: 0,
+    workdir: "/srv/app",
     created_at: new Date().toISOString(),
     expires_at: expires,
   };
@@ -64,6 +64,7 @@ test("approval requires an explicit decision and renders remote commands as iner
   render(<ApprovalCenter enabled onResolved={onResolved} />);
   await screen.findByRole("dialog", { name: "审批命令执行" });
   expect(screen.getByText(mock.pending[0].command)).toBeTruthy();
+  expect(screen.getByText("/srv/app")).toBeTruthy();
   expect(screen.getByText("高（命中内置受保护规则）")).toBeTruthy();
   expect(screen.getByText("内置规则")).toBeTruthy();
   expect(document.querySelector("img")).toBeNull();

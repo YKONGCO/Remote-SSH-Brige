@@ -171,7 +171,7 @@ export interface ApprovalRequest {
   command_bytes: number;
   command_sha256: string;
   server_sha256: string;
-  timeout_secs: number;
+  workdir?: string;
   created_at: string;
   expires_at: string;
 }

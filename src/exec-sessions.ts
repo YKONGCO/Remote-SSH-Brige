@@ -5,6 +5,7 @@ export interface ExecSessionInfo {
   server_id: string;
   server_name: string;
   command: string;
+  workdir?: string;
   source: string;
   created_at: string;
   status: ExecSessionStatus;

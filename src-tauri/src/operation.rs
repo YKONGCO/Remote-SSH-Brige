@@ -240,7 +240,7 @@ async fn execute_exec(
                             "matched_rules": assessment.matched_rules,
                             "uncertain": assessment.uncertain,
                             "next_tool": "exec_approved",
-                            "next_action": "Call exec_approved with the same server_id, command and wait_secs",
+                            "next_action": "Call exec_approved with the same server_id, command and workdir",
                             "command_sent": false,
                             "outcome_unknown": false,
                         }),
@@ -283,6 +283,7 @@ async fn execute_exec(
                 );
             }
             if view.command != op.command
+                || view.workdir != op.workdir
                 || view.server_id != live.id
                 || view.revision_value != route.revision_value()
             {
@@ -433,8 +434,12 @@ pub(crate) fn validate_operation(
         }
         if op.kind == "exec" {
             anyhow::ensure!(
-                !op.command.trim().is_empty() && op.wait_secs <= 300,
-                "INVALID_ARGUMENT: command is required; wait_secs must be 0-300"
+                !op.command.trim().is_empty(),
+                "INVALID_ARGUMENT: command is required"
+            );
+            anyhow::ensure!(
+                op.workdir.len() <= 8192 && !op.workdir.contains('\0'),
+                "INVALID_ARGUMENT: workdir must be at most 8192 bytes without NUL"
             );
         }
         if matches!(op.kind.as_str(), "terminal_open" | "terminal_resize") {
@@ -460,6 +465,7 @@ pub(crate) fn validate_operation(
         op.path.len() <= 8192
             && op.target.len() <= 8192
             && op.command.len() <= 16384
+            && op.workdir.len() <= 8192
             && op.session_id.len() <= 128,
         "Operation arguments exceed size limits"
     );

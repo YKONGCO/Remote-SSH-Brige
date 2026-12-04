@@ -64,7 +64,7 @@ test("audit details display recorded input parameters and command output", async
           arguments: {
             server_id: "s",
             command: "echo hello",
-            timeout_secs: 30,
+            workdir: "/srv/app",
           },
         },
         truncated: true,
@@ -74,7 +74,7 @@ test("audit details display recorded input parameters and command output", async
     },
   });
   render(<AuditDetails entry={entry} onClose={vi.fn()} notify={vi.fn()} />);
-  expect(await screen.findByText(/"timeout_secs": 30/)).toBeTruthy();
+  expect(await screen.findByText(/"workdir": "\/srv\/app"/)).toBeTruthy();
   expect(screen.getByText("hello from SSH")).toBeTruthy();
   expect(screen.getByText("输入参数较长，仅保留预览。")).toBeTruthy();
 });

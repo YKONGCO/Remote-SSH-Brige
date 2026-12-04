@@ -41,7 +41,9 @@ pub fn capture(op: &Operation) -> AuditInput {
         }
         "exec" => {
             args["command"] = text(&op.command);
-            args["wait_secs"] = json!(op.wait_secs);
+            if !op.workdir.is_empty() {
+                args["workdir"] = text(&op.workdir);
+            }
         }
         "exec_session" => {
             args["action"] = text(&op.session_action);
@@ -656,7 +658,7 @@ mod tests {
             kind: "exec".into(),
             server_id: "s".into(),
             command: format!("echo {}", "x".repeat(1200)),
-            wait_secs: 30,
+            workdir: "/srv/app".into(),
             ..Default::default()
         };
         let server = Server {
@@ -687,8 +689,8 @@ mod tests {
         db.export_audits(&Default::default(), &mut output).unwrap();
         let entries: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(
-            entries[0]["response"]["input"]["data"]["arguments"]["wait_secs"],
-            30
+            entries[0]["response"]["input"]["data"]["arguments"]["workdir"],
+            "/srv/app"
         );
         let legacy: crate::model::AuditResponse =
             serde_json::from_value(json!({"data":{"stdout":"old"},"truncated":false})).unwrap();
@@ -699,12 +701,12 @@ mod tests {
         let mut op = Operation {
             kind: "exec".into(),
             command: "echo hello".into(),
-            wait_secs: 30,
+            workdir: "/srv/app".into(),
             ..Default::default()
         };
         let input = capture(&op);
         assert_eq!(input.data["arguments"]["command"], "echo hello");
-        assert_eq!(input.data["arguments"]["wait_secs"], 30);
+        assert_eq!(input.data["arguments"]["workdir"], "/srv/app");
         assert!(!input.truncated);
         op.command = "中".repeat(10000);
         let input = capture(&op);

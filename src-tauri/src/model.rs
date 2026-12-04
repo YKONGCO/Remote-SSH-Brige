@@ -677,6 +677,7 @@ pub struct Operation {
     pub target: String,
     pub content: String,
     pub command: String,
+    pub workdir: String,
     pub session_id: String,
     pub cursor: u64,
     pub cols: u32,

@@ -80,11 +80,11 @@ args!(ExecArgs {
     #[schemars(length(min = 1, max = 16384))]
     command: String,
 
-    #[schemars(range(max = 300), description = "Seconds to wait for the command before returning its current output and session details.")]
-    wait_secs: Option<u64>,
-
-    #[schemars(range(max = 300), description = "Deprecated alias of wait_secs; keep using wait_secs.")]
-    timeout_secs: Option<u64>,
+    #[schemars(
+        length(min = 1, max = 8192),
+        description = "Optional remote working directory; the command fails when switching to it fails."
+    )]
+    workdir: Option<String>,
 });
 args!(RemoveArgs {
 
@@ -110,7 +110,10 @@ into_op!(ReadArgs, a, {path: a.path, file_request: Some(FileRequest::Read {offse
 into_op!(ListArgs, a, {path:a.path, file_request: Some(FileRequest::List {offset:a.offset.unwrap_or(0),limit:a.limit.unwrap_or(200)})});
 into_op!(WriteArgs, a, {path:a.path, content:a.content, file_request:Some(FileRequest::Write {mode:a.mode.unwrap_or_default(),create_parents:a.create_parents.unwrap_or(false)})});
 into_op!(EditArgs, a, {path:a.path, file_request:Some(FileRequest::Edit {edits:a.edits})});
-into_op!(ExecArgs, a, {command:a.command, wait_secs:a.wait_secs.or(a.timeout_secs).unwrap_or(0)});
+into_op!(ExecArgs, a, {
+    command: a.command,
+    workdir: a.workdir.unwrap_or_default()
+});
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

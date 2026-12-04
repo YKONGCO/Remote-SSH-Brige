@@ -228,7 +228,7 @@ impl AppState {
                 "command":view.command,"reason":view.reason,"risk":view.risk,
                 "matched_rules":view.matched_rules,
                 "requested_at":view.created_at,"decided_at":chrono::Utc::now().to_rfc3339(),"expires_at":view.expires_at,
-                "wait_secs":view.wait_secs,
+                "workdir":view.workdir,
                 "command_bytes":view.command_bytes,"command_sha256":view.command_sha256,
                 "server_sha256":view.server_sha256
             }})), 0, AuditEventKind::ApprovalDecision)

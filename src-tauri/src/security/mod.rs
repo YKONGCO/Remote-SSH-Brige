@@ -86,7 +86,7 @@ pub struct ApprovalView {
     pub server_sha256: String,
 
     pub revision_value: u64,
-    pub wait_secs: u64,
+    pub workdir: String,
     pub created_at: String,
     pub expires_at: String,
 }
@@ -189,7 +189,7 @@ impl ApprovalQueue {
         let digest = sha256_hex(
             format!(
                 "{}\0{}\0{}\0{}\0{}\0{}",
-                server.id, server_sha256, op.command, op.wait_secs, source, revision_value
+                server.id, server_sha256, op.command, op.workdir, source, revision_value
             )
             .as_bytes(),
         );
@@ -204,6 +204,7 @@ impl ApprovalQueue {
             source: source.into(),
             kind: "exec".into(),
             command: op.command.clone(),
+            workdir: op.workdir.clone(),
             reason: assessment.reason.clone().unwrap_or_default(),
             risk: assessment.risk.unwrap_or("unknown").into(),
             matched_rules: assessment.matched_rules.clone(),
@@ -211,7 +212,6 @@ impl ApprovalQueue {
             command_sha256: sha256_hex(op.command.as_bytes()),
             server_sha256,
             revision_value,
-            wait_secs: op.wait_secs,
             created_at: chrono::Utc::now().to_rfc3339(),
             expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
                 .to_rfc3339(),
@@ -332,6 +332,7 @@ mod tests {
                     &Operation {
                         kind: "exec".into(),
                         command: "rm -rf /tmp/x".into(),
+                        workdir: "/srv/app".into(),
                         ..Default::default()
                     },
                     &assessment(),
@@ -346,6 +347,7 @@ mod tests {
         }
         let view = queue.list().remove(0);
         assert_eq!(view.command, "rm -rf /tmp/x");
+        assert_eq!(view.workdir, "/srv/app");
         assert_eq!(view.kind, "exec");
         assert!(!view.matched_rules.is_empty());
         queue.decide(&view.id, true, |_| Ok(())).unwrap();

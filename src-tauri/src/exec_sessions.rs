@@ -242,6 +242,7 @@ pub struct ExecSession {
     server_id: String,
     pub(crate) server_name: String,
     pub(crate) command: String,
+    pub(crate) workdir: String,
     pub(crate) source: String,
     created_at: String,
     pub(crate) started: Instant,
@@ -256,6 +257,7 @@ impl ExecSession {
             server_id: server_id.into(),
             server_name: String::new(),
             command: String::new(),
+            workdir: String::new(),
             source: String::new(),
             created_at: chrono::Utc::now().to_rfc3339(),
             started: Instant::now(),
@@ -273,7 +275,11 @@ impl ExecSession {
             .finished
             .map(|end| end.duration_since(self.started))
             .unwrap_or_else(|| self.started.elapsed());
-        json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"exit_signal":d.exit_signal,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"output_end_cursor":d.output.end,"connection":*self.connection.lock().unwrap()})
+        let mut info = json!({"session_id":self.id,"server_id":self.server_id,"server_name":self.server_name,"command":self.command,"source":self.source,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"exit_signal":d.exit_signal,"error":d.error,"duration_ms":elapsed.as_millis() as u64,"output_end_cursor":d.output.end,"connection":*self.connection.lock().unwrap()});
+        if !self.workdir.is_empty() {
+            info["workdir"] = json!(self.workdir);
+        }
+        info
     }
     fn page(&self, d: &Data, chunk: Chunk) -> Value {
         json!({"session_id":self.id,"server_id":self.server_id,"created_at":self.created_at,"status":d.status,"exit_code":d.exit_code,"exit_signal":d.exit_signal,"error":d.error,"closing":d.close,
@@ -628,6 +634,7 @@ mod tests {
         let mut item = ExecSession::new("server");
         item.server_name = "Production".into();
         item.command = "tail -f /var/log/app.log".into();
+        item.workdir = "/srv/app".into();
         item.source = "mcp".into();
         item.data
             .lock()
@@ -638,6 +645,7 @@ mod tests {
         manager.publish(&session);
         let list = manager.list();
         assert_eq!(list[0]["command"], "tail -f /var/log/app.log");
+        assert_eq!(list[0]["workdir"], "/srv/app");
         assert_eq!(list[0]["server_name"], "Production");
         assert_eq!(list[0]["output_end_cursor"], 70 * 1024);
         assert!(list[0].get("output").is_none());

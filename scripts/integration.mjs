@@ -838,8 +838,8 @@ try {
     stat_file: ["server_id", "path"],
     write_file: ["server_id", "path", "content", "mode", "create_parents"],
     edit_file: ["server_id", "path", "edits"],
-    exec: ["server_id", "command", "wait_secs", "timeout_secs"],
-    exec_approved: ["server_id", "command", "wait_secs", "timeout_secs"],
+    exec: ["server_id", "command", "workdir"],
+    exec_approved: ["server_id", "command", "workdir"],
     upload_file: [
       "server_id",
       "items",
@@ -877,8 +877,8 @@ try {
     ["terminal", { action: "write", session_id: "s" }],
     ["terminal", { action: "read", session_id: "s", content: "irrelevant" }],
     ["terminal", { action: "resize", session_id: "s", cols: 100 }],
-    ["exec", { command: "pwd", wait_secs: 301 }],
-    ["exec_approved", { command: "pwd", wait_secs: 301 }],
+    ["exec", { command: "pwd", workdir: 301 }],
+    ["exec_approved", { command: "pwd", workdir: 301 }],
     ["edit_file", { path: "/workspace/hello.txt", edits: [] }],
     ["remove_path", {}],
     ["remove_path", { path: "/workspace/file", recursive: "true" }],
@@ -1531,7 +1531,7 @@ try {
   if (!jobsEnabled) {
     check(
       "Command timeout enforced",
-      (await call("exec", { command: "fixture:timeout", wait_secs: 1 })).error,
+      (await call("exec", { command: "fixture:timeout" })).error,
     );
     check(
       "Configured default command timeout applies when omitted",
@@ -1539,7 +1539,6 @@ try {
     );
     const timed = await call("exec", {
       command: "fixture:session-disabled",
-      wait_secs: 1,
     });
     check(
       "Timeout reports why retention was disabled and any partial output",
@@ -1556,7 +1555,6 @@ try {
         arguments: {
           server_id: "test-host",
           command: "fixture:session-incremental",
-          wait_secs: 1,
         },
       },
       undefined,
@@ -1686,7 +1684,6 @@ try {
     const denied = await call("exec", {
       server_id: "no-session-host",
       command: "fixture:session-denied",
-      wait_secs: 1,
     });
     check(
       "Handoff without exec_session permission closes with explicit reason",
@@ -1694,7 +1691,6 @@ try {
     );
     const highHandoff = await call("exec", {
       command: "fixture:session-high",
-      wait_secs: 1,
     });
     const highSessionId = handoffSessionId(highHandoff);
     check("High-volume handoff retains a session id", !!highSessionId);
@@ -1770,7 +1766,6 @@ try {
       Array.from({ length: 6 }, async (_, i) => {
         const handoff = await call("exec", {
           command: "fixture:session-active-" + i,
-          wait_secs: 1,
         });
         const id = handoffSessionId(handoff);
         assert.ok(id, handoff.value);
@@ -1785,7 +1780,6 @@ try {
     );
     const queued = call("exec", {
       command: "fixture:capacity-seven",
-      wait_secs: 5,
     });
     let queuedSettled = false;
     queued.then(() => {

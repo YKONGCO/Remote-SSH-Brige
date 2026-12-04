@@ -22,6 +22,22 @@ pub fn command_with_login_path(server: &Server, command: &str) -> String {
     }
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Builds the command actually submitted over SSH. An optional workdir is
+/// applied as a guarded `cd` so a failed switch prevents the command from
+/// running while still reporting the original exit status of the switch.
+pub fn remote_command(server: &Server, command: &str, workdir: &str) -> String {
+    let inner = command_with_login_path(server, command);
+    if workdir.is_empty() {
+        inner
+    } else {
+        format!("cd {} && {{\n{}\n}}", shell_quote(workdir), inner)
+    }
+}
+
 enum Outcome {
     Exited(i32),
     Signaled(String),
@@ -298,6 +314,7 @@ pub(crate) fn execute(
     let mut execution = ExecSession::new(&server.id);
     execution.server_name = server.name.clone();
     execution.command = op.command.clone();
+    execution.workdir = op.workdir.clone();
     execution.source = source.into();
     let session = Arc::new(execution);
 
@@ -398,7 +415,7 @@ pub(crate) fn execute(
                         "matched_rules":assessment.matched_rules,
                         "uncertain":assessment.uncertain,
                         "next_tool":"exec_approved",
-                        "next_action":"Call exec_approved with the same server_id, command and wait_secs",
+                        "next_action":"Call exec_approved with the same server_id, command and workdir",
                         "command_sent":false,
                         "outcome_unknown":false,
                     }),
@@ -433,7 +450,7 @@ pub(crate) fn execute(
         );
         data.submitted = true;
     }
-    if let Err(error) = channel.exec(&command_with_login_path(server, &op.command)) {
+    if let Err(error) = channel.exec(&remote_command(server, &op.command, &op.workdir)) {
         let reason = error.to_string();
         session.finish("disconnected", None, None, Some(reason.clone()));
         return Err(error_with_details(
@@ -478,11 +495,8 @@ pub(crate) fn execute(
             json!({"session_id":session.id,"command_sent":true,"outcome_unknown":true}),
         )
     })?;
-    let timeout = Duration::from_secs(if op.wait_secs == 0 {
-        settings.command_wait_secs
-    } else {
-        op.wait_secs.clamp(1, 300)
-    });
+    // The initial wait is a server-side policy; it never cancels the command.
+    let timeout = Duration::from_secs(settings.command_wait_secs);
     let deadline = Instant::now() + timeout;
     let mut cursor = 0;
     let mut last_progress = Instant::now() - Duration::from_millis(100);
@@ -665,5 +679,36 @@ mod login_path_tests {
         assert!(parse_login_path(b"welcome /bin", "marker").is_err());
         assert!(parse_login_path(b"\0marker\0/bin", "marker").is_err());
         assert!(parse_login_path(b"\0marker\0\xff\0", "marker").is_err());
+    }
+
+    #[test]
+    fn a_workdir_is_guarded_and_shell_quoted() {
+        let server = Server::default();
+        assert_eq!(
+            remote_command(&server, "cargo build", "/srv/project"),
+            "cd '/srv/project' && {\ncargo build\n}"
+        );
+        assert_eq!(
+            remote_command(&server, "ls", "/srv/my app$(touch pwned)'x"),
+            "cd '/srv/my app$(touch pwned)'\\''x' && {\nls\n}"
+        );
+        // Without a workdir nothing changes, login PATH included.
+        let server = Server {
+            login_path: Some("/tools".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_command(&server, "cargo build", ""),
+            "export PATH='/tools'\ncargo build"
+        );
+        assert_eq!(
+            remote_command(&server, "cargo build", "/srv/app"),
+            "cd '/srv/app' && {\nexport PATH='/tools'\ncargo build\n}"
+        );
+        // A multi-line command stays inside the guarded group.
+        assert_eq!(
+            remote_command(&server, "echo a\necho b", "/srv/app"),
+            "cd '/srv/app' && {\nexport PATH='/tools'\necho a\necho b\n}"
+        );
     }
 }

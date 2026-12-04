@@ -141,12 +141,8 @@ export function ApprovalCenter({
                         ? "自定义受保护命令"
                         : "无法静态确认"}
                   </dd>
-                  <dt>执行超时</dt>
-                  <dd>
-                    {request.timeout_secs > 0
-                      ? `${request.timeout_secs} 秒`
-                      : "应用默认"}
-                  </dd>
+                  <dt>工作目录</dt>
+                  <dd className="mono">{request.workdir || "默认目录"}</dd>
                   <dt>有效期</dt>
                   <dd>
                     {new Date(request.expires_at).toLocaleTimeString("zh-CN", {

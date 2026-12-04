@@ -206,6 +206,11 @@ export function ExecSessions({
                     <p className="mono" title={item.session_id}>
                       {item.session_id}
                     </p>
+                    {item.workdir && (
+                      <p className="mono muted" title={item.workdir}>
+                        {item.workdir}
+                      </p>
+                    )}
                     <div className="audit-inline-context">
                       <span>{item.server_name || item.server_id}</span>
                       <span>{item.source === "mcp" ? "MCP" : "手动操作"}</span>
@@ -538,6 +543,9 @@ function SessionDetails({
             {session.command || session.session_id}
           </pre>
           <p className="mono muted">{session.session_id}</p>
+          {session.workdir && (
+            <p className="mono muted">工作目录：{session.workdir}</p>
+          )}
           {error && (
             <p className="error-inline" role="alert">
               {error}
