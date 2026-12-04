@@ -42,7 +42,7 @@ export async function runTransferChecks({
       "utf8",
     ),
   );
-  db.exec("PRAGMA user_version=3");
+  db.exec("PRAGMA user_version=8");
   const insert = db.prepare(
     "INSERT INTO servers (id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
   );
@@ -575,11 +575,13 @@ export async function runTransferChecks({
           "replacement",
     );
     fixture.rejectCommit = false;
+    const failedTempFileId =
+      readTask(failedUpload.transfer_id)?.checkpoint?.temp_file_id;
     check(
       "Failed upload retains only its task-owned temporary file for retry",
       [...entries.keys()]
         .filter((k) => k.startsWith("/workspace/.remote-ssh-brige-"))
-        .every((k) => k.includes(failedUpload.transfer_id)),
+        .every((k) => k.includes(failedTempFileId)),
     );
     await runRecoveryChecks({
       value,

@@ -22,6 +22,24 @@ import { newServer } from "./types";
 import { clientNames } from "./mcp-clients";
 import type { ExecSessionInfo } from "./exec-sessions";
 import type { TunnelInfo } from "./tunnels";
+const SHORT_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+const SHORT_ID_LIMIT = 252;
+
+function shortId(): string {
+  const bytes = new Uint8Array(16);
+  let id = "";
+  while (id.length < 8) {
+    crypto.getRandomValues(bytes);
+    for (const byte of bytes) {
+      if (byte < SHORT_ID_LIMIT) {
+        id += SHORT_ID_ALPHABET[byte % 36];
+        if (id.length === 8) break;
+      }
+    }
+  }
+  return id;
+}
+
 const demoTunnels: TunnelInfo[] = [];
 export const desktop = isTauri();
 let demoSettings = { ...defaultRuntimeSettings };
@@ -236,7 +254,7 @@ export async function api<T = unknown>(
       )
         throw new Error("端口已被占用");
       const item: TunnelInfo = {
-        tunnel_id: crypto.randomUUID(),
+        tunnel_id: shortId(),
         server_id: server.id,
         server_name: server.name,
         source: "desktop",
@@ -470,7 +488,7 @@ export async function api<T = unknown>(
   }
   if (command === "save_server") {
     const s = { ...(args.server as Server) };
-    if (!s.id) s.id = crypto.randomUUID();
+    if (!s.id) s.id = shortId();
     const i = demo.servers.findIndex((v) => v.id === s.id);
     const old = demo.servers[i];
     const same =
@@ -643,7 +661,7 @@ export async function operate<T = Record<string, unknown>>(
       };
       break;
     case "terminal_open": {
-      const id = crypto.randomUUID();
+      const id = shortId();
       const terminal: Session = {
         id,
         server_id: server.id,
@@ -680,7 +698,7 @@ export async function operate<T = Record<string, unknown>>(
   }
   if (!["terminal_read", "terminal_resize"].includes(op.kind))
     demo.audits.push({
-      id: crypto.randomUUID(),
+      id: shortId(),
       time: new Date().toISOString(),
       server_id: server.id,
       server_name: server.name,

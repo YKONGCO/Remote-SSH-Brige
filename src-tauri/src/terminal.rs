@@ -354,7 +354,6 @@ fn open(
 ) -> Result<Value> {
     let started = Instant::now();
     let settings = state.settings.lock().unwrap().clone();
-    let session_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = mpsc::sync_channel(256);
     let buffer = Arc::new(Mutex::new(Buffer {
         bytes: VecDeque::new(),
@@ -365,9 +364,9 @@ fn open(
     }));
     let wake = Arc::new(Condvar::new());
     let closed = Arc::new(AtomicBool::new(false));
-    let handle = Arc::new(TerminalHandle {
+    let mut handle = Arc::new(TerminalHandle {
         metadata: TerminalInfo {
-            id: session_id.clone(),
+            id: String::new(),
             server_id: server.id.clone(),
             name: format!("{} · 终端", server.name),
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -382,8 +381,14 @@ fn open(
         closed: closed.clone(),
         mcp: source == "mcp",
     });
+    let session_id;
     {
         let mut terminals = state.terminals.lock().unwrap();
+        session_id = crate::id::generate_unique(|candidate| Ok(terminals.contains_key(candidate)))?;
+        Arc::get_mut(&mut handle)
+            .expect("terminal handle is not shared yet")
+            .metadata
+            .id = session_id.clone();
         let active = terminals
             .values()
             .filter(|handle| handle.counts_toward_limit())

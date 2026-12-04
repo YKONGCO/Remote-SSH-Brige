@@ -516,7 +516,7 @@ const settingsDB = new DatabaseSync(resolve(work, "remote-desk.sqlite3"));
 settingsDB.exec(
   await readFile(resolve(root, "src-tauri/src/schema.sql"), "utf8"),
 );
-settingsDB.exec("PRAGMA user_version=3");
+settingsDB.exec("PRAGMA user_version=8");
 const insertServer = settingsDB.prepare(`INSERT INTO servers
   (id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,
    allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,jump_server_id)
@@ -751,7 +751,7 @@ try {
   const handoffSessionId = (result) =>
     [result.value, ...result.notices]
       .join("\n")
-      .match(/session_id=(exec_[0-9a-f]+)/)?.[1];
+      .match(/session_id=([0-9a-z]{8})\b/)?.[1];
   const sessionRead = (r) => {
     const blocks = [r.value, ...r.notices];
     const notice = sessionNotice(blocks);
@@ -762,7 +762,7 @@ try {
       output,
       notices: r.notices,
       notice,
-      session_id: notice.match(/session_id=(exec_[0-9a-f]+)/)?.[1],
+      session_id: notice.match(/session_id=([0-9a-z]{8})\b/)?.[1],
       cursor: cursor === undefined ? undefined : Number(cursor),
       exit_code: code === undefined ? undefined : Number(code),
       exit_signal: notice.match(/Terminated by (\w+)/)?.[1],

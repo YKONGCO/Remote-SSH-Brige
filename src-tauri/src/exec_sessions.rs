@@ -251,9 +251,9 @@ pub struct ExecSession {
     connection: Mutex<Value>,
 }
 impl ExecSession {
-    pub(crate) fn new(server_id: &str) -> Self {
+    pub(crate) fn new(id: String, server_id: &str) -> Self {
         Self {
-            id: format!("exec_{}", uuid::Uuid::new_v4().simple()),
+            id,
             server_id: server_id.into(),
             server_name: String::new(),
             command: String::new(),
@@ -397,11 +397,33 @@ impl ExecSessionManager {
         }
     }
 
+    pub(crate) fn create(
+        &self,
+        server_id: &str,
+        server_name: String,
+        command: String,
+        workdir: String,
+        source: &str,
+    ) -> Result<Arc<ExecSession>> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let id = crate::id::generate_unique(|candidate| Ok(sessions.contains_key(candidate)))?;
+        let mut session = ExecSession::new(id, server_id);
+        session.server_name = server_name;
+        session.command = command;
+        session.workdir = workdir;
+        session.source = source.into();
+        session.data.lock().unwrap().hidden = true;
+        let session = Arc::new(session);
+        sessions.insert(session.id.clone(), session.clone());
+        Ok(session)
+    }
+
     pub(crate) fn register(&self, session: &Arc<ExecSession>) {
         self.sessions
             .lock()
             .unwrap()
-            .insert(session.id.clone(), session.clone());
+            .entry(session.id.clone())
+            .or_insert_with(|| session.clone());
     }
 
     /// Makes a retained session visible to `list` and `exec_session`.
@@ -609,7 +631,7 @@ mod tests {
     #[test]
     fn foreground_session_is_removed_when_no_longer_needed() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session.data.lock().unwrap().hidden = true;
         manager.register(&session);
         assert_eq!(manager.sessions.lock().unwrap().len(), 1);
@@ -620,7 +642,7 @@ mod tests {
     #[test]
     fn foreground_session_stays_hidden_until_it_is_published() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session.data.lock().unwrap().hidden = true;
         manager.register(&session);
         assert!(manager.list().is_empty());
@@ -631,7 +653,7 @@ mod tests {
     #[test]
     fn desktop_list_exposes_metadata_and_reads_bounded_pages_without_replaying_output() {
         let manager = ExecSessionManager::default();
-        let mut item = ExecSession::new("server");
+        let mut item = ExecSession::new(crate::id::generate(), "server");
         item.server_name = "Production".into();
         item.command = "tail -f /var/log/app.log".into();
         item.workdir = "/srv/app".into();
@@ -804,7 +826,7 @@ mod tests {
     #[test]
     fn a_partially_received_character_is_completed_by_later_bytes() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&session);
         session.data.lock().unwrap().output.append(&[0xE4]);
         let op = Operation {
@@ -835,7 +857,7 @@ mod tests {
     #[test]
     fn waiting_read_unblocks_when_the_character_completes() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&session);
         session.data.lock().unwrap().output.append(&[0xE4]);
         let writer = session.clone();
@@ -931,14 +953,14 @@ mod tests {
         let manager = ExecSessionManager::default();
         let mut finished = Vec::new();
         for index in 0..(FINISHED_LIMIT + 5) {
-            let session = Arc::new(ExecSession::new("server"));
+            let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
             manager.publish(&session);
             session.finish("exited", Some(0), None, None);
             session.data.lock().unwrap().finished =
                 Some(Instant::now() - Duration::from_millis((FINISHED_LIMIT + 5 - index) as u64));
             finished.push(session);
         }
-        let running = Arc::new(ExecSession::new("server"));
+        let running = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&running);
         let list = manager.list();
         assert_eq!(list.len(), FINISHED_LIMIT + 1);
@@ -958,11 +980,11 @@ mod tests {
     #[test]
     fn stopping_mcp_only_closes_mcp_sessions() {
         let manager = ExecSessionManager::default();
-        let mut item = ExecSession::new("server");
+        let mut item = ExecSession::new(crate::id::generate(), "server");
         item.source = "mcp".into();
         let mcp = Arc::new(item);
         manager.publish(&mcp);
-        let mut item = ExecSession::new("server");
+        let mut item = ExecSession::new(crate::id::generate(), "server");
         item.source = "desktop".into();
         let desktop = Arc::new(item);
         manager.publish(&desktop);
@@ -973,7 +995,7 @@ mod tests {
 
     #[test]
     fn exit_signal_is_kept_without_an_exit_code() {
-        let session = ExecSession::new("server");
+        let session = ExecSession::new(crate::id::generate(), "server");
         session.finish("exited", None, Some("SIGTERM".into()), None);
         let value = session.snapshot(0, READ_BUDGET).unwrap();
         assert_eq!(value["status"], "exited");
@@ -984,7 +1006,7 @@ mod tests {
     fn retention_limits_expiry_and_server_isolation() {
         let manager = ExecSessionManager::default();
         let sessions: Vec<_> = (0..4)
-            .map(|_| Arc::new(ExecSession::new("server")))
+            .map(|_| Arc::new(ExecSession::new(crate::id::generate(), "server")))
             .collect();
         for session in &sessions {
             manager.publish(session);
@@ -1004,7 +1026,7 @@ mod tests {
     fn six_running_sessions_coexist_without_a_separate_quota() {
         let manager = ExecSessionManager::default();
         let sessions: Vec<_> = (0..6)
-            .map(|_| Arc::new(ExecSession::new("server")))
+            .map(|_| Arc::new(ExecSession::new(crate::id::generate(), "server")))
             .collect();
         for session in &sessions {
             manager.publish(session);
@@ -1016,7 +1038,7 @@ mod tests {
     #[test]
     fn mcp_reads_stay_within_the_page_budget() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session
             .data
             .lock()
@@ -1043,7 +1065,7 @@ mod tests {
     #[test]
     fn mcp_reads_page_through_large_output_without_duplicates() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         let expected: String = "0123456789".repeat(10_000);
         session
             .data
@@ -1080,7 +1102,7 @@ mod tests {
     #[test]
     fn overwritten_history_keeps_head_and_tail_behind_the_reported_cursor() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session
             .data
             .lock()
@@ -1116,7 +1138,7 @@ mod tests {
 
     #[test]
     fn final_view_keeps_head_and_tail_within_one_page() {
-        let session = ExecSession::new("server");
+        let session = ExecSession::new(crate::id::generate(), "server");
         session
             .data
             .lock()
@@ -1152,7 +1174,7 @@ mod tests {
     #[test]
     fn close_returns_only_the_close_result() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session.data.lock().unwrap().output.append(b"already read");
         manager.publish(&session);
         session.finish("exited", Some(0), None, None);
@@ -1175,7 +1197,7 @@ mod tests {
     #[test]
     fn close_reports_the_state_the_worker_verified() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&session);
         let worker = session.clone();
         let thread = std::thread::spawn(move || {
@@ -1202,7 +1224,7 @@ mod tests {
     #[test]
     fn close_of_a_disconnected_session_is_reported_as_unknown() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&session);
         let worker = session.clone();
         let thread = std::thread::spawn(move || {
@@ -1232,7 +1254,7 @@ mod tests {
     #[test]
     fn emergency_stop_only_requests_close() {
         let manager = ExecSessionManager::default();
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         manager.publish(&session);
         manager.close_server("server");
         let data = session.data.lock().unwrap();
@@ -1243,7 +1265,7 @@ mod tests {
     #[test]
     fn concurrent_readers_keep_independent_cursors_and_waiting_does_not_block() {
         let manager = Arc::new(ExecSessionManager::default());
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         session.data.lock().unwrap().output.append(b"0123456789");
         manager.publish(&session);
         let read = |cursor: u64| Operation {
@@ -1277,7 +1299,7 @@ mod tests {
 
     #[test]
     fn waiting_reader_wakes_on_output_and_on_completion() {
-        let session = Arc::new(ExecSession::new("server"));
+        let session = Arc::new(ExecSession::new(crate::id::generate(), "server"));
         let writer = session.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));

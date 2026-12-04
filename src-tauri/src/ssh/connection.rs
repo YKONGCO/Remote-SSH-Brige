@@ -456,14 +456,16 @@ fn authenticate_session(
     let auth_result: Result<()> = (|| -> Result<()> {
         match server.auth.as_str() {
             "password" => {
-                let password = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?
+                let password = keyring::Entry::new(crate::config::CREDENTIAL_SERVICE, &server.id)?
                     .get_password()
                     .context("SSH password is not configured")?;
                 session.userauth_password(&server.username, &password)?;
             }
             "key" => {
                 let passphrase =
-                    match keyring::Entry::new("dev.remotedesk.ssh", &server.id)?.get_password() {
+                    match keyring::Entry::new(crate::config::CREDENTIAL_SERVICE, &server.id)?
+                        .get_password()
+                    {
                         Ok(passphrase) => Some(passphrase),
                         Err(keyring::Error::NoEntry) => None,
                         Err(error) => return Err(error.into()),

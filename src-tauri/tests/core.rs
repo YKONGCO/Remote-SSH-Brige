@@ -1199,7 +1199,7 @@ fn json_workspaces_are_rejected_without_creating_a_database_or_changing_files() 
 
 #[test]
 fn unsupported_database_versions_are_rejected_without_modifying_the_database() {
-    for version in [0, 1, 8] {
+    for version in [1, 9] {
         let dir = workspace();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("remote-desk.sqlite3");
@@ -1612,7 +1612,10 @@ fn sqlite_v6_upgrades_with_jump_server_column() {
     connection.pragma_update(None, "user_version", 6).unwrap();
     drop(connection);
     let state = AppState::open(dir.clone()).unwrap();
-    let saved = state.server("legacy").unwrap();
+    let servers = state.config.lock().unwrap().servers.clone();
+    assert_eq!(servers.len(), 1);
+    let saved = &servers[0];
+    assert!(remote_ssh_brige_lib::id::is_short_id(&saved.id));
     assert!(saved.jump_server_id.is_none());
     assert_eq!(saved.host, "127.0.0.1");
     drop(state);
@@ -1723,6 +1726,212 @@ fn jump_path_change_requires_explicit_fingerprint_confirmation() {
     state.save_server(gateway_edit, None).unwrap();
     assert_eq!(revision(&target.id), target_before + 1);
     assert_eq!(revision(&unrelated.id), before_unrelated);
+    drop(state);
+    cleanup(dir);
+}
+
+fn legacy_workspace() -> (std::path::PathBuf, rusqlite::Connection) {
+    use remote_ssh_brige_lib::database::DATABASE_FILE;
+    let dir = workspace();
+    std::fs::create_dir_all(&dir).unwrap();
+    let connection = rusqlite::Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    connection
+        .execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,jump_server_id)
+             VALUES('legacy-gateway','Gateway','10.0.0.1',22,'root','agent','','','g','blue',1,0,0,0,'/',1,NULL),
+                   ('legacy-target','Target','10.0.0.2',22,'root','agent','','','g','blue',1,1,1,1,'/',1,'legacy-gateway');",
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
+    (dir, connection)
+}
+
+#[test]
+fn sqlite_v8_migrates_business_ids_and_preserves_transfer_resume_state() {
+    use remote_ssh_brige_lib::{database::DATABASE_FILE, id::is_short_id};
+    let (dir, connection) = legacy_workspace();
+    let identity = [
+        "v1",
+        "2",
+        "legacy-target",
+        "host",
+        "22",
+        "root",
+        "agent",
+        "",
+        "",
+        "",
+        "legacy-gateway",
+        "host2",
+        "22",
+        "root",
+        "agent",
+        "",
+        "",
+        "",
+        "",
+    ]
+    .join("\0");
+    let transfer = serde_json::json!({
+        "snapshot": {
+            "transfer_id":"legacy-transfer","server_id":"legacy-target","group_id":"legacy-group",
+            "direction":"download","local_path":"/tmp/legacy","remote_path":"/remote/legacy",
+            "overwrite":false,"status":"completed","phase":"done","transferred_bytes":1,
+            "total_bytes":1,"bytes_per_second":0,"elapsed_ms":0,"version":1,
+            "created_at":"2026-01-01T00:00:00Z","finished_at":null,"error":null,"audit_error":null
+        },
+        "operation": {"server_id":"legacy-target","transfer_id":"legacy-transfer","transfer_group":"legacy-group"},
+        "origin": "mcp",
+        "checkpoint": {"temp":"/tmp/.remote-ssh-brige-legacy-transfer.part"},
+        "server": {"id":"legacy-target","jump_server_id":"legacy-gateway"},
+        "route_identity": identity,
+    });
+    connection
+        .execute(
+            "INSERT INTO audit_entries(id,time,server_id,server_name,source,kind,detail,success,duration_ms,summary,response_json)
+             VALUES('legacy-audit','2026-01-01T00:00:00Z','legacy-target','Target','mcp','exec','old',1,1,'old',NULL)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO transfer_tasks(id,updated_at,record_json) VALUES('legacy-transfer','2026-01-01T00:00:00Z',?1)",
+            [transfer.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO port_forwards(id,created_at,record_json) VALUES('legacy-tunnel','2026-01-01T00:00:00Z',?1)",
+            [r#"{"tunnel_id":"legacy-tunnel","server_id":"legacy-target","server_name":"Target","source":"mcp","local_host":"127.0.0.1","local_port":18080,"remote_host":"127.0.0.1","remote_port":80,"status":"closed","created_at":"2026-01-01T00:00:00Z","connections":0,"bytes_sent":0,"bytes_received":0,"error":null}"#],
+        )
+        .unwrap();
+    drop(connection);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    let servers = state.config.lock().unwrap().servers.clone();
+    let gateway = servers.iter().find(|s| s.name == "Gateway").unwrap();
+    let target = servers.iter().find(|s| s.name == "Target").unwrap();
+    assert!(is_short_id(&gateway.id) && is_short_id(&target.id));
+    assert_ne!(gateway.id, target.id);
+    assert_eq!(target.jump_server_id.as_deref(), Some(gateway.id.as_str()));
+
+    let read = rusqlite::Connection::open_with_flags(
+        dir.join(DATABASE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let version: i64 = read
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 8);
+    assert!(dir.join("remote-desk.sqlite3.pre-v8.bak").exists());
+
+    let audit: (String, String) = read
+        .query_row(
+            "SELECT id,server_id FROM audit_entries WHERE id='legacy-audit'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(audit.0, "legacy-audit");
+    assert_eq!(audit.1, target.id);
+
+    let transfer_json: String = read
+        .query_row("SELECT record_json FROM transfer_tasks", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let migrated: serde_json::Value = serde_json::from_str(&transfer_json).unwrap();
+    let transfer_id: String = read
+        .query_row("SELECT id FROM transfer_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        migrated["snapshot"]["transfer_id"].as_str(),
+        Some(transfer_id.as_str())
+    );
+    assert_eq!(migrated["snapshot"]["server_id"], target.id);
+    assert_eq!(migrated["snapshot"]["group_id"].as_str().unwrap().len(), 8);
+    assert_eq!(migrated["operation"]["server_id"], target.id);
+    assert_eq!(
+        migrated["operation"]["transfer_group"],
+        migrated["snapshot"]["group_id"]
+    );
+    assert_eq!(
+        migrated["checkpoint"]["temp"],
+        "/tmp/.remote-ssh-brige-legacy-transfer.part"
+    );
+    assert_eq!(migrated["checkpoint"]["temp_file_id"], "legacy-transfer");
+    assert_eq!(migrated["server"]["id"], target.id);
+    assert_eq!(migrated["server"]["jump_server_id"], gateway.id);
+    let identity = migrated["route_identity"].as_str().unwrap();
+    assert!(identity.contains(&target.id) && identity.contains(&gateway.id));
+    assert!(!identity.contains("legacy-target") && !identity.contains("legacy-gateway"));
+    drop(state);
+
+    let tunnel: (String, String, String) = read
+        .query_row(
+            "SELECT id,record_json,created_at FROM port_forwards",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let tunnel_record: serde_json::Value = serde_json::from_str(&tunnel.1).unwrap();
+    assert_eq!(tunnel.0.len(), 8);
+    assert_eq!(tunnel_record["tunnel_id"], tunnel.0);
+    assert_eq!(tunnel_record["server_id"], target.id);
+    assert_eq!(tunnel.2, "2026-01-01T00:00:00Z");
+    drop(read);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    let again = state.config.lock().unwrap().servers.clone();
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().any(|server| server.id == target.id));
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn a_failed_id_migration_can_be_retried_without_changing_the_database() {
+    use remote_ssh_brige_lib::database::DATABASE_FILE;
+    let (dir, connection) = legacy_workspace();
+    connection
+        .execute(
+            "INSERT INTO metadata(key,value) VALUES('short_id_migration','not json')",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert!(AppState::open(dir.clone()).is_err());
+
+    let connection = rusqlite::Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    let ids: Vec<String> = {
+        let mut statement = connection.prepare("SELECT id FROM servers").unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(ids, ["legacy-gateway", "legacy-target"]);
+    connection
+        .execute("DELETE FROM metadata WHERE key='short_id_migration'", [])
+        .unwrap();
+    drop(connection);
+    let state = AppState::open(dir.clone()).unwrap();
+    assert!(state
+        .config
+        .lock()
+        .unwrap()
+        .servers
+        .iter()
+        .all(|server| remote_ssh_brige_lib::id::is_short_id(&server.id)));
     drop(state);
     cleanup(dir);
 }

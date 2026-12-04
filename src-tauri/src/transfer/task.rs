@@ -148,7 +148,8 @@ impl TransferManager {
             let mut op: Operation = serde_json::from_value(record["operation"].clone())?;
             op.transfer_request =
                 serde_json::from_value(record["operation"]["transfer_request"].clone())?;
-            let checkpoint = serde_json::from_value(record["checkpoint"].clone())?;
+            let mut checkpoint: crate::transfer::engine::Checkpoint =
+                serde_json::from_value(record["checkpoint"].clone())?;
             let server: Option<Server> = serde_json::from_value(record["server"].clone())?;
             if !terminal(&view.status) {
                 view.status = "paused".into();
@@ -160,6 +161,10 @@ impl TransferManager {
             let confirmed = view.transferred_bytes;
             let destination_key = destination_key(server.as_ref(), &op);
             let id = view.transfer_id.clone();
+            if checkpoint.temp_file_id.is_empty() {
+                checkpoint.temp_file_id = id.clone();
+            }
+            let temp_file_id = checkpoint.temp_file_id.clone();
             let h = Arc::new(Handle {
                 snapshot: Mutex::new(view),
                 notify: tokio::sync::Notify::new(),
@@ -179,6 +184,7 @@ impl TransferManager {
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_default(),
+                temp_file_id,
                 journal_lock: Mutex::new(()),
                 lifecycle: tokio::sync::Mutex::new(()),
                 window: Mutex::new(Default::default()),

@@ -6,12 +6,14 @@ pub mod config;
 pub mod database;
 pub mod execution;
 pub mod files;
+pub mod id;
 
 pub mod exec_sessions;
 
 pub mod error;
 pub mod mcp;
 
+pub mod migration;
 pub mod model;
 pub mod operation;
 

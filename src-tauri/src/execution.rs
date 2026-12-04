@@ -311,15 +311,13 @@ pub(crate) fn execute(
 ) -> Result<Value> {
     anyhow::ensure!(!op.command.trim().is_empty(), "command must not be empty");
     let server = route.target();
-    let mut execution = ExecSession::new(&server.id);
-    execution.server_name = server.name.clone();
-    execution.command = op.command.clone();
-    execution.workdir = op.workdir.clone();
-    execution.source = source.into();
-    let session = Arc::new(execution);
-
-    session.data.lock().unwrap().hidden = true;
-    state.exec_sessions.register(&session);
+    let session = state.exec_sessions.create(
+        &server.id,
+        server.name.clone(),
+        op.command.clone(),
+        op.workdir.clone(),
+        source,
+    )?;
 
     struct Foreground(Arc<ExecSession>, Arc<AppState>);
     impl Drop for Foreground {

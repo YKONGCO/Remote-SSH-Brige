@@ -14,6 +14,7 @@ use std::{
 pub(crate) struct Checkpoint {
     pub(crate) source: Option<Value>,
     pub(crate) temp: String,
+    pub(crate) temp_file_id: String,
     pub(crate) hashes: Vec<String>,
     pub(crate) digest: Option<String>,
     pub(crate) commit_pending: bool,

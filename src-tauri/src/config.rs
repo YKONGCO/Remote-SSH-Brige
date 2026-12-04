@@ -5,6 +5,8 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+pub(crate) const CREDENTIAL_SERVICE: &str = "dev.remotedesk.ssh";
+
 pub fn server(state: &AppState, id: &str) -> Result<Server> {
     state
         .config
@@ -140,10 +142,12 @@ pub fn save_with_login_path(
     if !server.root.starts_with('/') || server.root.split('/').any(|p| p == "..") {
         bail!("File root must be absolute and must not contain ..")
     }
-    if server.id.is_empty() {
-        server.id = uuid::Uuid::new_v4().to_string();
-    }
     let mut config = state.config.lock().unwrap();
+    if server.id.is_empty() {
+        server.id = crate::id::generate_unique(|candidate| {
+            Ok(config.servers.iter().any(|s| s.id == candidate))
+        })?;
+    }
     let previous = config.servers.iter().find(|s| s.id == server.id).cloned();
     let identity_changed = config
         .servers
@@ -224,7 +228,7 @@ pub fn save_with_login_path(
     let new_secret = secret.filter(|secret| !secret.is_empty());
     let mut previous_secret = None;
     if let Some(ref secret) = new_secret {
-        let entry = keyring::Entry::new("dev.remotedesk.ssh", &server.id)?;
+        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &server.id)?;
         previous_secret = match entry.get_password() {
             Ok(password) => Some(password),
             Err(keyring::Error::NoEntry) => None,
@@ -347,7 +351,7 @@ pub fn remove(state: &AppState, id: &str) -> Result<()> {
     drop(config);
     state.disconnect_server(id);
     crate::terminal::remove_server(&state.terminals, id);
-    match keyring::Entry::new("dev.remotedesk.ssh", id)?.delete_credential() {
+    match keyring::Entry::new(CREDENTIAL_SERVICE, id)?.delete_credential() {
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -369,7 +373,7 @@ fn close_capabilities(state: &AppState, server_ids: &[String]) {
 }
 
 fn restore_credentials(server_id: &str, previous_secret: Option<&str>) -> Option<String> {
-    let entry = match keyring::Entry::new("dev.remotedesk.ssh", server_id) {
+    let entry = match keyring::Entry::new(CREDENTIAL_SERVICE, server_id) {
         Ok(entry) => entry,
         Err(error) => {
             let message = format!("Cannot restore previous credential: {error:#}");

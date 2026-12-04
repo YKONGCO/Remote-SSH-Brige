@@ -197,8 +197,8 @@ pub fn log_event(
         }
     };
     let (outcome, reason_code, related_id) = classify_audit(op, result, event_kind);
-    let entry = Audit {
-        id: uuid::Uuid::new_v4().to_string(),
+    let mut entry = Audit {
+        id: String::new(),
         time: chrono::Utc::now().to_rfc3339(),
         server_id: server.id.clone(),
         server_name: server.name.clone(),
@@ -214,18 +214,24 @@ pub fn log_event(
         related_id,
         response: Some(audit_response(op, result)),
     };
-    let mut audits = state.audit.lock().unwrap();
-    state
-        .database
-        .lock()
-        .unwrap()
-        .insert_audit(&entry)
-        .context("Cannot write audit record to SQLite")?;
-    audits.push(entry);
-    if audits.len() > 500 {
-        audits.remove(0);
+    for _ in 0..crate::id::MAX_ATTEMPTS {
+        entry.id = crate::id::generate();
+        let inserted = state
+            .database
+            .lock()
+            .unwrap()
+            .insert_audit(&entry)
+            .context("Cannot write audit record to SQLite")?;
+        if inserted {
+            let mut audits = state.audit.lock().unwrap();
+            audits.push(entry);
+            if audits.len() > 500 {
+                audits.remove(0);
+            }
+            return Ok(());
+        }
     }
-    Ok(())
+    anyhow::bail!("Cannot allocate a unique audit ID");
 }
 
 fn audit_related_id(op: &Operation, result: &Result<Value>) -> Option<String> {

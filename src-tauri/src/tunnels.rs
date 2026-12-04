@@ -213,10 +213,9 @@ pub(crate) fn operate(
     let listener = TcpListener::bind(("127.0.0.1", op.local_port))
         .context("Cannot bind local port; it may already be in use")?;
     listener.set_nonblocking(true)?;
-    let id = uuid::Uuid::new_v4().to_string();
     let tunnel = Arc::new(Tunnel {
         info: Mutex::new(TunnelInfo {
-            tunnel_id: id.clone(),
+            tunnel_id: String::new(),
             server_id: server.id.clone(),
             server_name: server.name.clone(),
             source: source.into(),
@@ -236,6 +235,11 @@ pub(crate) fn operate(
     });
     let weak = Arc::downgrade(state);
     let mut entries = state.tunnels.entries.lock().unwrap();
+    let id = crate::id::generate_unique(|candidate| {
+        Ok(entries.contains_key(candidate)
+            || state.database.lock().unwrap().tunnel_id_exists(candidate)?)
+    })?;
+    tunnel.info.lock().unwrap().tunnel_id = id.clone();
     let active = entries
         .values()
         .filter(|t| {

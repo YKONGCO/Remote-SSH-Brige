@@ -413,7 +413,7 @@ fn transfer_with_session(
     if !upload && spec.create_parents {
         std::fs::create_dir_all(local.parent().context("Invalid local parent")?)?;
     }
-    let id = &op.transfer_id;
+    let id = &h.temp_file_id;
     let temp = if upload {
         remote
             .parent()
@@ -757,7 +757,7 @@ pub(crate) async fn cleanup(
         let path = crate::transfer::local_path(&temp_spec, false, &settings, source)?;
         anyhow::ensure!(
             path.file_name().and_then(|name| name.to_str())
-                == Some(format!(".remote-ssh-brige-{}.part", op.transfer_id).as_str()),
+                == Some(format!(".remote-ssh-brige-{}.part", h.temp_file_id).as_str()),
             "Invalid temporary file name"
         );
         match std::fs::remove_file(path) {

@@ -189,10 +189,10 @@ impl Database {
         let mut connection = Connection::open(database_path).context("无法打开 SQLite 数据库")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 7 {
+        if version > 8 {
             bail!("数据库版本较新，请使用新版应用打开")
         }
-        if !matches!(version, 0 | 2 | 3 | 4 | 5 | 6 | 7) {
+        if !matches!(version, 0 | 2 | 3 | 4 | 5 | 6 | 7 | 8) {
             bail!("不再支持此数据库版本，请先使用旧版应用升级至 SQLite 版本 2")
         }
         if version == 0 {
@@ -209,12 +209,21 @@ impl Database {
             }
         }
 
-        if version > 0 && version < 7 {
-            let backup = dir.join("remote-desk.sqlite3.pre-v7.bak");
-            if !backup.exists() {
-                connection
-                    .execute("VACUUM INTO ?1", [backup.to_string_lossy().into_owned()])
-                    .context("Cannot back up the database before upgrading to version 7")?;
+        for (up_to, name) in [
+            (7, "remote-desk.sqlite3.pre-v7.bak"),
+            (8, "remote-desk.sqlite3.pre-v8.bak"),
+        ] {
+            if version > 0 && version < up_to {
+                let backup = dir.join(name);
+                if !backup.exists() {
+                    connection
+                        .execute("VACUUM INTO ?1", [backup.to_string_lossy().into_owned()])
+                        .with_context(|| {
+                            format!(
+                                "Cannot back up the database before upgrading to version {up_to}"
+                            )
+                        })?;
+                }
             }
         }
         connection.execute_batch(
@@ -245,8 +254,12 @@ impl Database {
                  END;",
             )?;
         }
-        transaction.pragma_update(None, "user_version", 7)?;
+        let committed_version = if version == 0 || version == 8 { 8 } else { 7 };
+        transaction.pragma_update(None, "user_version", committed_version)?;
         transaction.commit().context("SQLite 初始化提交失败")?;
+        if version != 0 && version < 8 {
+            crate::migration::migrate(&mut connection, dir)?;
+        }
         Ok(Self { connection })
     }
     pub fn servers(&self) -> Result<Vec<Server>> {
@@ -291,6 +304,29 @@ impl Database {
             .execute("DELETE FROM port_forwards WHERE id=?1", [id])?;
         Ok(())
     }
+    pub fn tunnel_id_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM port_forwards WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+    pub fn transfer_id_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_tasks WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+    pub fn group_id_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_tasks
+                WHERE json_extract(record_json,'$.snapshot.group_id')=?1
+                   OR json_extract(record_json,'$.operation.transfer_group')=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
     pub fn delete_audits(&mut self, range: &AuditDeleteRange) -> Result<(usize, Vec<Audit>)> {
         range.validate()?;
         let transaction = self.connection.transaction()?;
@@ -323,9 +359,9 @@ impl Database {
             .execute("DELETE FROM servers WHERE id=?1", [id])?;
         Ok(())
     }
-    pub fn insert_audit(&mut self, audit: &Audit) -> Result<()> {
-        insert_audit(&self.connection, audit)?;
-        Ok(())
+    /// Returns `false` when the generated ID collided and the record was not written.
+    pub fn insert_audit(&mut self, audit: &Audit) -> Result<bool> {
+        insert_audit(&self.connection, audit)
     }
     pub fn recent_audits(&self, limit: u32) -> Result<Vec<Audit>> {
         let mut statement = self.connection.prepare(&format!(
@@ -495,12 +531,12 @@ fn save_server(connection: &Connection, s: &Server) -> Result<()> {
     )?;
     Ok(())
 }
-fn insert_audit(connection: &Connection, a: &Audit) -> Result<()> {
+fn insert_audit(connection: &Connection, a: &Audit) -> Result<bool> {
     let duration_ms = i64::try_from(a.duration_ms).context("操作耗时超出数据库整数范围")?;
     let response = a.response.as_ref().map(serde_json::to_string).transpose()?;
-    connection.execute("INSERT INTO audit_entries(id,time,server_id,server_name,source,kind,detail,success,duration_ms,summary,response_json,outcome,event_kind,reason_code,related_id)
+    let inserted = connection.execute("INSERT INTO audit_entries(id,time,server_id,server_name,source,kind,detail,success,duration_ms,summary,response_json,outcome,event_kind,reason_code,related_id)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-        ON CONFLICT(id) DO UPDATE SET time=excluded.time,server_id=excluded.server_id,server_name=excluded.server_name,source=excluded.source,kind=excluded.kind,detail=excluded.detail,success=excluded.success,duration_ms=excluded.duration_ms,summary=excluded.summary,response_json=excluded.response_json,outcome=excluded.outcome,event_kind=excluded.event_kind,reason_code=excluded.reason_code,related_id=excluded.related_id",
+        ON CONFLICT(id) DO NOTHING",
         params![a.id,a.time,a.server_id,a.server_name,a.source,a.kind,a.detail,a.success,duration_ms,a.summary,response,a.outcome.as_str(),a.event_kind.as_str(),a.reason_code,a.related_id])?;
-    Ok(())
+    Ok(inserted == 1)
 }

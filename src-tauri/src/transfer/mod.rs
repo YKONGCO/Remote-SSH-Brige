@@ -174,6 +174,7 @@ pub struct Handle {
     worker_active: std::sync::atomic::AtomicBool,
     server_identity: Mutex<Option<Server>>,
     route_identity: String,
+    temp_file_id: String,
     journal_lock: Mutex<()>,
     lifecycle: tokio::sync::Mutex<()>,
     pub(crate) window: Mutex<crate::transfer::engine::AdaptiveWindow>,
@@ -500,6 +501,25 @@ impl TransferManager {
         );
         Ok(path)
     }
+    pub(crate) fn new_group_id(&self) -> Result<String> {
+        let items = self.items.lock().unwrap();
+        let policies = self.group_policies.lock().unwrap();
+        let state = self.state.lock().unwrap().upgrade();
+        crate::id::generate_unique(|candidate| {
+            if policies.contains_key(candidate)
+                || items
+                    .values()
+                    .any(|h| h.snapshot().group_id.as_deref() == Some(candidate))
+            {
+                return Ok(true);
+            }
+            match &state {
+                Some(state) => state.database.lock().unwrap().group_id_exists(candidate),
+                None => Ok(false),
+            }
+        })
+    }
+
     pub(crate) fn register_group(
         &self,
         group: &str,
@@ -737,7 +757,19 @@ impl TransferManager {
                 "A transfer to this destination is already active",
             ));
         }
-        let id = format!("transfer_{}", uuid::Uuid::new_v4().simple());
+        let database = self.state.lock().unwrap().upgrade();
+        let id = crate::id::generate_unique(|candidate| {
+            let persisted = match &database {
+                Some(state) => state
+                    .database
+                    .lock()
+                    .unwrap()
+                    .transfer_id_exists(candidate)?,
+                None => false,
+            };
+            Ok(items.contains_key(candidate) || persisted)
+        })?;
+        let temp_file_id = format!("transfer_{}", uuid::Uuid::new_v4().simple());
         let h = Arc::new(Handle {
             snapshot: Mutex::new(Snapshot {
                 transfer_id: id.clone(),
@@ -791,10 +823,14 @@ impl TransferManager {
             state: Mutex::new(self.state.lock().unwrap().clone()),
             operation: Mutex::new(op.clone()),
             origin: Mutex::new("desktop".into()),
-            checkpoint: Mutex::new(Default::default()),
+            checkpoint: Mutex::new(crate::transfer::engine::Checkpoint {
+                temp_file_id: temp_file_id.clone(),
+                ..Default::default()
+            }),
             worker_active: std::sync::atomic::AtomicBool::new(false),
             server_identity: Mutex::new(Some(server.clone())),
             route_identity: crate::ssh::connection_identity(route),
+            temp_file_id,
             journal_lock: Mutex::new(()),
             lifecycle: tokio::sync::Mutex::new(()),
             window: Mutex::new(Default::default()),
@@ -1436,7 +1472,9 @@ mod tests {
         let h = state.transfers.insert(&test_route(&server), &op).unwrap();
         let id = h.snapshot().transfer_id;
         h.operation.lock().unwrap().transfer_id = id.clone();
-        let partial = dir.path().join(format!(".remote-ssh-brige-{id}.part"));
+        let partial = dir
+            .path()
+            .join(format!(".remote-ssh-brige-{}.part", h.temp_file_id));
         std::fs::write(&partial, b"partial").unwrap();
         h.checkpoint.lock().unwrap().temp = partial.to_string_lossy().into_owned();
         h.control.store(4, Ordering::Release);

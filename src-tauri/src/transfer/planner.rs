@@ -364,7 +364,7 @@ async fn start_inner(
         };
         return transfer::start(state, op, source).await;
     }
-    let group = uuid::Uuid::new_v4().to_string();
+    let group = state.transfers.new_group_id()?;
     state.transfers.register_group(&group, options.on_error);
     let mut results = Vec::new();
     let mut stopped = false;

@@ -193,10 +193,9 @@ impl ApprovalQueue {
             )
             .as_bytes(),
         );
-        let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        let view = ApprovalView {
-            id: id.clone(),
+        let mut view = ApprovalView {
+            id: String::new(),
             server_id: server.id.clone(),
             server_name: server.name.clone(),
             host: format!("{}:{}", server.host, server.port),
@@ -216,9 +215,12 @@ impl ApprovalQueue {
             expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
                 .to_rfc3339(),
         };
+        let id;
         {
             let mut pending = self.pending.lock().unwrap();
             Self::prune(&mut pending);
+            id = crate::id::generate_unique(|candidate| Ok(pending.contains_key(candidate)))?;
+            view.id = id.clone();
             anyhow::ensure!(pending.len() < 16, "Approval queue is full; retry later");
             anyhow::ensure!(
                 !pending.values().any(|p| p.digest == digest),
