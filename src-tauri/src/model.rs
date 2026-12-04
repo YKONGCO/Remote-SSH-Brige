@@ -739,7 +739,7 @@ pub enum WriteMode {
 #[derive(Clone, Serialize, Deserialize, Debug, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileEdit {
-    #[schemars(length(min = 1))]
+    #[schemars(length(min = 1), description = "Must match exactly once.")]
     pub old_text: String,
 
     pub new_text: String,

@@ -14,9 +14,12 @@ use std::{
 #[derive(Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransferItem {
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(
+        length(min = 1, max = 8192),
+        description = "Absolute path on the app host."
+    )]
     pub local_path: String,
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     pub remote_path: String,
 }
 

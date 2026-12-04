@@ -148,7 +148,7 @@ impl RemoteMcp {
         };
         crate::mcp::response::from_outcome(&op, outcome)
     }
-    #[tool(description = "List available servers: id, name, host and file root.")]
+    #[tool(description = "List available servers.")]
     async fn list_servers(&self, Parameters(_a): Parameters<EmptyArgs>) -> CallToolResult {
         let servers: Vec<_> = self
             .state
@@ -162,9 +162,7 @@ impl RemoteMcp {
             .collect();
         self.global_result("list_servers", serde_json::json!(servers))
     }
-    #[tool(
-        description = "Inspect a server's permissions, transfer limits or command availability on demand."
-    )]
+    #[tool(description = "Get server capabilities and limits.")]
     async fn server_info(&self, Parameters(a): Parameters<ServerInfoArgs>) -> CallToolResult {
         let result = (|| -> anyhow::Result<serde_json::Value> {
             let server = self.state.server(&a.server_id)?;
@@ -277,9 +275,7 @@ impl RemoteMcp {
             result,
         )
     }
-    #[tool(
-        description = "Execute a command over SSH. stdout and stderr are merged into one stream. The initial wait is controlled by the server; when it expires and session retention is allowed, the command keeps running and the response carries its output, session_id and cursor for exec_session. Use workdir to run the command in a remote directory; the command fails when switching to that directory fails. APPROVAL_REQUIRED directs you to exec_approved. Large outputs keep the head and the tail; redirect output to a remote file when complete logs are required. For persistent remote tasks use nohup or tmux with redirected I/O."
-    )]
+    #[tool(description = "Execute a non-interactive remote command.")]
     async fn exec(
         &self,
         Parameters(a): Parameters<ExecArgs>,
@@ -287,9 +283,7 @@ impl RemoteMcp {
     ) -> CallToolResult {
         self.call_with_progress("exec", a, Some(ctx)).await
     }
-    #[tool(
-        description = "Execute a protected command after the desktop user approves this exact request once. Same arguments as exec; approval is bound to the server, command and working directory and is never reusable."
-    )]
+    #[tool(description = "Execute a remote command with user approval.")]
     async fn exec_approved(
         &self,
         Parameters(a): Parameters<ExecArgs>,
@@ -300,17 +294,13 @@ impl RemoteMcp {
         op.approval_request = true;
         self.call_operation(op, Some(ctx)).await
     }
-    #[tool(
-        description = "Open, list, read or close SSH TCP forwarding from app-host loopback to server loopback."
-    )]
+    #[tool(description = "Forward remote ports to the app host.")]
     async fn port_forward(&self, Parameters(a): Parameters<PortForwardArgs>) -> CallToolResult {
         let op: Operation = a.into();
         let kind = op.kind.clone();
         self.call(&kind, op).await
     }
-    #[tool(
-        description = "List, read or close temporary SSH execution sessions. Read returns output after cursor plus the cursor to continue from; set wait_secs to wait for new output. Output is a single merged stream; skipped bytes are reported when buffered output was already evicted. Every read reports the final state, including [Exited 0] and [Terminated by SIGTERM], so an empty page still tells you how the command ended. Close releases the SSH execution session and its buffers but leaves the remote process alone, so the command may still be running."
-    )]
+    #[tool(description = "Manage command execution sessions.")]
     async fn exec_session(
         &self,
         Parameters(a): Parameters<ExecSessionArgs>,
@@ -318,9 +308,7 @@ impl RemoteMcp {
     ) -> CallToolResult {
         self.call_with_progress("exec_session", a, Some(ctx)).await
     }
-    #[tool(
-        description = "Upload one or more files or recursive directories from the app host. Use items for every request; a single file returns transfer_id, a batch or directory returns group_id."
-    )]
+    #[tool(description = "Upload files or directories to a server.")]
     async fn upload_file(&self, Parameters(a): Parameters<TransferRequest>) -> CallToolResult {
         let op = Operation {
             kind: "upload_file".into(),
@@ -339,9 +327,7 @@ impl RemoteMcp {
             .await,
         )
     }
-    #[tool(
-        description = "Download one or more files or recursive directories to the app host. Use items for every request; a single file returns transfer_id, a batch or directory returns group_id."
-    )]
+    #[tool(description = "Download files or directories to the app host.")]
     async fn download_file(&self, Parameters(a): Parameters<TransferRequest>) -> CallToolResult {
         let op = Operation {
             kind: "download_file".into(),
@@ -360,9 +346,7 @@ impl RemoteMcp {
             .await,
         )
     }
-    #[tool(
-        description = "List, read, pause, resume or cancel transfers. Single-transfer reads support version and wait_secs. Resume also retries failed tasks."
-    )]
+    #[tool(description = "Manage existing file transfer tasks.")]
     async fn transfer(
         &self,
         Parameters(a): Parameters<TransferArgs>,
@@ -370,45 +354,31 @@ impl RemoteMcp {
     ) -> CallToolResult {
         self.call_with_progress("transfer", a, Some(ctx)).await
     }
-    #[tool(
-        description = "Read UTF-8 text, at most 2000 lines/50 KiB. Follow the offset in the continuation notice."
-    )]
+    #[tool(description = "Read a remote text file.")]
     async fn read_file(&self, Parameters(a): Parameters<ReadArgs>) -> CallToolResult {
         self.call("read_file", a).await
     }
-    #[tool(
-        description = "List directory names, types and file sizes. Follow the offset in the continuation notice."
-    )]
+    #[tool(description = "List remote directory contents.")]
     async fn list_files(&self, Parameters(a): Parameters<ListArgs>) -> CallToolResult {
         self.call("list_files", a).await
     }
-    #[tool(
-        description = "Read resolved path metadata via SFTP. Modification time is in Unix seconds."
-    )]
+    #[tool(description = "Get remote file or directory metadata.")]
     async fn stat_file(&self, Parameters(a): Parameters<PathArgs>) -> CallToolResult {
         self.call("stat_file", a).await
     }
-    #[tool(
-        description = "Write UTF-8 text. create refuses existing targets; create_parents defaults false."
-    )]
+    #[tool(description = "Create or overwrite a remote text file.")]
     async fn write_file(&self, Parameters(a): Parameters<WriteArgs>) -> CallToolResult {
         self.call("write_file", a).await
     }
-    #[tool(
-        description = "Apply non-overlapping replacements atomically. Each old_text must match uniquely. Returns a bounded diff."
-    )]
+    #[tool(description = "Edit a remote file by exact text replacement.")]
     async fn edit_file(&self, Parameters(a): Parameters<EditArgs>) -> CallToolResult {
         self.call("edit_file", a).await
     }
-    #[tool(
-        description = "Delete an exact path without following symlinks. Inspect partial or unknown outcomes before retrying."
-    )]
+    #[tool(description = "Remove a remote file or directory.")]
     async fn remove_path(&self, Parameters(a): Parameters<RemoveArgs>) -> CallToolResult {
         self.call("remove_path", a).await
     }
-    #[tool(
-        description = "Manage SSH PTYs: list/open/read/write/close. Read waits for output when wait_secs is set and returns text with a byte cursor."
-    )]
+    #[tool(description = "Manage interactive remote shell sessions.")]
     async fn terminal(&self, Parameters(a): Parameters<TerminalArgs>) -> CallToolResult {
         match a.operation() {
             Some(op) => {
@@ -525,10 +495,7 @@ impl ServerHandler for RemoteMcp {
         let mut info = Implementation::from_build_env();
         info.name = MCP_SERVER_NAME.into();
         info.title = Some(MCP_SERVER_TITLE.into());
-        info.description = Some(
-            "Remote SSH commands, protected-command approval, file editing and persistent terminals over MCP."
-                .into(),
-        );
+        info.description = Some("Remote server management over SSH.".into());
         info.version = env!("CARGO_PKG_VERSION").into();
         ServerConfig::new(
             ServerCapabilities::builder()
@@ -537,7 +504,16 @@ impl ServerHandler for RemoteMcp {
                 .build(),
         )
         .with_server_info(info)
-        .with_instructions("Use exec for remote commands and exec_session to continue reading unfinished executions. Specify workdir to run a command in a remote directory instead of chaining cd. Commands run non-interactively: stdin is closed after submission, so use the terminal tool for interactive sessions. Command output combines stdout and stderr; use the returned cursor to read subsequent output. Large outputs may be truncated to the head and the tail, so redirect output to a remote file when complete logs are required. Use list_servers for IDs; local paths belong to the app host. Follow continuation notices for paginated results. Use exec_approved with identical arguments when approval is required. For persistent tasks use nohup or tmux with redirected I/O and track the process PID or session name. Closing an execution session releases SSH resources but does not guarantee remote process termination. Inspect remote state before retrying commands with unknown outcomes.")
+        .with_instructions(
+            "Use list_servers to discover servers and reuse returned IDs. \
+             Use server_info when capabilities or limits are needed. \
+             Remote file paths must be absolute and within the allowed file root. \
+             Local paths refer to the app host. \
+             Use exec_session to continue unfinished commands and transfer to track file transfers. \
+             Follow returned cursors, offsets, and continuation notices. \
+             Use exec_approved with identical arguments when approval is required. \
+             Inspect remote state before retrying operations with unknown outcomes.",
+        )
     }
 }
 async fn authorize(

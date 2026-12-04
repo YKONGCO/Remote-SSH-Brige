@@ -35,32 +35,33 @@ macro_rules! args {
 }
 
 args!(PathArgs {
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 });
 args!(ReadArgs {
 
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1), description = "Starting line, 1-based.")]
     offset: Option<u64>,
 
-    #[schemars(range(min = 1, max = 2000))]
+    #[schemars(range(min = 1, max = 2000), description = "Maximum number of lines.")]
     limit: Option<u64>,
 });
 args!(ListArgs {
 
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
+    #[schemars(description = "Entry offset, 0-based.")]
     offset: Option<u64>,
 
-    #[schemars(range(min = 1, max = 1000))]
+    #[schemars(range(min = 1, max = 1000), description = "Maximum number of entries.")]
     limit: Option<u64>,
 });
 args!(WriteArgs {
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
     content: String,
@@ -70,7 +71,7 @@ args!(WriteArgs {
     create_parents: Option<bool>,
 });
 args!(EditArgs {
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
     #[schemars(length(min = 1, max = 100))]
@@ -80,15 +81,12 @@ args!(ExecArgs {
     #[schemars(length(min = 1, max = 16384))]
     command: String,
 
-    #[schemars(
-        length(min = 1, max = 8192),
-        description = "Optional remote working directory; the command fails when switching to it fails."
-    )]
+    #[schemars(length(min = 1, max = 8192))]
     workdir: Option<String>,
 });
 args!(RemoveArgs {
 
-    #[schemars(length(min = 1, max = 8192))]
+    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
     recursive: Option<bool>,
@@ -126,36 +124,61 @@ pub enum TransferArgs {
     Read {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Single transfer ID; exclusive with group_id."
+        )]
         transfer_id: Option<String>,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Transfer group ID; exclusive with transfer_id."
+        )]
         group_id: Option<String>,
+        #[schemars(description = "Last observed transfer version.")]
         version: Option<u64>,
-        #[schemars(range(max = 30))]
+        #[schemars(range(max = 30), description = "Maximum wait time in seconds.")]
         wait_secs: Option<u64>,
     },
     Cancel {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Single transfer ID; exclusive with group_id."
+        )]
         transfer_id: Option<String>,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Transfer group ID; exclusive with transfer_id."
+        )]
         group_id: Option<String>,
     },
     Pause {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Single transfer ID; exclusive with group_id."
+        )]
         transfer_id: Option<String>,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Transfer group ID; exclusive with transfer_id."
+        )]
         group_id: Option<String>,
     },
     Resume {
         #[schemars(length(min = 1, max = 128))]
         server_id: String,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Single transfer ID; exclusive with group_id."
+        )]
         transfer_id: Option<String>,
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(
+            length(min = 1, max = 128),
+            description = "Transfer group ID; exclusive with transfer_id."
+        )]
         group_id: Option<String>,
     },
 }
@@ -230,10 +253,10 @@ pub enum ExecSessionArgs {
         #[schemars(length(min = 1, max = 128))]
         session_id: String,
 
-        #[schemars(range(min = 0))]
+        #[schemars(range(min = 0), description = "Output byte cursor.")]
         cursor: Option<u64>,
 
-        #[schemars(range(max = 30))]
+        #[schemars(range(max = 30), description = "Maximum wait time in seconds.")]
         wait_secs: Option<u64>,
     },
 
@@ -296,9 +319,10 @@ pub enum TerminalArgs {
         #[schemars(length(min = 1, max = 128))]
         session_id: String,
 
+        #[schemars(description = "Output byte cursor.")]
         cursor: Option<u64>,
 
-        #[schemars(range(max = 30))]
+        #[schemars(range(max = 30), description = "Maximum wait time in seconds.")]
         wait_secs: Option<u64>,
     },
     Write {
@@ -307,6 +331,7 @@ pub enum TerminalArgs {
         #[schemars(length(min = 1, max = 128))]
         session_id: String,
 
+        #[schemars(description = "Raw input; include a newline to submit commands.")]
         content: String,
     },
     Close {
@@ -373,8 +398,10 @@ pub enum PortForwardArgs {
     Open {
         server_id: String,
 
+        #[schemars(description = "Use 0 to allocate a port automatically.")]
         local_port: Option<u16>,
 
+        #[schemars(description = "Remote loopback address: 127.0.0.1 or ::1.")]
         remote_host: Option<String>,
         #[schemars(range(min = 1, max = 65535))]
         remote_port: u16,
