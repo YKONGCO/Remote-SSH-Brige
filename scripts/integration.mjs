@@ -688,11 +688,12 @@ try {
   );
   const tools = await mcp.listTools();
   check(
-    "MCP exposes 16 focused tools",
+    "MCP exposes 17 focused tools",
     JSON.stringify(tools.tools.map((t) => t.name).sort()) ===
       JSON.stringify(
         [
           "list_servers",
+          "server_notes",
           "server_info",
           "exec",
           "exec_approved",
