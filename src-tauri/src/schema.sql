@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS servers (
     mcp_enabled INTEGER NOT NULL DEFAULT 1 CHECK(mcp_enabled IN (0,1)),
     mcp_permissions_json TEXT,
     login_path TEXT, login_path_synced_at TEXT,
+    notes TEXT NOT NULL DEFAULT '', notes_updated_at TEXT,
     jump_server_id TEXT REFERENCES servers(id) ON DELETE RESTRICT
 );
 CREATE TABLE IF NOT EXISTS audit_entries (

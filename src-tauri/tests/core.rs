@@ -1199,7 +1199,7 @@ fn json_workspaces_are_rejected_without_creating_a_database_or_changing_files() 
 
 #[test]
 fn unsupported_database_versions_are_rejected_without_modifying_the_database() {
-    for version in [1, 9] {
+    for version in [1, 10] {
         let dir = workspace();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("remote-desk.sqlite3");
@@ -1826,8 +1826,9 @@ fn sqlite_v8_migrates_business_ids_and_preserves_transfer_resume_state() {
     let version: i64 = read
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert!(dir.join("remote-desk.sqlite3.pre-v8.bak").exists());
+    assert!(dir.join("remote-desk.sqlite3.pre-v9.bak").exists());
 
     let audit: (String, String) = read
         .query_row(
@@ -1934,4 +1935,143 @@ fn a_failed_id_migration_can_be_retried_without_changing_the_database() {
         .all(|server| remote_ssh_brige_lib::id::is_short_id(&server.id)));
     drop(state);
     cleanup(dir);
+}
+
+#[test]
+fn sqlite_v8_gains_notes_columns_and_keeps_existing_servers() {
+    use remote_ssh_brige_lib::database::DATABASE_FILE;
+    let dir = workspace();
+    std::fs::create_dir_all(&dir).unwrap();
+    let connection = rusqlite::Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    let schema = include_str!("../src/schema.sql")
+        .replace("\r\n", "\n")
+        .replace(
+            "\n    notes TEXT NOT NULL DEFAULT '', notes_updated_at TEXT,",
+            "",
+        );
+    connection.execute_batch(&schema).unwrap();
+    connection
+        .execute(
+            "INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled)
+             VALUES('legacy','Legacy','127.0.0.1',22,'root','agent','','','g','blue',1,0,0,0,'/',1)",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 8).unwrap();
+    drop(connection);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    let loaded = state.server("legacy").unwrap();
+    assert_eq!(loaded.notes, "");
+    assert!(loaded.notes_updated_at.is_none());
+    let reader = rusqlite::Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    let version: i64 = reader
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 9);
+    drop(reader);
+    assert!(dir.join("remote-desk.sqlite3.pre-v9.bak").exists());
+
+    let updated = state
+        .update_server_notes("legacy", "GPU 0: training".into())
+        .unwrap();
+    assert_eq!(updated.notes, "GPU 0: training");
+    assert!(updated.notes_updated_at.is_some());
+    drop(state);
+
+    let state = AppState::open(dir.clone()).unwrap();
+    assert_eq!(state.server("legacy").unwrap().notes, "GPU 0: training");
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn server_notes_are_validated_idempotent_and_isolated_from_connections() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let saved = state.save_server(server(), None).unwrap();
+    let route = state.route(&saved.id).unwrap();
+
+    let notes = "中".repeat(500);
+    let first = state.update_server_notes(&saved.id, notes.clone()).unwrap();
+    assert_eq!(first.notes.chars().count(), 500);
+    let stamp = first.notes_updated_at.clone().unwrap();
+    let unchanged = state.update_server_notes(&saved.id, notes).unwrap();
+    assert_eq!(unchanged.notes_updated_at, Some(stamp));
+    assert!(route.is_current());
+
+    assert!(state
+        .update_server_notes(&saved.id, "x".repeat(501))
+        .is_err());
+    assert!(state
+        .update_server_notes(&saved.id, "bad\0notes".into())
+        .is_err());
+    assert_eq!(state.server(&saved.id).unwrap().notes.chars().count(), 500);
+
+    let mut disabled = saved.clone();
+    disabled.enabled = false;
+    state.save_server(disabled, None).unwrap();
+    assert!(state
+        .mcp_update_server_notes(&saved.id, "mcp write".into())
+        .is_err());
+    assert!(state
+        .update_server_notes(&saved.id, "desktop write".into())
+        .is_ok());
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn saving_a_server_preserves_latest_notes_unless_explicitly_edited() {
+    let dir = workspace();
+    let state = AppState::open(dir.clone()).unwrap();
+    let saved = state.save_server(server(), None).unwrap();
+    let ai_notes = state
+        .update_server_notes(&saved.id, "AI notes".into())
+        .unwrap();
+
+    let mut stale = saved.clone();
+    stale.notes = "old editor notes".into();
+    let preserved = state
+        .save_server_with_notes(stale, None, None, None)
+        .unwrap();
+    assert_eq!(preserved.notes, "AI notes");
+    assert_eq!(preserved.notes_updated_at, ai_notes.notes_updated_at);
+
+    let stale_editor = saved.clone();
+    assert!(state
+        .save_server_with_notes(stale_editor, None, None, Some("manual".into()))
+        .is_err());
+
+    let fresh = state.server(&saved.id).unwrap();
+    let manual = state
+        .save_server_with_notes(fresh.clone(), None, None, Some("manual".into()))
+        .unwrap();
+    assert_eq!(manual.notes, "manual");
+    assert_ne!(manual.notes_updated_at, ai_notes.notes_updated_at);
+
+    let mut moved = manual;
+    moved.host = "10.0.0.9".into();
+    let cleared = state
+        .save_server_with_notes(moved, None, None, None)
+        .unwrap();
+    assert_eq!(cleared.notes, "");
+    assert!(cleared.notes_updated_at.is_none());
+    drop(state);
+    cleanup(dir);
+}
+
+#[test]
+fn notes_do_not_change_the_configuration_used_for_approvals() {
+    let mut first = server();
+    first.notes = "one".into();
+    first.notes_updated_at = Some("2026-12-11T10:00:00Z".into());
+    let mut second = first.clone();
+    second.notes = "two".into();
+    second.notes_updated_at = Some("2026-12-11T11:00:00Z".into());
+    assert_eq!(
+        serde_json::to_value(first.without_notes()).unwrap(),
+        serde_json::to_value(second.without_notes()).unwrap()
+    );
+    assert!(!serde_json::to_value(&first).unwrap()["notes"].is_null());
 }

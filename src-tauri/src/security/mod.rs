@@ -185,7 +185,7 @@ impl ApprovalQueue {
             "INVALID_ARGUMENT: approval_timeout_secs must be 1-120"
         );
         let timeout = Duration::from_secs(timeout_secs);
-        let server_sha256 = sha256_hex(&serde_json::to_vec(server)?);
+        let server_sha256 = sha256_hex(&serde_json::to_vec(&server.without_notes())?);
         let digest = sha256_hex(
             format!(
                 "{}\0{}\0{}\0{}\0{}\0{}",

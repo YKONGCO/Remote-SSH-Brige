@@ -458,7 +458,10 @@ export function Settings({
       </button>
     );
   }
-  function advancedToggle(name: "terminal" | "port_forward", label: string) {
+  function advancedToggle(
+    name: "terminal" | "port_forward" | "server_notes",
+    label: string,
+  ) {
     const tools = {
       ...defaultAdvancedMcpTools,
       ...runtime?.advanced_mcp_tools,
@@ -584,6 +587,12 @@ export function Settings({
             description="允许 Agent 创建和管理端口转发。"
           >
             {advancedToggle("port_forward", "端口转发")}
+          </Row>
+          <Row
+            title="服务器备注"
+            description="向 Agent 注入 server_notes 写入工具，由其更新服务器备注。"
+          >
+            {advancedToggle("server_notes", "服务器备注")}
           </Row>
           <Row
             title="默认命令等待时间"

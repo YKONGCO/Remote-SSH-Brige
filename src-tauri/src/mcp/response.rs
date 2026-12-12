@@ -126,6 +126,7 @@ pub fn success(op: &Operation, value: &Value) -> CallToolResult {
             status
         }
         "list_servers" | "server_info" => value.clone(),
+        "server_notes" => select(value, &["updated_at"]),
         _ => return text("OK"),
     };
     text(compact.to_string())
@@ -583,6 +584,18 @@ mod tests {
             .iter()
             .map(|block| block.as_text().unwrap().text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn server_notes_returns_only_the_update_timestamp() {
+        let result = present(
+            "server_notes",
+            json!({"updated_at":"2026-12-11T10:35:00Z","notes":"SECRET BODY"}),
+        );
+        assert_eq!(
+            blocks(&result),
+            [r#"{"updated_at":"2026-12-11T10:35:00Z"}"#]
+        );
     }
 
     #[test]

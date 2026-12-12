@@ -5320,3 +5320,57 @@ button.settings-update-note {
 .sidebar-bottom .nav-item.active {
   font-weight: var(--weight-body);
 }
+.server-notes-editor {
+  margin-top: 12px;
+}
+.server-notes-header,
+.server-notes-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+.server-notes-header {
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: calc(500 - var(--weight-adjustment, 0));
+}
+.server-notes-header time {
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 400;
+}
+.server-notes-input {
+  min-height: 76px;
+  resize: vertical;
+  line-height: 1.6;
+  font-size: 12px;
+}
+.server-notes-footer {
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+.server-notes-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.server-notes-count.over-limit {
+  color: var(--danger-text);
+}
+.server-title button.server-notes-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--text-3);
+  background: var(--surface-1);
+}
+.server-title button.server-notes-badge:hover {
+  color: var(--text);
+  background: var(--row-hover);
+}

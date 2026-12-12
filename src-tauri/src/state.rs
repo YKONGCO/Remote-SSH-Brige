@@ -244,7 +244,25 @@ impl AppState {
         secret: Option<String>,
         login_path_update: Option<LoginPathUpdate>,
     ) -> Result<Server> {
-        crate::config::save_with_login_path(self, server, secret, login_path_update)
+        crate::config::save_with_login_path(self, server, secret, login_path_update, None)
+    }
+
+    pub fn save_server_with_notes(
+        &self,
+        server: Server,
+        secret: Option<String>,
+        login_path_update: Option<LoginPathUpdate>,
+        notes_update: Option<String>,
+    ) -> Result<Server> {
+        crate::config::save_with_login_path(self, server, secret, login_path_update, notes_update)
+    }
+
+    pub fn update_server_notes(&self, id: &str, notes: String) -> Result<Server> {
+        crate::config::update_notes(self, id, notes)
+    }
+
+    pub fn mcp_update_server_notes(&self, id: &str, notes: String) -> Result<Server> {
+        crate::config::update_notes_for_mcp(self, id, notes)
     }
 
     pub fn sync_login_path(&self, id: &str) -> Result<Server> {

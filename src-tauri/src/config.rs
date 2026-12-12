@@ -1,11 +1,68 @@
 use crate::{
-    model::{LoginPathUpdate, Server, MCP_OPERATIONS},
+    model::{LoginPathUpdate, Server, MAX_SERVER_NOTES_CHARS, MCP_OPERATIONS},
     state::AppState,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 pub(crate) const CREDENTIAL_SERVICE: &str = "dev.remotedesk.ssh";
+
+fn validate_notes(notes: &str) -> Result<()> {
+    anyhow::ensure!(
+        notes.chars().count() <= MAX_SERVER_NOTES_CHARS,
+        "Server notes must be at most {MAX_SERVER_NOTES_CHARS} characters"
+    );
+    anyhow::ensure!(!notes.contains('\0'), "Server notes must not contain NUL");
+    Ok(())
+}
+
+pub fn update_notes(state: &AppState, id: &str, notes: String) -> Result<Server> {
+    update_notes_inner(state, id, notes, false)
+}
+
+pub fn update_notes_for_mcp(state: &AppState, id: &str, notes: String) -> Result<Server> {
+    update_notes_inner(state, id, notes, true)
+}
+
+fn update_notes_inner(
+    state: &AppState,
+    id: &str,
+    notes: String,
+    mcp_access: bool,
+) -> Result<Server> {
+    validate_notes(&notes)?;
+    let mut config = state.config.lock().unwrap();
+    let live = config
+        .servers
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or_else(|| {
+            crate::error::error_with_details(
+                "SERVER_NOT_FOUND",
+                "Server not found; use a server_id from list_servers",
+                json!({"field":"server_id","server_id":id}),
+            )
+        })?;
+    if mcp_access {
+        anyhow::ensure!(live.enabled, "SERVER_DISABLED: Server is disabled");
+        anyhow::ensure!(
+            live.mcp_enabled,
+            "PERMISSION_DENIED: Server is unavailable to MCP"
+        );
+    }
+    if live.notes == notes {
+        return Ok(live.clone());
+    }
+    let updated_at = (!notes.is_empty()).then(|| chrono::Utc::now().to_rfc3339());
+    state.database.lock().unwrap().update_server_notes(
+        id,
+        &notes,
+        updated_at.as_deref().unwrap_or(""),
+    )?;
+    live.notes = notes;
+    live.notes_updated_at = updated_at;
+    Ok(live.clone())
+}
 
 pub fn server(state: &AppState, id: &str) -> Result<Server> {
     state
@@ -88,7 +145,7 @@ pub fn route_impact(state: &AppState, server_id: &str) -> Value {
 }
 
 pub fn save(state: &AppState, server: Server, secret: Option<String>) -> Result<Server> {
-    save_with_login_path(state, server, secret, None)
+    save_with_login_path(state, server, secret, None, None)
 }
 
 pub fn save_with_login_path(
@@ -96,7 +153,11 @@ pub fn save_with_login_path(
     mut server: Server,
     secret: Option<String>,
     login_path_update: Option<LoginPathUpdate>,
+    notes_update: Option<String>,
 ) -> Result<Server> {
+    if let Some(notes) = &notes_update {
+        validate_notes(notes)?;
+    }
     if let Some(path) = login_path_update
         .as_ref()
         .and_then(|update| update.value.as_ref())
@@ -186,6 +247,40 @@ pub fn save_with_login_path(
         server.login_path = update.value;
         server.login_path_synced_at = None;
     }
+    let notes_update = if identity_changed && notes_update.is_none() {
+        Some(String::new())
+    } else {
+        notes_update
+    };
+    let (notes, notes_updated_at) = match notes_update {
+        Some(notes) => {
+            let has_notes = !notes.is_empty();
+            if let Some(old) = &previous {
+                anyhow::ensure!(
+                    old.notes_updated_at == server.notes_updated_at,
+                    "NOTES_CONFLICT: Server notes changed since the editor was opened; reload and retry"
+                );
+                if old.notes == notes {
+                    (notes, old.notes_updated_at.clone())
+                } else {
+                    (notes, has_notes.then(|| chrono::Utc::now().to_rfc3339()))
+                }
+            } else {
+                (notes, has_notes.then(|| chrono::Utc::now().to_rfc3339()))
+            }
+        }
+        None => (
+            previous
+                .as_ref()
+                .map(|old| old.notes.clone())
+                .unwrap_or_default(),
+            previous
+                .as_ref()
+                .and_then(|old| old.notes_updated_at.clone()),
+        ),
+    };
+    server.notes = notes;
+    server.notes_updated_at = notes_updated_at;
     let mut next = config.clone();
     if let Some(s) = next.servers.iter_mut().find(|s| s.id == server.id) {
         *s = server.clone();
@@ -304,7 +399,8 @@ pub fn store_login_path(state: &AppState, expected: &Server, path: String) -> Re
         .find(|s| s.id == expected.id)
         .context("Server was removed during PATH synchronization")?;
     anyhow::ensure!(
-        serde_json::to_value(&*live)? == serde_json::to_value(expected)?,
+        serde_json::to_value(live.without_notes())?
+            == serde_json::to_value(expected.without_notes())?,
         "Server configuration changed during PATH synchronization; retry"
     );
     let mut updated = live.clone();

@@ -10,6 +10,7 @@ import { EnvironmentGroup } from "./EnvironmentGroup";
 import { Checkbox } from "./ui/checkbox";
 import { ModalFrame, DialogTitle } from "./ModalFrame";
 import { Input } from "./ui/input";
+import { Textarea } from "./ui/textarea";
 import { Button } from "./ui/button";
 import { useEffect, useState } from "react";
 import {
@@ -22,7 +23,11 @@ import {
   Trash2,
   RefreshCw,
 } from "lucide-react";
-import type { Server, LoginPathUpdate } from "../types";
+import {
+  MAX_SERVER_NOTES_CHARS,
+  type Server,
+  type LoginPathUpdate,
+} from "../types";
 import { canUseAsJump, formatJumpPath, resolveJumpPath } from "../jump";
 import {
   permissionGroups,
@@ -65,6 +70,7 @@ export function ServerModal({
     s: Server,
     secret: string,
     loginPathUpdate?: LoginPathUpdate,
+    notesUpdate?: string,
   ) => Promise<void>;
 }) {
   const [server, setServer] = useState(initial),
@@ -124,6 +130,10 @@ export function ServerModal({
       server.port !== initial.port ||
       server.username !== initial.username ||
       (server.jump_server_id ?? null) !== (initial.jump_server_id ?? null));
+  const notes = server.notes ?? "";
+  const noteChars = Array.from(notes).length;
+  const notesChanged = notes !== (initial.notes ?? "");
+  const notesTooLong = noteChars > MAX_SERVER_NOTES_CHARS;
   const mcpEnabled = server.mcp_enabled !== false;
   const connectionChanged =
     identityChanged ||
@@ -175,6 +185,10 @@ export function ServerModal({
         onSubmit={async (e) => {
           e.preventDefault();
           if (busy) return;
+          if (notesTooLong) {
+            setError(`备注最多 ${MAX_SERVER_NOTES_CHARS} 字符`);
+            return;
+          }
           setSaving(true);
           setError("");
           try {
@@ -185,6 +199,11 @@ export function ServerModal({
               ),
               secret,
               pathChanged ? { value: loginPath } : undefined,
+              notesChanged || identityChanged
+                ? notesChanged
+                  ? notes
+                  : ""
+                : undefined,
             );
             onClose();
           } catch (e) {
@@ -280,6 +299,46 @@ export function ServerModal({
                 </SelectContent>
               </Select>
             </label>
+          </div>
+          <div className="server-notes-editor">
+            <div className="server-notes-header">
+              <label htmlFor="server-notes">备注</label>
+              {server.notes_updated_at && (
+                <time
+                  dateTime={server.notes_updated_at}
+                  title={new Date(server.notes_updated_at).toLocaleString()}
+                >
+                  更新于 {new Date(server.notes_updated_at).toLocaleString()}
+                </time>
+              )}
+            </div>
+            <Textarea
+              id="server-notes"
+              aria-label="服务器备注"
+              className="server-notes-input"
+              rows={4}
+              spellCheck={false}
+              placeholder="记录后台任务、PID、端口、日志路径等；仅作为上下文，不会被执行。"
+              value={notes}
+              onChange={(e) => set("notes", e.target.value)}
+            />
+            <div className="server-notes-footer">
+              {notesChanged && (
+                <span className="field-help">备注已修改，保存后生效</span>
+              )}
+              {identityChanged && !notesChanged && notes && (
+                <span className="field-help">连接信息变更后旧备注将被清空</span>
+              )}
+              <span
+                className={
+                  notesTooLong
+                    ? "server-notes-count over-limit"
+                    : "server-notes-count"
+                }
+              >
+                {noteChars}/{MAX_SERVER_NOTES_CHARS}
+              </span>
+            </div>
           </div>
           <div className="section-label">
             <ServerIcon size={14} />
@@ -648,7 +707,11 @@ export function ServerModal({
               ))}
             </div>
           </section>
-          {error && <div className="error-inline">{error}</div>}
+          {error && (
+            <div role="alert" className="error-inline">
+              {error}
+            </div>
+          )}
         </div>
         <div className="modal-foot">
           <Button

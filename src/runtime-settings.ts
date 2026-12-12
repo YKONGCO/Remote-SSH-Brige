@@ -1,6 +1,6 @@
 export const MAX_TRANSFER_MIB = 8_589_934_591;
 export const RUNTIME_SETTINGS_CHANGED = "runtime-settings-changed";
-export const SETTINGS_VERSION = 6;
+export const SETTINGS_VERSION = 7;
 export interface CommandPolicy {
   protected_commands: string[];
   exec_disabled: boolean;
@@ -65,10 +65,12 @@ export function effectiveCommandPolicy(
 export interface AdvancedMcpTools {
   terminal: boolean;
   port_forward: boolean;
+  server_notes: boolean;
 }
 export const defaultAdvancedMcpTools: AdvancedMcpTools = {
   terminal: false,
   port_forward: true,
+  server_notes: true,
 };
 export type McpTokenRotation = "on_app_start" | "manual";
 export interface RuntimeSettings {

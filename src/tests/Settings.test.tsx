@@ -281,6 +281,30 @@ test("advanced shell toggle is removed and advanced MCP tools stay independent",
   expect(saved.advanced_mcp_tools).toEqual({
     terminal: true,
     port_forward: true,
+    server_notes: true,
+  });
+});
+
+test("server notes MCP tool can be switched off without changing other advanced tools", async () => {
+  vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
+  render(<Settings />);
+  await act(async () => {});
+  vi.mocked(api).mockImplementation(
+    async (_command, args) => args?.settings as never,
+  );
+  screen.getByText("高级设置").closest("details")!.open = true;
+  const notes = screen.getByRole("switch", { name: "服务器备注" });
+  expect(notes.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(notes);
+  await waitFor(() => expect(notes.getAttribute("aria-checked")).toBe("false"));
+  const saved = vi
+    .mocked(api)
+    .mock.calls.filter(([command]) => command === "save_runtime_settings")
+    .at(-1)![1]!.settings as import("../runtime-settings").RuntimeSettings;
+  expect(saved.advanced_mcp_tools).toEqual({
+    terminal: false,
+    port_forward: true,
+    server_notes: false,
   });
 });
 
@@ -408,6 +432,7 @@ test("command execution can be disabled without touching advanced shell permissi
   expect(saved.advanced_mcp_tools).toEqual({
     terminal: false,
     port_forward: true,
+    server_notes: true,
   });
 });
 

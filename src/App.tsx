@@ -61,6 +61,7 @@ import {
   Download,
   LoaderCircle,
   Network,
+  StickyNote,
 } from "lucide-react";
 import { api, desktop, operate } from "./api";
 import { newServer, labels, isExecSession } from "./types";
@@ -573,6 +574,7 @@ export default function App() {
     s: Server,
     secret = "",
     loginPathUpdate?: LoginPathUpdate,
+    notesUpdate?: string,
   ) => {
     const old = data.servers.find((server) => server.id === s.id);
     const connectionChanged =
@@ -615,6 +617,7 @@ export default function App() {
       server: s,
       secret: secret || null,
       loginPathUpdate,
+      notesUpdate,
     });
     await refresh();
 
@@ -918,6 +921,17 @@ export default function App() {
                       <div className="server-identity">
                         <div className="server-title">
                           <button onClick={() => setModal(s)}>{s.name}</button>
+                          {!!s.notes && (
+                            <button
+                              type="button"
+                              className="server-notes-badge"
+                              title={s.notes}
+                              aria-label={`查看备注 ${s.name}`}
+                              onClick={() => setModal(s)}
+                            >
+                              <StickyNote size={12} />
+                            </button>
+                          )}
                           <Badge
                             variant="secondary"
                             className="env-tag font-normal"

@@ -1,5 +1,11 @@
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ServerModal } from "../components/ServerModal";
 import { newServer } from "../types";
@@ -49,6 +55,79 @@ const mount = (permissions: string[] = [], onOpenSettings?: () => void) => {
   return save;
 };
 const box = (name: string) => screen.getByRole("checkbox", { name });
+
+test("server notes are editable, counted by Unicode characters and submitted only when changed", async () => {
+  const user = userEvent.setup();
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(
+    <ServerModal
+      initial={{
+        ...initial,
+        notes: "old",
+        notes_updated_at: "2026-12-11T10:00:00Z",
+      }}
+      onClose={vi.fn()}
+      onSave={save}
+    />,
+  );
+  const field = screen.getByRole("textbox", {
+    name: "服务器备注",
+  }) as HTMLTextAreaElement;
+  expect(field.value).toBe("old");
+  expect(field.rows).toBe(4);
+  expect(screen.getByText("3/500")).toBeTruthy();
+  const notes = document.querySelector(".server-notes-editor")!;
+  expect(
+    notes.querySelector('time[datetime="2026-12-11T10:00:00Z"]'),
+  ).toBeTruthy();
+  const connection = screen.getByText("连接方式").closest(".section-label")!;
+  expect(
+    notes.compareDocumentPosition(connection) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "保存服务器" }));
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  expect(save.mock.calls[0][3]).toBeUndefined();
+
+  await user.clear(field);
+  await user.type(field, "🚀GPU");
+  expect(screen.getByText("4/500")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "保存服务器" }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+  expect(save.mock.calls[1][3]).toBe("🚀GPU");
+});
+
+test("changing server identity clears untouched notes", async () => {
+  const user = userEvent.setup();
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(
+    <ServerModal
+      initial={{ ...initial, notes: "stale PID" }}
+      onClose={vi.fn()}
+      onSave={save}
+    />,
+  );
+  await user.type(screen.getByRole("textbox", { name: "主机地址" }), "1");
+  await user.click(screen.getByRole("button", { name: "保存服务器" }));
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  expect(save.mock.calls[0][3]).toBe("");
+});
+
+test("notes beyond 500 characters are rejected before saving", async () => {
+  const user = userEvent.setup();
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<ServerModal initial={initial} onClose={vi.fn()} onSave={save} />);
+  fireEvent.change(screen.getByRole("textbox", { name: "服务器备注" }), {
+    target: { value: "x".repeat(501) },
+  });
+  expect(screen.getByText("501/500")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "保存服务器" }));
+  expect(save).not.toHaveBeenCalled();
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "备注最多 500 字符",
+  );
+});
 
 test("PATH follows MCP permissions and synchronization refreshes rows without marking them as manual edits", async () => {
   const user = userEvent.setup();

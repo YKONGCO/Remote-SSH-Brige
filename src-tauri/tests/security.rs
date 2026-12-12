@@ -198,17 +198,20 @@ fn old_settings_migrate_without_silently_loosening_command_limits() {
 }
 
 #[test]
-fn advanced_mcp_tools_default_to_port_forward_only() {
+fn advanced_mcp_tools_default_to_port_forward_and_notes() {
     let tools = remote_ssh_brige_lib::model::AdvancedMcpTools::default();
     assert!(!tools.enabled("terminal"));
     assert!(tools.enabled("port_forward"));
+    assert!(tools.enabled("server_notes"));
     assert!(tools.enabled("exec"));
     let custom = remote_ssh_brige_lib::model::AdvancedMcpTools {
         terminal: true,
         port_forward: false,
+        server_notes: false,
     };
     assert!(custom.enabled("terminal"));
     assert!(!custom.enabled("port_forward"));
+    assert!(!custom.enabled("server_notes"));
 }
 
 #[test]
@@ -237,7 +240,8 @@ fn version_four_settings_keep_their_execution_preferences() {
     let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
     assert_eq!(settings.command_wait_secs, 45);
     assert!(settings.retain_exec_session);
-    assert_eq!(settings.settings_version, 6);
+    assert!(settings.advanced_mcp_tools.server_notes);
+    assert_eq!(settings.settings_version, 7);
 }
 
 #[test]

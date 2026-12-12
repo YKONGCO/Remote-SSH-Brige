@@ -35,6 +35,10 @@ pub fn capture(op: &Operation) -> AuditInput {
         "list_servers" => {
             args = json!({});
         }
+        "server_notes" => {
+            // Notes are local application data; never persist their body in the audit log.
+            args = json!({"server_id": text(&op.server_id)});
+        }
         "list_terminals" => {
             tool = "terminal";
             args = json!({"action":"list"});
@@ -502,6 +506,7 @@ fn audit_summary(
             AuditOutcome::Unknown => "结果未知".into(),
             _ => "完成".into(),
         },
+        Ok(_) if op.kind == "server_notes" => "服务器备注已更新".into(),
         Ok(_) => "完成".into(),
         Err(e) => match outcome {
             AuditOutcome::ActionRequired => "需要人工审批".into(),
@@ -719,6 +724,19 @@ mod tests {
         assert!(input.truncated);
         assert!(input.data["arguments"]["command"].as_str().unwrap().len() <= 16384);
     }
+    #[test]
+    fn server_notes_input_never_contains_the_notes_body() {
+        let op = Operation {
+            kind: "server_notes".into(),
+            server_id: "s".into(),
+            content: "SECRET BODY".into(),
+            ..Default::default()
+        };
+        let input = capture(&op);
+        assert_eq!(input.data["arguments"]["server_id"], "s");
+        assert!(!input.data.to_string().contains("SECRET"));
+    }
+
     #[test]
     fn file_parameters_are_recorded_without_file_bodies() {
         let op = Operation {

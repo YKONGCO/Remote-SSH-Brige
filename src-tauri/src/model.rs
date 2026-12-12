@@ -8,8 +8,9 @@ pub const MAX_TRANSFER_MIB: u64 = 8_589_934_591;
 pub const MAX_INLINE_TRANSFER_MIB: u64 = 256;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
+pub const MAX_SERVER_NOTES_CHARS: usize = 500;
 
-pub const SETTINGS_VERSION: u32 = 6;
+pub const SETTINGS_VERSION: u32 = 7;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -61,12 +62,18 @@ pub enum McpTokenRotation {
 pub struct AdvancedMcpTools {
     pub terminal: bool,
     pub port_forward: bool,
+    #[serde(default = "default_server_notes")]
+    pub server_notes: bool,
+}
+fn default_server_notes() -> bool {
+    true
 }
 impl Default for AdvancedMcpTools {
     fn default() -> Self {
         Self {
             terminal: false,
             port_forward: true,
+            server_notes: default_server_notes(),
         }
     }
 }
@@ -75,6 +82,7 @@ impl AdvancedMcpTools {
         match tool {
             "terminal" => self.terminal,
             "port_forward" => self.port_forward,
+            "server_notes" => self.server_notes,
             _ => true,
         }
     }
@@ -400,6 +408,11 @@ pub struct Server {
     pub login_path: Option<String>,
     pub login_path_synced_at: Option<String>,
 
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_updated_at: Option<String>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_server_id: Option<String>,
 }
@@ -430,6 +443,8 @@ impl Default for Server {
             root: "/".into(),
             login_path: None,
             login_path_synced_at: None,
+            notes: String::new(),
+            notes_updated_at: None,
             jump_server_id: None,
         }
     }
@@ -492,6 +507,15 @@ pub const MCP_PERMISSION_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 impl Server {
+    /// Configuration snapshot with notes removed, used wherever notes must not
+    /// affect SSH, approval or PATH-sync decisions.
+    pub fn without_notes(&self) -> Self {
+        let mut copy = self.clone();
+        copy.notes = String::new();
+        copy.notes_updated_at = None;
+        copy
+    }
+
     pub fn permits_mcp(&self, kind: &str) -> bool {
         if !self.enabled || !self.mcp_enabled || !MCP_OPERATIONS.contains(&kind) {
             return false;

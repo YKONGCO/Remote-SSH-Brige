@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::{fs, path::Path, time::Duration};
 
 pub const DATABASE_FILE: &str = "remote-desk.sqlite3";
-const SERVER_COLUMNS: &str = "id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,login_path,login_path_synced_at,jump_server_id";
+const SERVER_COLUMNS: &str = "id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,login_path,login_path_synced_at,jump_server_id,notes,notes_updated_at";
 const AUDIT_COLUMNS: &str = "id,time,server_id,server_name,source,kind,detail,success,duration_ms,summary,response_json,outcome,event_kind,reason_code,related_id";
 
 pub struct Database {
@@ -189,10 +189,10 @@ impl Database {
         let mut connection = Connection::open(database_path).context("无法打开 SQLite 数据库")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 8 {
+        if version > 9 {
             bail!("数据库版本较新，请使用新版应用打开")
         }
-        if !matches!(version, 0 | 2 | 3 | 4 | 5 | 6 | 7 | 8) {
+        if !matches!(version, 0 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9) {
             bail!("不再支持此数据库版本，请先使用旧版应用升级至 SQLite 版本 2")
         }
         if version == 0 {
@@ -212,6 +212,7 @@ impl Database {
         for (up_to, name) in [
             (7, "remote-desk.sqlite3.pre-v7.bak"),
             (8, "remote-desk.sqlite3.pre-v8.bak"),
+            (9, "remote-desk.sqlite3.pre-v9.bak"),
         ] {
             if version > 0 && version < up_to {
                 let backup = dir.join(name);
@@ -254,11 +255,24 @@ impl Database {
                  END;",
             )?;
         }
-        let committed_version = if version == 0 || version == 8 { 8 } else { 7 };
+        let committed_version = if version == 9 {
+            9
+        } else if version == 0 || version == 8 {
+            8
+        } else {
+            7
+        };
         transaction.pragma_update(None, "user_version", committed_version)?;
         transaction.commit().context("SQLite 初始化提交失败")?;
         if version != 0 && version < 8 {
             crate::migration::migrate(&mut connection, dir)?;
+        }
+        let current: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if current < 9 {
+            let transaction = connection.transaction()?;
+            add_server_notes_columns(&transaction)?;
+            transaction.pragma_update(None, "user_version", 9)?;
+            transaction.commit().context("SQLite v9 备注迁移提交失败")?;
         }
         Ok(Self { connection })
     }
@@ -354,6 +368,14 @@ impl Database {
         transaction.commit()?;
         Ok(())
     }
+    pub fn update_server_notes(&mut self, id: &str, notes: &str, updated_at: &str) -> Result<()> {
+        let updated = self.connection.execute(
+            "UPDATE servers SET notes=?1,notes_updated_at=?2 WHERE id=?3",
+            params![notes, updated_at, id],
+        )?;
+        anyhow::ensure!(updated == 1, "Server not found while saving notes");
+        Ok(())
+    }
     pub fn remove_server(&mut self, id: &str) -> Result<()> {
         self.connection
             .execute("DELETE FROM servers WHERE id=?1", [id])?;
@@ -441,6 +463,35 @@ fn add_jump_server_column(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn add_server_notes_columns(connection: &Connection) -> Result<()> {
+    let table_exists: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='servers'",
+        [],
+        |row| row.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+    let existing: Vec<String> = {
+        let mut statement = connection.prepare("PRAGMA table_info(servers)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        columns
+    };
+    for (name, definition) in [
+        ("notes", "TEXT NOT NULL DEFAULT ''"),
+        ("notes_updated_at", "TEXT"),
+    ] {
+        if !existing.iter().any(|column| column == name) {
+            connection.execute_batch(&format!(
+                "ALTER TABLE servers ADD COLUMN {name} {definition};"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 fn server_row(row: &Row<'_>) -> rusqlite::Result<Server> {
     let permissions: Option<String> = row.get(16)?;
     let mcp_permissions = permissions
@@ -480,6 +531,8 @@ fn server_row(row: &Row<'_>) -> rusqlite::Result<Server> {
         login_path: row.get(17)?,
         login_path_synced_at: row.get(18)?,
         jump_server_id: row.get(19)?,
+        notes: row.get(20)?,
+        notes_updated_at: row.get(21)?,
     })
 }
 fn audit_row(row: &Row<'_>) -> rusqlite::Result<Audit> {
@@ -521,10 +574,10 @@ fn save_server(connection: &Connection, s: &Server) -> Result<()> {
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    connection.execute("INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,jump_server_id)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
-        ON CONFLICT(id) DO UPDATE SET name=excluded.name,host=excluded.host,port=excluded.port,username=excluded.username,auth=excluded.auth,key_path=excluded.key_path,fingerprint=excluded.fingerprint,group_name=excluded.group_name,color=excluded.color,enabled=excluded.enabled,allow_exec=excluded.allow_exec,allow_write=excluded.allow_write,allow_terminal=excluded.allow_terminal,root=excluded.root,mcp_enabled=excluded.mcp_enabled,mcp_permissions_json=excluded.mcp_permissions_json,jump_server_id=excluded.jump_server_id",
-        params![s.id,s.name,s.host,s.port,s.username,s.auth,s.key_path,s.fingerprint,s.group,s.color,s.enabled,s.allow_exec,s.allow_write,s.allow_terminal,s.root,s.mcp_enabled,permissions,s.jump_server_id])?;
+    connection.execute("INSERT INTO servers(id,name,host,port,username,auth,key_path,fingerprint,group_name,color,enabled,allow_exec,allow_write,allow_terminal,root,mcp_enabled,mcp_permissions_json,jump_server_id,notes,notes_updated_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,host=excluded.host,port=excluded.port,username=excluded.username,auth=excluded.auth,key_path=excluded.key_path,fingerprint=excluded.fingerprint,group_name=excluded.group_name,color=excluded.color,enabled=excluded.enabled,allow_exec=excluded.allow_exec,allow_write=excluded.allow_write,allow_terminal=excluded.allow_terminal,root=excluded.root,mcp_enabled=excluded.mcp_enabled,mcp_permissions_json=excluded.mcp_permissions_json,jump_server_id=excluded.jump_server_id,notes=excluded.notes,notes_updated_at=excluded.notes_updated_at",
+        params![s.id,s.name,s.host,s.port,s.username,s.auth,s.key_path,s.fingerprint,s.group,s.color,s.enabled,s.allow_exec,s.allow_write,s.allow_terminal,s.root,s.mcp_enabled,permissions,s.jump_server_id,s.notes,s.notes_updated_at])?;
     connection.execute(
         "UPDATE servers SET login_path=?1,login_path_synced_at=?2 WHERE id=?3",
         params![s.login_path, s.login_path_synced_at, s.id],

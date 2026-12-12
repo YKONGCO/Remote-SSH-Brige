@@ -20,8 +20,11 @@ export interface Server {
   root: string;
   login_path?: string | null;
   login_path_synced_at?: string | null;
+  notes?: string;
+  notes_updated_at?: string | null;
   jump_server_id?: string | null;
 }
+export const MAX_SERVER_NOTES_CHARS = 500;
 export interface LoginPathUpdate {
   value: string | null;
 }
@@ -193,6 +196,8 @@ export const newServer = (): Server => ({
   mcp_enabled: true,
   mcp_permissions: [...allMcpPermissions],
   root: "/",
+  notes: "",
+  notes_updated_at: null,
   jump_server_id: null,
 });
 export const labels: Record<string, string> = {
@@ -201,6 +206,7 @@ export const labels: Record<string, string> = {
   port_forward_read: "查看端口转发",
   port_forward_close: "关闭端口转发",
   list_servers: "列出服务器",
+  server_notes: "更新服务器备注",
   list_terminals: "列出终端",
   security_approve: "批准操作",
   security_reject: "拒绝操作",

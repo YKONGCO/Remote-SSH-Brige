@@ -6,6 +6,7 @@ import {
   validProtectedCommandRules,
   type RuntimeSettings,
 } from "./runtime-settings";
+import { MAX_SERVER_NOTES_CHARS } from "./types";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   Snapshot,
@@ -395,7 +396,8 @@ export async function api<T = unknown>(
     if (
       !next.advanced_mcp_tools ||
       typeof next.advanced_mcp_tools.terminal !== "boolean" ||
-      typeof next.advanced_mcp_tools.port_forward !== "boolean"
+      typeof next.advanced_mcp_tools.port_forward !== "boolean" ||
+      typeof next.advanced_mcp_tools.server_notes !== "boolean"
     )
       throw new Error("高级 MCP 工具设置无效");
     if (
@@ -508,6 +510,36 @@ export async function api<T = unknown>(
         throw new Error("PATH 不能包含 NUL 或超过 65536 字节");
       s.login_path = pathUpdate.value;
       s.login_path_synced_at = null;
+    }
+    const identityChanged =
+      !!old &&
+      (!same || (old.jump_server_id ?? null) !== (s.jump_server_id ?? null));
+    const notesUpdate =
+      (args.notesUpdate as string | undefined) ??
+      (identityChanged ? "" : undefined);
+    if (notesUpdate !== undefined) {
+      if (
+        Array.from(notesUpdate).length > MAX_SERVER_NOTES_CHARS ||
+        notesUpdate.includes("\0")
+      )
+        throw new Error(
+          `备注不能超过 ${MAX_SERVER_NOTES_CHARS} 字符或包含 NUL`,
+        );
+      if (
+        old &&
+        (old.notes_updated_at ?? null) !== (s.notes_updated_at ?? null)
+      )
+        throw new Error("备注已被其他客户端修改，请刷新后重试");
+      s.notes = notesUpdate;
+      s.notes_updated_at =
+        notesUpdate === old?.notes
+          ? (old?.notes_updated_at ?? null)
+          : notesUpdate
+            ? new Date().toISOString()
+            : null;
+    } else {
+      s.notes = old?.notes ?? "";
+      s.notes_updated_at = old?.notes_updated_at ?? null;
     }
     if (i < 0) demo.servers.push(s);
     else demo.servers[i] = s;

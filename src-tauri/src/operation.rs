@@ -269,7 +269,9 @@ async fn execute_exec(
                 Ok(live) => live,
                 Err(error) => return exec_failure(&state, &server, &op, source, start, error),
             };
-            if serde_json::to_value(&live)? != serde_json::to_value(&server)? {
+            if serde_json::to_value(live.without_notes())?
+                != serde_json::to_value(server.without_notes())?
+            {
                 return exec_failure(
                     &state,
                     &server,

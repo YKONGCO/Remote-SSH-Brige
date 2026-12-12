@@ -34,6 +34,13 @@ macro_rules! args {
     };
 }
 
+args!(ServerNotesArgs {
+    #[schemars(
+        length(max = 500),
+        description = "Full replacement text for the server notes."
+    )]
+    notes: String,
+});
 args!(PathArgs {
     #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
