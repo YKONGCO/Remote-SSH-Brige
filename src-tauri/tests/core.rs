@@ -593,7 +593,7 @@ fn granular_permissions_persist_and_invalid_grants_are_rejected() {
     assert!(saved.permits_mcp("terminal_read"));
     for denied in [
         "write_file",
-        "remove",
+        "remove_path",
         "download",
         "terminal_write",
         "terminal_open",
@@ -883,7 +883,7 @@ async fn mcp_permissions_are_denied_before_connecting_and_audited() {
         "write_file",
         "terminal_open",
         "terminal_read",
-        "remove",
+        "remove_path",
     ] {
         let result = execute(
             state.clone(),

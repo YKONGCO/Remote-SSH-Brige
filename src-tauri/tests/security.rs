@@ -297,7 +297,7 @@ fn literal_combinations_are_valid_only_in_protected_rules() {
 fn base_checks_keep_read_only_deletion_and_terminal_limits() {
     let mut settings = RuntimeSettings::default();
     let remove = Operation {
-        kind: "remove".into(),
+        kind: "remove_path".into(),
         ..Default::default()
     };
     assert_eq!(

@@ -941,3 +941,91 @@ test("native drops are ignored while the server is read-only", async () => {
   );
   expect(api).not.toHaveBeenCalledWith("upload_paths", expect.anything());
 });
+
+test("删除文件夹时明确确认范围并使用递归删除", async () => {
+  const notify = vi.fn();
+  const entry = {
+    name: "checkpoints",
+    path: "/workspace/checkpoints",
+    is_dir: true,
+    is_symlink: false,
+    size: 4096,
+    modified: 0,
+    permissions: "755",
+  };
+  vi.mocked(api).mockImplementation(async (command) =>
+    command === "runtime_settings"
+      ? ({ ...defaultRuntimeSettings, deletion_protection: false } as never)
+      : (null as never),
+  );
+  vi.mocked(operate).mockImplementation(async (op) =>
+    op.kind === "list_files"
+      ? ({ path: "/workspace", entries: [entry] } as never)
+      : ({} as never),
+  );
+  const user = userEvent.setup();
+  render(
+    <Files
+      server={{ ...newServer(), id: "server", root: "/workspace" }}
+      refresh={vi.fn()}
+      notify={notify}
+    />,
+  );
+  const name = await screen.findByRole("button", { name: "checkpoints" });
+  const row = name.closest("tr")!;
+  await user.click(
+    within(row).getByRole("button", { name: "更多操作 checkpoints" }),
+  );
+  await user.click(screen.getByRole("menuitem", { name: "删除" }));
+  expect(screen.getByText("删除文件夹")).toBeTruthy();
+  expect(screen.getByText(/确定永久删除此文件夹及其全部内容/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "删除" }));
+  await waitFor(() =>
+    expect(operate).toHaveBeenCalledWith({
+      kind: "remove_path",
+      server_id: "server",
+      path: "/workspace/checkpoints",
+      file_request: { type: "remove", recursive: true, missing_ok: true },
+    }),
+  );
+  expect(notify).toHaveBeenCalledWith("已删除");
+});
+
+test("删除普通文件时不启用递归删除", async () => {
+  const notify = vi.fn();
+  vi.mocked(api).mockImplementation(async (command) =>
+    command === "runtime_settings"
+      ? ({ ...defaultRuntimeSettings, deletion_protection: false } as never)
+      : (null as never),
+  );
+  vi.mocked(operate).mockImplementation(async (op) =>
+    op.kind === "list_files"
+      ? ({ path: "/workspace", entries: [codeEntry] } as never)
+      : ({} as never),
+  );
+  const user = userEvent.setup();
+  render(
+    <Files
+      server={{ ...newServer(), id: "server", root: "/workspace" }}
+      refresh={vi.fn()}
+      notify={notify}
+    />,
+  );
+  const name = await screen.findByRole("button", { name: "app.ts" });
+  const row = name.closest("tr")!;
+  await user.click(
+    within(row).getByRole("button", { name: "更多操作 app.ts" }),
+  );
+  await user.click(screen.getByRole("menuitem", { name: "删除" }));
+  expect(screen.getByText("删除文件")).toBeTruthy();
+  expect(screen.getByText(/确定永久删除此文件/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "删除" }));
+  await waitFor(() =>
+    expect(operate).toHaveBeenCalledWith({
+      kind: "remove_path",
+      server_id: "server",
+      path: "/workspace/app.ts",
+      file_request: { type: "remove", recursive: false, missing_ok: true },
+    }),
+  );
+});

@@ -388,9 +388,9 @@ export async function api<T = unknown>(
       (Object.keys(next.command_policy).some(
         (key) => !(key in defaultCommandPolicy),
       ) ||
-        (
-          ["exec_disabled"] as const
-        ).some((key) => typeof next.command_policy![key] !== "boolean"))
+        (["exec_disabled"] as const).some(
+          (key) => typeof next.command_policy![key] !== "boolean",
+        ))
     )
       throw new Error("命令权限设置无效");
     if (
@@ -586,17 +586,14 @@ export async function operate<T = Record<string, unknown>>(
     "upload",
     "mkdir",
     "rename",
-    "remove",
+    "remove_path",
     "exec",
     "terminal_open",
     "terminal_write",
   ].includes(op.kind);
   if (demoSettings.remote_read_only && sensitive)
     throw new Error("只读保护已开启");
-  if (
-    demoSettings.deletion_protection &&
-    ["remove", "remove_path"].includes(op.kind)
-  )
+  if (demoSettings.deletion_protection && op.kind === "remove_path")
     throw new Error("删除保护已开启，请在设置中关闭后再删除");
 
   let result: unknown = {};
@@ -661,11 +658,22 @@ export async function operate<T = Record<string, unknown>>(
       if (p in files) throw new Error("目录已存在");
       files[p] = null;
       break;
-    case "remove":
-      if (Object.keys(files).some((k) => k.startsWith(p + "/")))
-        throw new Error("目录非空");
-      delete files[p];
+    case "remove_path": {
+      const request =
+        op.file_request?.type === "remove" ? op.file_request : null;
+      if (!request) throw new Error("删除请求缺少参数");
+      const targets = Object.keys(files).filter(
+        (k) => k === p || k.startsWith(p + "/"),
+      );
+      if (!targets.length) {
+        if (request.missing_ok) break;
+        throw new Error("路径不存在");
+      }
+      if (!request.recursive && targets.length > 1)
+        throw new Error("目录非空，请递归删除");
+      for (const key of targets) delete files[key];
       break;
+    }
     case "rename": {
       const target = op.target!;
       if (target in files) throw new Error("目标已存在");

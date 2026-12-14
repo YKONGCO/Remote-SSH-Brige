@@ -428,7 +428,7 @@ impl RemoteMcp {
     async fn edit_file(&self, Parameters(a): Parameters<EditArgs>) -> CallToolResult {
         self.call("edit_file", a).await
     }
-    #[tool(description = "Remove a remote file or directory.")]
+    #[tool(description = "Delete a remote file or directory, optionally recursively.")]
     async fn remove_path(&self, Parameters(a): Parameters<RemoveArgs>) -> CallToolResult {
         self.call("remove_path", a).await
     }
@@ -577,7 +577,10 @@ impl ServerHandler for RemoteMcp {
                  Use exec_session to continue unfinished commands and transfer to track file transfers. \
                  Follow returned cursors, offsets, and continuation notices. \
                  Use exec_approved with identical arguments when approval is required. \
-                 Inspect remote state before retrying operations with unknown outcomes.",
+                 Inspect remote state before retrying operations with unknown outcomes. \
+                 Prefer dedicated file tools for file operations. \
+                 Use exec for shell commands and complex workflows. \
+                 Do not use exec to bypass file operation restrictions.",
             );
             if self.state.settings.lock().unwrap().advanced_mcp_tools.server_notes {
                 instructions.push_str(

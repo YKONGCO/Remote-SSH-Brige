@@ -421,7 +421,6 @@ pub(crate) fn validate_operation(
                 | "stat_file"
                 | "download"
                 | "upload"
-                | "remove"
                 | "remove_path"
                 | "rename"
                 | "mkdir"

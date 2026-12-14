@@ -135,7 +135,13 @@ export interface Operation {
   cols?: number;
   rows?: number;
   timeout_secs?: number;
-  file_request?: { type: "preview" };
+  file_request?:
+    | { type: "preview" }
+    | {
+        type: "remove";
+        recursive: boolean;
+        missing_ok: boolean;
+      };
 }
 export interface FileEntry {
   name: string;

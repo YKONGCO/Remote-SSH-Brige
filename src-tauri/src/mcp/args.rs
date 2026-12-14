@@ -96,8 +96,10 @@ args!(RemoveArgs {
     #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
+    #[schemars(description = "Delete directory contents recursively. Default: false.")]
     recursive: Option<bool>,
 
+    #[schemars(description = "Succeed if the path does not exist. Default: true.")]
     missing_ok: Option<bool>,
 });
 

@@ -21,7 +21,6 @@ pub fn sensitive(op: &Operation, source: &str) -> bool {
             | "upload_file"
             | "download_file"
             | "mkdir"
-            | "remove"
             | "remove_path"
             | "rename"
             | "exec"
@@ -39,7 +38,7 @@ pub fn check(settings: &RuntimeSettings, op: &Operation, source: &str) -> Result
             "Read-only mode blocks this operation",
         ));
     }
-    if settings.deletion_protection && matches!(op.kind.as_str(), "remove" | "remove_path") {
+    if settings.deletion_protection && op.kind == "remove_path" {
         return Err(crate::error::error(
             "DELETION_PROTECTED",
             "Deletion protection is enabled",

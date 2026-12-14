@@ -58,7 +58,7 @@ pub fn require_mcp_permissions(server: &crate::model::Server, required: &[&str])
 pub fn mutates(kind: &str) -> bool {
     matches!(
         kind,
-        "write_file" | "edit_file" | "upload" | "remove" | "remove_path" | "rename" | "mkdir"
+        "write_file" | "edit_file" | "upload" | "remove_path" | "rename" | "mkdir"
     )
 }
 
@@ -646,7 +646,6 @@ pub(crate) fn uses_session_pool(op: &Operation) -> bool {
             | "download"
             | "upload"
             | "mkdir"
-            | "remove"
             | "rename"
     )
 }
@@ -940,34 +939,6 @@ pub fn operate_with_session(
             let p = remote_path(&sftp, server, &op.path, true)?;
             mutation_result(sftp.mkdir(&p, 0o755))?;
             Ok(json!({"created":true}))
-        }
-        "remove" => {
-            let p = destructive_path(&sftp, server, &op.path)?;
-            let st = sftp.lstat(&p)?;
-            if st.is_dir() {
-                let mut dir = sftp.opendir(&p)?;
-                loop {
-                    match dir.readdir() {
-                        Ok((name, _)) if name == Path::new(".") || name == Path::new("..") => {
-                            continue
-                        }
-                        Ok(_) => {
-                            return Err(crate::error::error(
-                                "DIRECTORY_NOT_EMPTY",
-                                "Only empty directories can be removed",
-                            ))
-                        }
-                        Err(e) if e.code() == ssh2::ErrorCode::Session(-16) => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                mutation_result(sftp.rmdir(&p))?;
-            } else {
-                mutation_result(sftp.unlink(&p))?;
-            }
-            Ok(
-                json!({"path":op.path,"removed":true,"kind":if st.is_dir() {"directory"} else if st.file_type().is_symlink() {"symlink"} else {"file"}}),
-            )
         }
         "rename" => {
             let p = destructive_path(&sftp, server, &op.path)?;

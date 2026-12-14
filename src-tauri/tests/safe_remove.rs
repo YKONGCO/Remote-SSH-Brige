@@ -403,26 +403,10 @@ fn deletion_permission_is_opt_in_and_respects_global_protection() {
     let mut settings = RuntimeSettings::default();
     assert!(settings.deletion_protection);
     assert!(security::check(&settings, &op, "mcp").is_err());
-    assert!(security::check(
-        &settings,
-        &Operation {
-            kind: "remove".into(),
-            ..Default::default()
-        },
-        "desktop"
-    )
-    .is_err());
+    assert!(security::check(&settings, &op, "desktop").is_err());
     settings.deletion_protection = false;
     assert!(security::check(&settings, &op, "mcp").is_ok());
-    assert!(security::check(
-        &settings,
-        &Operation {
-            kind: "remove".into(),
-            ..Default::default()
-        },
-        "desktop"
-    )
-    .is_ok());
+    assert!(security::check(&settings, &op, "desktop").is_ok());
     assert_eq!(
         remote_ssh_brige_lib::security::policy::assess("rm /tmp/test", &settings).decision,
         remote_ssh_brige_lib::security::policy::Decision::RequireApproval

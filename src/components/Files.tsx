@@ -39,7 +39,12 @@ import { chooseBrowserSave } from "../save-file";
 import type { FileTransfer } from "../transfers";
 import { formatBytes } from "../transfers";
 import type { RuntimeSettings } from "../runtime-settings";
-import type { Server, FileEntry, FilePreview as Preview } from "../types";
+import type {
+  Server,
+  FileEntry,
+  FilePreview as Preview,
+  Operation,
+} from "../types";
 
 type BatchResult = {
   tasks: unknown[];
@@ -205,7 +210,10 @@ export function Files({
     [],
   );
   const join = (name: string) => (path === "/" ? "" : path) + "/" + name;
-  const act = async (kind: string, extra: Record<string, string>) => {
+  const act = async (
+    kind: string,
+    extra: Omit<Operation, "kind" | "server_id"> = {},
+  ) => {
     if (!server) return;
     await operate({ kind, server_id: server.id, ...extra });
     refresh();
@@ -419,6 +427,11 @@ export function Files({
       (preferences.showHidden || !e.name.startsWith(".")) &&
       e.name.toLowerCase().includes(filter.toLowerCase()),
   );
+  const removingDirectory =
+    dialog?.kind === "remove" &&
+    !!dialog.entry?.is_dir &&
+    !dialog.entry?.is_symlink;
+  const confirmLabel = dialog?.kind === "remove" ? "删除" : "确认";
   if (!server)
     return (
       <div className="empty-panel">
@@ -911,7 +924,14 @@ export function Files({
               setSaving(true);
               try {
                 if (dialog.kind === "remove")
-                  await act("remove", { path: dialog.entry!.path });
+                  await act("remove_path", {
+                    path: dialog.entry!.path,
+                    file_request: {
+                      type: "remove",
+                      recursive: removingDirectory,
+                      missing_ok: true,
+                    },
+                  });
                 else if (dialog.kind === "rename")
                   await act("rename", {
                     path: dialog.entry!.path,
@@ -919,9 +939,10 @@ export function Files({
                   });
                 else await act(dialog.kind, { path: join(name), content: "" });
                 setDialog(null);
-                notify("操作完成");
+                notify(dialog.kind === "remove" ? "已删除" : "操作完成");
                 await load();
               } catch (e) {
+                if (dialog.kind === "remove") await load(path, true);
                 notify(String(e), true);
               } finally {
                 setSaving(false);
@@ -931,26 +952,33 @@ export function Files({
             <div className="modal-head">
               <DialogTitle asChild>
                 <h2>
-                  {
-                    (
-                      {
-                        remove: "删除远程文件",
-                        rename: "重命名",
-                        mkdir: "新建目录",
-                        write_file: "新建文件",
-                        "upload-conflict": "同名文件已存在",
-                      } as Record<string, string>
-                    )[dialog.kind]
-                  }
+                  {dialog.kind === "remove"
+                    ? removingDirectory
+                      ? "删除文件夹"
+                      : "删除文件"
+                    : (
+                        {
+                          rename: "重命名",
+                          mkdir: "新建目录",
+                          write_file: "新建文件",
+                          "upload-conflict": "同名文件已存在",
+                        } as Record<string, string>
+                      )[dialog.kind]}
                 </h2>
               </DialogTitle>
             </div>
             <div className="modal-body">
               {dialog.kind === "remove" ? (
-                <p>
-                  确定删除「{dialog.name}
-                  」？此操作会直接修改远程服务器，目录必须为空。
-                </p>
+                <>
+                  <p>
+                    <strong>{dialog.name}</strong>
+                  </p>
+                  <p>
+                    确定永久删除此
+                    {removingDirectory ? "文件夹及其全部内容" : "文件"}
+                    ？此操作无法撤销。
+                  </p>
+                </>
               ) : dialog.kind === "upload-conflict" ? (
                 <p>请先重命名或删除远程同名文件，再上传「{dialog.name}」。</p>
               ) : (
@@ -973,6 +1001,7 @@ export function Files({
                 size="sm"
                 type="button"
                 className="btn"
+                disabled={saving}
                 onClick={() => setDialog(null)}
               >
                 取消
@@ -986,7 +1015,7 @@ export function Files({
                 }
                 disabled={saving}
               >
-                {saving ? "处理中…" : "确认"}
+                {saving ? "处理中…" : confirmLabel}
               </Button>
             </div>
           </form>
