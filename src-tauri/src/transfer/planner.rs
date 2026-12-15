@@ -19,7 +19,7 @@ pub struct TransferItem {
         description = "Absolute path on the app host."
     )]
     pub local_path: String,
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     pub remote_path: String,
 }
 
@@ -98,13 +98,8 @@ fn filename(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn upload_items(remote_dir: &str, paths: Vec<String>) -> Result<Vec<TransferItem>> {
-    anyhow::ensure!(
-        remote_dir.starts_with('/')
-            && !remote_dir.contains(['\\', '\0'])
-            && !remote_dir.split('/').any(|part| part == ".."),
-        "INVALID_ARGUMENT: Invalid remote directory"
-    );
+pub fn upload_items(root: &str, remote_dir: &str, paths: Vec<String>) -> Result<Vec<TransferItem>> {
+    let remote_dir = crate::files::path::resolve_input_path(root, remote_dir)?;
     anyhow::ensure!(
         !paths.is_empty(),
         "INVALID_ARGUMENT: No local files were dropped"
@@ -168,8 +163,14 @@ fn plan(
         let mut pending: Vec<_> = request
             .items
             .iter()
-            .map(|item| (PathBuf::from(&item.local_path), item.remote_path.clone(), 0))
-            .collect();
+            .map(|item| -> Result<_> {
+                Ok((
+                    PathBuf::from(&item.local_path),
+                    crate::files::path::resolve_input_path(&server.root, &item.remote_path)?,
+                    0,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut specs = Vec::new();
         let mut directory_item = false;
         while let Some((local, remote, depth)) = pending.pop() {
@@ -422,6 +423,7 @@ mod tests {
     #[test]
     fn dropped_uploads_join_the_current_remote_directory() {
         let items = upload_items(
+            "/workspace",
             "/workspace/docs/",
             vec!["/tmp/report.txt".into(), "/tmp/archive".into()],
         )
@@ -432,8 +434,14 @@ mod tests {
     }
 
     #[test]
+    fn dropped_uploads_resolve_relative_directories() {
+        let items = upload_items("/srv/project", "docs", vec!["/tmp/report.txt".into()]).unwrap();
+        assert_eq!(items[0].remote_path, "/srv/project/docs/report.txt");
+    }
+
+    #[test]
     fn dropped_uploads_accept_the_remote_root() {
-        let items = upload_items("/", vec!["/tmp/report.txt".into()]).unwrap();
+        let items = upload_items("/", "/", vec!["/tmp/report.txt".into()]).unwrap();
         assert_eq!(items[0].remote_path, "/report.txt");
     }
 
@@ -441,17 +449,19 @@ mod tests {
     fn dropped_uploads_reject_unsafe_inputs() {
         for remote in [
             "",
-            "workspace",
+            "../etc",
+            "docs/../etc",
             "/workspace/../etc",
             "/work\\space",
+            "work\\space",
             "/work\0space",
         ] {
             assert!(
-                upload_items(remote, vec!["/tmp/report.txt".into()]).is_err(),
+                upload_items("/workspace", remote, vec!["/tmp/report.txt".into()]).is_err(),
                 "{remote:?}"
             );
         }
-        assert!(upload_items("/workspace", Vec::new()).is_err());
-        assert!(upload_items("/workspace", vec!["/".into()]).is_err());
+        assert!(upload_items("/workspace", "/workspace", Vec::new()).is_err());
+        assert!(upload_items("/workspace", "/workspace", vec!["/".into()]).is_err());
     }
 }

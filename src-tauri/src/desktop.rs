@@ -223,8 +223,9 @@ async fn upload_paths(
     remote_dir: String,
     paths: Vec<String>,
 ) -> Result<serde_json::Value, String> {
-    let items =
-        transfer::planner::upload_items(&remote_dir, paths).map_err(|e| format!("{e:#}"))?;
+    let server = state.server(&server_id).map_err(|e| format!("{e:#}"))?;
+    let items = transfer::planner::upload_items(&server.root, &remote_dir, paths)
+        .map_err(|e| format!("{e:#}"))?;
     let request = transfer::planner::TransferRequest {
         server_id,
         items,

@@ -42,12 +42,12 @@ args!(ServerNotesArgs {
     notes: String,
 });
 args!(PathArgs {
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 });
 args!(ReadArgs {
 
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 
     #[schemars(range(min = 1), description = "Starting line, 1-based.")]
@@ -58,7 +58,7 @@ args!(ReadArgs {
 });
 args!(ListArgs {
 
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 
     #[schemars(description = "Entry offset, 0-based.")]
@@ -68,7 +68,7 @@ args!(ListArgs {
     limit: Option<u64>,
 });
 args!(WriteArgs {
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 
     content: String,
@@ -78,7 +78,7 @@ args!(WriteArgs {
     create_parents: Option<bool>,
 });
 args!(EditArgs {
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 
     #[schemars(length(min = 1, max = 100))]
@@ -93,7 +93,7 @@ args!(ExecArgs {
 });
 args!(RemoveArgs {
 
-    #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
+    #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
     path: String,
 
     #[schemars(description = "Delete directory contents recursively. Default: false.")]

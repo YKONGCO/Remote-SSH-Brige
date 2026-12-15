@@ -242,6 +242,47 @@ export async function runTransferChecks({
         (await readSavedSnapshot(tiny.transfer_id, "completed"))
           .bytes_per_second > 0,
     );
+    const relativeSource = resolve(uploads, "relative.bin");
+    await writeFile(relativeSource, Buffer.from("relative transfer"));
+    const relativeUpload = await value("upload_file", {
+      items: [
+        {
+          local_path: relativeSource,
+          remote_path: "relative-dir/upload.bin",
+        },
+      ],
+      recursive: true,
+    });
+    const relativeUploaded = await wait(relativeUpload.transfer_id);
+    const relativeUploadTask = readTask(relativeUpload.transfer_id);
+    check(
+      "Relative upload resolves against the server root and persists the absolute path",
+      relativeUploaded.status === "completed" &&
+        entries.get("/workspace/relative-dir/upload.bin")?.toString() ===
+          "relative transfer" &&
+        relativeUploadTask?.snapshot?.remote_path ===
+          "/workspace/relative-dir/upload.bin" &&
+        relativeUploadTask?.operation?.transfer_request?.remote_path ===
+          "/workspace/relative-dir/upload.bin",
+    );
+    const relativeDestination = resolve(downloads, "relative-download.bin");
+    const relativeDownload = await value("download_file", {
+      items: [
+        {
+          remote_path: "relative-dir/upload.bin",
+          local_path: relativeDestination,
+        },
+      ],
+    });
+    const relativeDownloaded = await wait(relativeDownload.transfer_id);
+    const relativeDownloadTask = readTask(relativeDownload.transfer_id);
+    check(
+      "Relative download resolves against the server root",
+      relativeDownloaded.status === "completed" &&
+        relativeDownloadTask?.snapshot?.remote_path ===
+          "/workspace/relative-dir/upload.bin" &&
+        (await readFile(relativeDestination, "utf8")) === "relative transfer",
+    );
     const source = resolve(uploads, "source.bin"),
       destination = resolve(downloads, "saved.bin");
     const size =

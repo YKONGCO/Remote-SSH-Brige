@@ -1234,18 +1234,18 @@ async fn start_inner(
         matches!(op.kind.as_str(), "upload_file" | "download_file"),
         "INVALID_ARGUMENT: invalid transfer direction"
     );
+    let requested_remote = op
+        .transfer_request
+        .as_ref()
+        .context("INVALID_ARGUMENT: transfer parameters required")?
+        .remote_path
+        .clone();
+    let resolved_remote = crate::files::path::resolve_input_path(&server.root, &requested_remote)?;
+    op.transfer_request.as_mut().unwrap().remote_path = resolved_remote;
     let spec = op
         .transfer_request
         .as_ref()
         .context("INVALID_ARGUMENT: transfer parameters required")?;
-    anyhow::ensure!(
-        !spec.remote_path.is_empty()
-            && spec.remote_path.len() <= 8192
-            && spec.remote_path.starts_with('/')
-            && !spec.remote_path.contains(['\0', '\\'])
-            && !spec.remote_path.split('/').any(|p| p == ".."),
-        "INVALID_ARGUMENT: remote_path must be an absolute POSIX file path without .."
-    );
     let settings = state.settings.lock().unwrap().clone();
     crate::security::check(&settings, &op, source)?;
     if let Some(request_id) = &op.request_id {

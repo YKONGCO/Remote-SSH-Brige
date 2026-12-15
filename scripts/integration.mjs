@@ -947,6 +947,42 @@ try {
       metadata.size === 10 &&
       !Object.hasOwn(metadata, "content"),
   );
+  const relativeListing = await value("list_files", { path: "." });
+  check(
+    "Relative dot lists the configured server root",
+    relativeListing.entries.some(
+      (entry) => entry.name === "hello.txt" && entry.type === "file",
+    ),
+  );
+  const relativeStat = await value("stat_file", { path: "./hello.txt" });
+  check(
+    "Relative stat resolves to the same file as its absolute path",
+    relativeStat.kind === "file" && relativeStat.size === 10,
+  );
+  const relativeRead = await value("read_file", { path: "hello.txt" });
+  check(
+    "Relative read matches the absolute path",
+    relativeRead.content === "hello SSH\n",
+  );
+  await value("write_file", {
+    path: "relative-dir/nested/file.txt",
+    content: "relative",
+    create_parents: true,
+  });
+  check(
+    "Relative write with create_parents creates directories under root",
+    entries.get("/workspace/relative-dir/nested/file.txt")?.toString() ===
+      "relative",
+  );
+  await value("edit_file", {
+    path: "./relative-dir/nested/file.txt",
+    edits: [{ old_text: "relative", new_text: "edited" }],
+  });
+  check(
+    "Relative edit updates the resolved file",
+    entries.get("/workspace/relative-dir/nested/file.txt")?.toString() ===
+      "edited",
+  );
   const missingParents = await call("write_file", {
     path: "/workspace/new-parents/a/test.txt",
     content: "nested",
@@ -989,11 +1025,15 @@ try {
       deniedListing.value.includes("Missing MCP permission") &&
       deniedListing.value.includes("list_files"),
   );
-  const invalidPath = await call("stat_file", { path: "relative/path" });
+  const traversal = await call("stat_file", { path: "../outside/secret" });
   check(
-    "Path validation errors identify the invalid parameter",
-    invalidPath.error &&
-      invalidPath.value.includes("path must be an absolute POSIX path"),
+    "Path validation rejects parent traversal",
+    traversal.error && traversal.value.includes("must not contain .."),
+  );
+  const homePath = await call("stat_file", { path: "~/secret" });
+  check(
+    "Path validation rejects home directory expansion",
+    homePath.error && homePath.value.includes("Home directory expansion"),
   );
   const shellInfo = await value("server_info", { topic: "commands" });
   check(
@@ -1374,6 +1414,24 @@ try {
     removedTree === "Removed 5 entries" &&
       !entries.has("/workspace/delete-tree") &&
       entries.has("/outside/secret"),
+  );
+  entries.set("/workspace/relative-remove", null);
+  entries.set("/workspace/relative-remove/a", Buffer.from("a"));
+  entries.set("/workspace/relative-remove/sub", null);
+  entries.set("/workspace/relative-remove/sub/b", Buffer.from("b"));
+  await value("remove_path", { path: "relative-remove", recursive: true });
+  check(
+    "Relative recursive removal deletes the resolved subtree",
+    !entries.has("/workspace/relative-remove") &&
+      !entries.has("/workspace/relative-remove/sub/b") &&
+      entries.has("/workspace/hello.txt"),
+  );
+  const removeRoot = await call("remove_path", { path: ".", recursive: true });
+  check(
+    "Relative dot resolves to the root and is protected from deletion",
+    removeRoot.error &&
+      entries.has("/workspace") &&
+      entries.has("/workspace/hello.txt"),
   );
   entries.set("/workspace/empty-dir", null);
   check(

@@ -573,13 +573,34 @@ export async function api<T = unknown>(
     throw new Error("自动更新需要在桌面应用中使用。");
   throw new Error("未知操作");
 }
+function resolveDemoPath(root: string, path: string): string {
+  if (
+    !path ||
+    path.length > 8192 ||
+    path.includes("\0") ||
+    path.includes("\\") ||
+    path.split("/").includes("..")
+  )
+    throw new Error("路径无效：不能为空或包含 ..、NUL 或反斜杠");
+  if (!path.startsWith("/") && path.startsWith("~"))
+    throw new Error("不支持 ~ 主目录展开");
+  const parts: string[] = [];
+  for (const part of [
+    ...(path.startsWith("/") ? [] : root.split("/")),
+    ...path.split("/"),
+  ]) {
+    if (!part || part === ".") continue;
+    parts.push(part);
+  }
+  return "/" + parts.join("/");
+}
 export async function operate<T = Record<string, unknown>>(
   op: Operation,
 ): Promise<T> {
   if (desktop) return api<T>("operate", { op });
   const server = demo.servers.find((s) => s.id === op.server_id);
   if (!server?.enabled) throw new Error("服务器已停用或不存在");
-  const p = op.path || "/";
+  const p = resolveDemoPath(server.root, op.path || ".");
   const sensitive = [
     "write_file",
     "edit_file",
@@ -675,7 +696,7 @@ export async function operate<T = Record<string, unknown>>(
       break;
     }
     case "rename": {
-      const target = op.target!;
+      const target = resolveDemoPath(server.root, op.target!);
       if (target in files) throw new Error("目标已存在");
       for (const k of Object.keys(files))
         if (k === p || k.startsWith(p + "/")) {

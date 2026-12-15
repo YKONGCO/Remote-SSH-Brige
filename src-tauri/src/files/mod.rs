@@ -1,3 +1,4 @@
+pub mod path;
 pub mod remove;
 
 use crate::{
@@ -722,6 +723,11 @@ pub fn operate_with_session(
 ) -> Result<Value> {
     if op.kind == "test" {
         return Ok(json!({"connected": true, "fingerprint": fingerprint(session)?}));
+    }
+    let mut op = op.clone();
+    op.path = crate::files::path::resolve_input_path(&server.root, &op.path)?;
+    if op.kind == "rename" {
+        op.target = crate::files::path::resolve_input_path(&server.root, &op.target)?;
     }
     let limit = settings.transfer_limit(&op.kind);
     let sftp = session.sftp()?;

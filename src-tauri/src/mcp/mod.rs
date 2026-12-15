@@ -575,6 +575,7 @@ impl ServerHandler for RemoteMcp {
                  Use dedicated file tools when available and appropriate. \
                  Use exec_session to continue unfinished commands. \
                  Use upload_file and download_file for file transfers, and transfer to manage them. \
+                 Relative remote paths are resolved against the server's root directory. \
                  Remote file paths must respect the allowed file root. Local paths refer to the app host. \
                  Follow continuation notices and inspect remote state before retrying uncertain operations. \
                  Respect server permissions and security policies. \
