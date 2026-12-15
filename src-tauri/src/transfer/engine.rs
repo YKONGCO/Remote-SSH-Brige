@@ -82,7 +82,6 @@ pub(crate) fn session_unhealthy(error: &anyhow::Error) -> bool {
             | "CONNECTION_LOST"
             | "CONNECTION_REFUSED"
             | "SSH_ERROR"
-            | "SFTP_INIT_FAILED"
             | "COMMIT_STATUS_UNKNOWN"
     )
 }
@@ -227,7 +226,6 @@ fn stream(
     let mut offset = initial;
     let start = Instant::now();
     let mut progress = Instant::now();
-    let mut throttle = crate::transfer::throttle::Throttle::new(h.bandwidth(&settings.transfers));
     h.phase("transferring");
     h.report(offset, total, start, initial);
     while offset < total {
@@ -293,11 +291,18 @@ fn stream(
                 h.report(offset + written as u64, total, start, initial);
                 progress = Instant::now();
             }
-            throttle.wait(
-                offset + written as u64 - initial,
-                h.bandwidth(&settings.transfers),
-                &|| h.check_cancelled(),
-            )?;
+            let rate = h.bandwidth(&settings.transfers);
+            if rate > 0 {
+                let due = Duration::from_secs_f64(
+                    (offset + written as u64 - initial) as f64 / (rate as f64 * 1024.0),
+                );
+                while start.elapsed() < due {
+                    h.check_cancelled()?;
+                    std::thread::sleep(
+                        (due - start.elapsed().min(due)).min(Duration::from_millis(50)),
+                    );
+                }
+            }
         }
         hash.update(&bytes[..count]);
         offset += count as u64;
@@ -363,7 +368,6 @@ fn transfer_with_session(
     session: &mut ssh2::Session,
 ) -> Result<Value> {
     h.check_cancelled()?;
-    let rate = || h.bandwidth(&settings.transfers);
     let source = h.origin();
     let source = source.as_str();
     let sftp = session.sftp()?;
@@ -375,9 +379,6 @@ fn transfer_with_session(
     crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
     if upload && spec.create_parents {
         crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;
-        state
-            .dir_snapshots
-            .invalidate_ancestors(&server.id, &spec.remote_path);
     }
     let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
@@ -404,11 +405,6 @@ fn transfer_with_session(
                 "SOURCE_CHANGED: Remote source is not a directory"
             );
             std::fs::create_dir_all(local)?;
-        }
-        if upload {
-            state
-                .dir_snapshots
-                .invalidate_ancestors(&server.id, &spec.remote_path);
         }
         h.resumed(0);
         h.verified(0);
@@ -444,22 +440,16 @@ fn transfer_with_session(
         };
     }
     h.persist()?;
-    if upload {
-        state
-            .dir_snapshots
-            .invalidate_ancestors(&server.id, &spec.remote_path);
-    }
     let pending = h.checkpoint.lock().unwrap().clone();
     if pending.commit_pending {
         h.phase("reconciling");
         let expected = pending.digest.context("Missing commit checksum")?;
         let result = if upload {
-            remote_open(&sftp, &remote, session)
-                .and_then(|mut file| digest_reader(&mut file, h, &rate))
+            remote_open(&sftp, &remote, session).and_then(|mut file| digest_reader(&mut file, h))
         } else {
             File::open(local)
                 .map_err(anyhow::Error::from)
-                .and_then(|mut file| digest_reader(&mut file, h, &|| 0u64))
+                .and_then(|mut file| digest_reader(&mut file, h))
         };
         match result {
             Ok(actual) if actual == expected => {
@@ -484,9 +474,6 @@ fn transfer_with_session(
                 );
                 if upload {
                     let _ = sftp.unlink(&temp);
-                    state
-                        .dir_snapshots
-                        .invalidate_ancestors(&server.id, &spec.remote_path);
                 } else {
                     let _ = std::fs::remove_file(&temp);
                 }
@@ -519,7 +506,7 @@ fn transfer_with_session(
         source_identity(h, identity.clone())?;
         if spec.skip_existing && sftp.stat(&remote).is_ok() {
             let digest = hash_local(local, h)?;
-            if digest_reader(&mut remote_open(&sftp, &remote, session)?, h, &rate)? == digest {
+            if digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest {
                 h.resumed(total);
                 h.verified(total);
                 h.digest(digest);
@@ -546,16 +533,8 @@ fn transfer_with_session(
             inner: remote_temp(&sftp, &temp)?,
             session,
         };
-        let (offset, hash) = verify_prefix(
-            &mut input,
-            &mut output,
-            total,
-            h,
-            true,
-            true,
-            temp_size,
-            &rate,
-        )?;
+        let (offset, hash) =
+            verify_prefix(&mut input, &mut output, total, h, true, true, temp_size)?;
         output.close()?;
         let mut output = RemoteFile {
             inner: sftp.open_mode(&temp, ssh2::OpenFlags::WRITE, 0o600, ssh2::OpenType::File)?,
@@ -583,7 +562,7 @@ fn transfer_with_session(
             );
         }
         h.phase("verifying");
-        let actual = digest_reader(&mut remote_open(&sftp, &temp, session)?, h, &rate)?;
+        let actual = digest_reader(&mut remote_open(&sftp, &temp, session)?, h)?;
         if actual != digest {
             h.reset_checkpoint();
             return Err(error(
@@ -644,9 +623,6 @@ fn transfer_with_session(
             &temp,
             &remote,
         ) {
-            state
-                .dir_snapshots
-                .invalidate_ancestors(&server.id, &spec.remote_path);
             if error_code(&failure) != "COMMIT_STATUS_UNKNOWN" {
                 h.checkpoint.lock().unwrap().commit_pending = false;
                 h.persist()?;
@@ -663,9 +639,6 @@ fn transfer_with_session(
             return Err(failure);
         }
         let _ = sftp.unlink(&temp);
-        state
-            .dir_snapshots
-            .invalidate_ancestors(&server.id, &spec.remote_path);
         h.digest(digest);
         Ok(json!({"written_bytes":total}))
     } else {
@@ -678,7 +651,7 @@ fn transfer_with_session(
         let total = before.size.context("Remote file size unavailable")?;
         source_identity(h, json!({"size":total,"modified":before.mtime}))?;
         if spec.skip_existing && local.is_file() {
-            let digest = digest_reader(&mut remote_open(&sftp, &remote, session)?, h, &rate)?;
+            let digest = digest_reader(&mut remote_open(&sftp, &remote, session)?, h)?;
             if hash_local(local, h)? == digest {
                 h.resumed(total);
                 h.verified(total);
@@ -692,16 +665,8 @@ fn transfer_with_session(
         }
         let mut output = local_temp(&temp)?;
         let temp_size = output.metadata().ok().map(|metadata| metadata.len());
-        let (offset, hash) = verify_prefix(
-            &mut input,
-            &mut output,
-            total,
-            h,
-            false,
-            true,
-            temp_size,
-            &rate,
-        )?;
+        let (offset, hash) =
+            verify_prefix(&mut input, &mut output, total, h, false, true, temp_size)?;
         output.seek(SeekFrom::Start(offset))?;
         output.set_len(offset)?;
         let digest = stream(&mut input, &mut output, total, offset, hash, settings, h)?;
@@ -719,7 +684,7 @@ fn transfer_with_session(
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
                 None => anyhow::ensure!(
-                    digest_reader(&mut remote_open(&sftp, &remote, session)?, h, &rate)? == digest,
+                    digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest,
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
             }
@@ -845,7 +810,6 @@ mod tests {
             true,
             false,
             None,
-            &|| 0u64,
         )
         .unwrap();
         let digest = stream(

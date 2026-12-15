@@ -77,19 +77,12 @@ pub fn success(op: &Operation, value: &Value) -> CallToolResult {
                 }
                 item
             })});
-            if let Some(snapshot_id) = value["snapshot_id"].as_str() {
-                page["snapshot_id"] = json!(snapshot_id);
-            }
             if let Some(offset) = value["next_offset"].as_u64() {
                 page["next_offset"] = json!(offset);
-                let continuation = if let Some(snapshot_id) = value["snapshot_id"].as_str() {
-                    format!(
-                        "More entries available. Use snapshot_id={snapshot_id} with offset={offset} to continue without rescanning."
-                    )
-                } else {
-                    format!("More entries available. Use offset={offset} to continue.")
-                };
-                return report(page.to_string(), format!("[{continuation}]"));
+                return report(
+                    page.to_string(),
+                    format!("[More entries available. Use offset={offset} to continue.]"),
+                );
             }
             page
         }
@@ -183,9 +176,7 @@ fn read_file(value: &Value) -> CallToolResult {
         _ => String::new(),
     };
     let next = value["next_offset"].as_u64();
-    let continuation = if let Some(cursor) = value["next_cursor"].as_str() {
-        format!("more content available. Use cursor={cursor} to continue.")
-    } else if let Some(next) = next {
+    let continuation = if let Some(next) = next {
         format!("more content available. Use offset={next} to continue.")
     } else if value["truncated_by"] == "long_line" {
         "the next line exceeds 50 KiB. Use download_file for the full file.".into()
@@ -870,37 +861,6 @@ mod tests {
         assert!(!blocks(&result)[0].contains("offset="));
         let result = present("read_file", json!({"content":"","has_more":false}));
         assert_eq!(blocks(&result), ["[Empty file]"]);
-    }
-
-    #[test]
-    fn read_prefers_byte_cursor_notice_when_available() {
-        let result = present(
-            "read_file",
-            json!({
-                "content":"first\r\n","has_more":true,"start_line":1,"end_line":1,
-                "next_offset":2,"next_cursor":"abc123"
-            }),
-        );
-        assert_eq!(
-            blocks(&result),
-            [
-                "first\r\n",
-                "[Showing lines 1-1; more content available. Use cursor=abc123 to continue.]"
-            ]
-        );
-    }
-
-    #[test]
-    fn list_exposes_snapshot_id_for_continued_pagination() {
-        let result = present(
-            "list_files",
-            json!({
-                "entries":[{"name":"a","type":"file","size":1}],
-                "has_more":true,"next_offset":1,"snapshot_id":"snap1"
-            }),
-        );
-        assert!(blocks(&result)[1].contains("snapshot_id=snap1"));
-        assert!(blocks(&result)[1].contains("offset=1"));
     }
 
     #[test]

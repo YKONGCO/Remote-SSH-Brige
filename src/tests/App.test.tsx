@@ -586,6 +586,18 @@ test("workspace supports filtering, server creation, file editing and audit navi
   await user.type(password, "fixture-password");
   await user.click(screen.getByRole("button", { name: "保存服务器" }));
   await screen.findByText("测试连接");
+  const fingerprintDialog = await screen.findByRole("dialog", {
+    name: "核验 SSH 主机指纹",
+  });
+  expect(
+    within(fingerprintDialog).getByText(
+      "SHA256:BrowserDemoFingerprintForPreviewOnly",
+    ),
+  ).toBeTruthy();
+  await user.click(
+    within(fingerprintDialog).getByRole("button", { name: "信任此指纹" }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(
     screen.queryByText("连接你的远程环境，让工具与工作流在这里相遇。"),
   ).toBeNull();
@@ -660,6 +672,36 @@ test("dialogs restore focus, authentication tabs support keyboard, and menus exp
   await screen.findByText("测试服务器");
   expect(screen.queryByText("生产服务器")).toBeNull();
 }, 20000);
+
+test("saving account changes opens fingerprint verification while name edits do not", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText("生产服务器");
+  await user.click(screen.getByRole("button", { name: "生产服务器" }));
+  let dialog = await screen.findByRole("dialog", { name: "编辑服务器" });
+  const name = within(dialog).getByLabelText("服务器名称");
+  await user.clear(name);
+  await user.type(name, "生产服务器");
+  await user.click(within(dialog).getByRole("button", { name: "保存服务器" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(
+    screen.queryByRole("dialog", { name: "核验 SSH 主机指纹" }),
+  ).toBeNull();
+  await user.click(screen.getByRole("button", { name: "生产服务器" }));
+  dialog = await screen.findByRole("dialog", { name: "编辑服务器" });
+  const account = within(dialog).getByLabelText("登录账号");
+  await user.clear(account);
+  await user.type(account, "deploy");
+  await user.click(within(dialog).getByRole("button", { name: "保存服务器" }));
+  const fingerprintDialog = await screen.findByRole("dialog", {
+    name: "核验 SSH 主机指纹",
+  });
+  expect(
+    within(fingerprintDialog).getByText(
+      "SHA256:BrowserDemoFingerprintForPreviewOnly",
+    ),
+  ).toBeTruthy();
+});
 
 test("audit dialog has bounded size and shows saved output or an explicit legacy fallback", async () => {
   const user = userEvent.setup();

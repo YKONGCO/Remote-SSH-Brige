@@ -24,7 +24,6 @@ pub struct AppState {
     pub audit: Mutex<Vec<Audit>>,
     pub terminals: Mutex<HashMap<String, Arc<TerminalHandle>>>,
     pub file_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    pub dir_snapshots: crate::files::snapshot::DirSnapshotCache,
     pub mcp: Mutex<McpStatus>,
     pub mcp_token: Mutex<String>,
     pub mcp_active: AtomicUsize,
@@ -69,7 +68,6 @@ impl AppState {
             audit: Mutex::new(audit),
             terminals: Mutex::new(HashMap::new()),
             file_mutation_locks: Mutex::new(HashMap::new()),
-            dir_snapshots: crate::files::snapshot::DirSnapshotCache::default(),
             mcp: Mutex::new(McpStatus::default()),
             mcp_token: Mutex::new(String::new()),
             mcp_active: AtomicUsize::new(0),
@@ -87,7 +85,6 @@ impl AppState {
                 let Some(state) = weak.upgrade() else { break };
                 state.exec_sessions.prune_expired();
                 state.sessions.prune();
-                state.dir_snapshots.prune();
                 state.transfers.prune();
                 crate::terminal::prune(&state.terminals);
             })?;

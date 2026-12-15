@@ -98,80 +98,45 @@ pub async fn execute_with_progress(
                 crate::terminal::operate(&state, &live, route, &op, source, &cancel)
             } else if crate::files::uses_session_pool(&op) {
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
-                let signature = route.signature();
-                let connection_identity = crate::ssh::connection_identity(&route);
-                if let Some((snapshot_id, offset, limit)) = crate::files::snapshot_continuation(&op)
-                {
-                    guard_commit(&state, &route, &cancel)?;
-                    crate::files::list_snapshot_page(
-                        &state.dir_snapshots,
-                        snapshot_id,
-                        &live.id,
-                        &op.path,
-                        &signature,
-                        offset,
-                        limit,
-                    )
-                } else {
-                    let mut attempts = 0u32;
-                    loop {
-                        let mut lease = match state.sessions.acquire_with_cancel(
+                let mut attempts = 0;
+                loop {
+                    let mut lease = state
+                        .sessions
+                        .acquire_with_cancel(
                             &route,
                             &settings,
                             crate::ssh::pool::Purpose::File,
                             Some(&|| cancel.is_cancelled()),
-                        ) {
-                            Ok(lease) => lease,
-                            Err(error) => {
-                                let error = crate::error::with_stage(error, "connection");
-                                if attempts < 2 && crate::error::retryable(&error) {
-                                    attempts += 1;
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        250 * (1 << attempts),
-                                    ));
-                                    continue;
-                                }
-                                return Err(error);
-                            }
-                        };
-                        if let Err(error) = guard_commit(&state, &route, &cancel) {
-                            lease.release(false);
-                            return Err(error);
-                        }
-                        let result = crate::files::operate_with_session(
-                            &live,
-                            &op,
-                            &settings,
-                            lease.session(),
-                            &connection_identity,
-                            prepared.as_deref(),
-                            Some((&state.dir_snapshots, &signature)),
-                        );
-                        let healthy = result
-                            .as_ref()
-                            .err()
-                            .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
-                        lease.release(healthy);
-                        let retry = result.as_ref().err().is_some_and(|error| {
-                            crate::error::error_code(error) == "SFTP_INIT_FAILED"
-                                || (matches!(
-                                    op.kind.as_str(),
-                                    "list_files" | "stat_file" | "read_file" | "preview_file"
-                                ) && crate::error::retryable(error))
-                        });
-                        if attempts >= 2 || !retry {
-                            if result.is_ok() && crate::files::mutates(&op.kind) {
-                                crate::files::invalidate_snapshots(
-                                    &state.dir_snapshots,
-                                    &live.id,
-                                    &op,
-                                );
-                            }
-                            break result;
-                        }
-                        attempts += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempts)));
+                        )
+                        .map_err(|error| crate::error::with_stage(error, "connection"))?;
+                    if let Err(error) = guard_commit(&state, &route, &cancel) {
+                        lease.release(false);
+                        return Err(error);
                     }
+                    let result = crate::files::operate_with_session(
+                        &live,
+                        &op,
+                        &settings,
+                        lease.session(),
+                        prepared.as_deref(),
+                    );
+                    let healthy = result
+                        .as_ref()
+                        .err()
+                        .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
+                    lease.release(healthy);
+                    let safe = matches!(
+                        op.kind.as_str(),
+                        "list_files" | "stat_file" | "read_file" | "preview_file"
+                    );
+                    if attempts >= 2
+                        || !safe
+                        || !result.as_ref().err().is_some_and(crate::error::retryable)
+                    {
+                        break result;
+                    }
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250 * (1 << attempts)));
                 }
             } else {
                 guard_commit(&state, &route, &cancel)?;

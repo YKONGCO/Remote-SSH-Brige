@@ -50,14 +50,11 @@ args!(ReadArgs {
     #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
     path: String,
 
-    #[schemars(range(min = 1), description = "Starting line, 1-based. Ignored when cursor is set.")]
+    #[schemars(range(min = 1), description = "Starting line, 1-based.")]
     offset: Option<u64>,
 
     #[schemars(range(min = 1, max = 2000), description = "Maximum number of lines.")]
     limit: Option<u64>,
-
-    #[schemars(description = "Opaque cursor from a previous page; seek-based continuation.")]
-    cursor: Option<String>,
 });
 args!(ListArgs {
 
@@ -69,9 +66,6 @@ args!(ListArgs {
 
     #[schemars(range(min = 1, max = 1000), description = "Maximum number of entries.")]
     limit: Option<u64>,
-
-    #[schemars(description = "Snapshot id from a previous page; omit to rescan.")]
-    snapshot_id: Option<String>,
 });
 args!(WriteArgs {
     #[schemars(length(min = 1, max = 8192), description = "Absolute remote path.")]
@@ -119,8 +113,8 @@ macro_rules! into_op {
     };
 }
 into_op!(PathArgs, a, {path: a.path});
-into_op!(ReadArgs, a, {path: a.path, file_request: Some(FileRequest::Read {offset:a.offset.unwrap_or(1),limit:a.limit.unwrap_or(2000),cursor:a.cursor})});
-into_op!(ListArgs, a, {path:a.path, file_request: Some(FileRequest::List {offset:a.offset.unwrap_or(0),limit:a.limit.unwrap_or(200),snapshot_id:a.snapshot_id})});
+into_op!(ReadArgs, a, {path: a.path, file_request: Some(FileRequest::Read {offset:a.offset.unwrap_or(1),limit:a.limit.unwrap_or(2000)})});
+into_op!(ListArgs, a, {path:a.path, file_request: Some(FileRequest::List {offset:a.offset.unwrap_or(0),limit:a.limit.unwrap_or(200)})});
 into_op!(WriteArgs, a, {path:a.path, content:a.content, file_request:Some(FileRequest::Write {mode:a.mode.unwrap_or_default(),create_parents:a.create_parents.unwrap_or(false)})});
 into_op!(EditArgs, a, {path:a.path, file_request:Some(FileRequest::Edit {edits:a.edits})});
 into_op!(ExecArgs, a, {

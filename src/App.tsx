@@ -620,18 +620,25 @@ export default function App() {
       notesUpdate,
     });
     await refresh();
-
-    if (
-      old &&
-      (old.jump_server_id ?? null) !== (s.jump_server_id ?? null) &&
-      saved.enabled
-    ) {
+    notify("服务器已保存");
+    const verifyFingerprint =
+      saved.enabled &&
+      (!old ||
+        old.host !== s.host ||
+        old.port !== s.port ||
+        old.username !== s.username ||
+        old.auth !== s.auth ||
+        old.key_path !== s.key_path ||
+        !!secret ||
+        (old.jump_server_id ?? null) !== (s.jump_server_id ?? null));
+    if (verifyFingerprint) {
       try {
         const fingerprint = await api<string>("probe_host", { id: saved.id });
         setTrust({ server: saved, fingerprint });
-      } catch {}
+      } catch (error) {
+        notify(String(error), true);
+      }
     }
-    notify("服务器已保存");
   };
   const probe = async (s: Server) => {
     setChecking(s.id);

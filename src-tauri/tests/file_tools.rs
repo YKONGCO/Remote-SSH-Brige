@@ -1,5 +1,5 @@
 use remote_ssh_brige_lib::{
-    files::{self, cursor, edit_text, read_page, read_page_from_byte, MAX_BYTES},
+    files::{self, edit_text, read_page, MAX_BYTES},
     model::{FileEdit, FileRequest, Operation, RuntimeSettings},
     security,
 };
@@ -270,16 +270,18 @@ fn edits_enforce_final_size_and_bound_diff_output() {
 #[test]
 fn list_pages_are_bounded_and_cursors_advance() {
     let entries: Vec<_> = (0..10).map(|n| json!({"name":n.to_string()})).collect();
-    let page = files::list_page(&entries, 0, 3).unwrap();
+    let page = files::list_page(entries.clone(), 0, 3).unwrap();
     assert_eq!(page["next_offset"], 3);
-    assert_eq!(files::list_page(&entries, 9, 3).unwrap()["has_more"], false);
     assert_eq!(
-        files::list_page(&entries, u64::MAX, 3).unwrap()["entries"],
+        files::list_page(entries.clone(), 9, 3).unwrap()["has_more"],
+        false
+    );
+    assert_eq!(
+        files::list_page(entries, u64::MAX, 3).unwrap()["entries"],
         json!([])
     );
-    let oversized = vec![json!({"name":"x".repeat(MAX_BYTES)})];
     assert_eq!(
-        code(files::list_page(&oversized, 0, 1).unwrap_err()),
+        code(files::list_page(vec![json!({"name":"x".repeat(MAX_BYTES)})], 0, 1).unwrap_err()),
         "ENTRY_TOO_LARGE"
     );
 }
@@ -350,132 +352,4 @@ fn remote_errors_preserve_native_code_and_are_execution_failures() {
         .as_str()
         .unwrap()
         .contains("cannot open remote file"));
-}
-
-#[test]
-fn byte_cursor_continues_without_rescanning_and_tracks_line_numbers() {
-    let scope = cursor::Scope {
-        server_id: "s1",
-        connection: "conn-1",
-    };
-    let text = "l1\nl2\nl3\nl4\nl5\n";
-    let size = text.len() as u64;
-    let token = |byte: u64, line: u64| {
-        let mut reader = Cursor::new(text.as_bytes());
-        let boundary = cursor::fingerprint(&mut reader, byte, size).unwrap();
-        cursor::encode(&scope, "/f", size, Some(11), byte, line, boundary)
-    };
-
-    let first = read_page_from_byte(
-        &mut Cursor::new(text.as_bytes()),
-        &scope,
-        0,
-        1,
-        2,
-        1000,
-        size,
-        Some(11),
-        "/f",
-    )
-    .unwrap();
-    assert_eq!(first["content"], "l1\nl2\n");
-    assert_eq!(first["start_line"], 1);
-    assert_eq!(first["end_line"], 2);
-    let next = first["next_cursor"].as_str().unwrap().to_owned();
-
-    let position = cursor::decode(&next, &scope, "/f", size, Some(11)).unwrap();
-    let second = read_page_from_byte(
-        &mut Cursor::new(text.as_bytes()),
-        &scope,
-        position.byte,
-        position.line,
-        2,
-        1000,
-        size,
-        Some(11),
-        "/f",
-    )
-    .unwrap();
-    assert_eq!(second["content"], "l3\nl4\n");
-    assert_eq!(second["start_line"], 3);
-    assert_eq!(second["end_line"], 4);
-
-    assert!(cursor::decode(&token(3, 2), &scope, "/f", size - 1, Some(11)).is_err());
-    assert!(cursor::decode(&token(3, 2), &scope, "/f", size, Some(12)).is_err());
-}
-
-#[test]
-fn output_byte_truncation_never_skips_the_next_line() {
-    let first_line = format!("{}\n", "a".repeat(MAX_BYTES - 10));
-    let next_line = format!("{}\n", "b".repeat(98));
-    let tail_line = "c\n";
-    let bytes = format!("{first_line}{next_line}{tail_line}");
-    let scan_limit = bytes.len() as u64 + 16;
-    let first = read_page(Cursor::new(&bytes), 1, 10, scan_limit).unwrap();
-    assert_eq!(first["content"], first_line);
-    assert_eq!(first["truncated_by"], "output_bytes");
-    assert_eq!(first["next_offset"], 2);
-    assert_eq!(first["next_byte"], first_line.len() as u64);
-    let next_byte = first["next_byte"].as_u64().unwrap();
-    let next_line_number = first["next_offset"].as_u64().unwrap();
-
-    let scope = cursor::Scope {
-        server_id: "s1",
-        connection: "conn-1",
-    };
-    let size = bytes.len() as u64;
-    let mut file = Cursor::new(bytes.as_bytes());
-    let boundary = cursor::fingerprint(&mut file, next_byte, size).unwrap();
-    let token = cursor::encode(
-        &scope,
-        "/f",
-        size,
-        Some(1),
-        next_byte,
-        next_line_number,
-        boundary,
-    );
-    let position = cursor::decode(&token, &scope, "/f", size, Some(1)).unwrap();
-    let cursor_page = read_page_from_byte(
-        &mut Cursor::new(bytes.as_bytes()),
-        &scope,
-        position.byte,
-        position.line,
-        10,
-        scan_limit,
-        size,
-        Some(1),
-        "/f",
-    )
-    .unwrap();
-    assert_eq!(
-        cursor_page["content"].as_str().unwrap(),
-        format!("{next_line}{tail_line}")
-    );
-    assert_eq!(cursor_page["start_line"], 2);
-
-    let mut big_line = "x".repeat(MAX_BYTES + 1);
-    big_line.push('\n');
-    let page = read_page_from_byte(
-        &mut Cursor::new(big_line.as_bytes()),
-        &scope,
-        0,
-        1,
-        10,
-        big_line.len() as u64 + 8,
-        big_line.len() as u64,
-        Some(1),
-        "/f",
-    )
-    .unwrap();
-    assert_eq!(page["first_line_exceeds_limit"], true);
-    assert_eq!(page["truncated_by"], "long_line");
-    assert!(page["next_cursor"].is_null());
-}
-
-#[test]
-fn first_page_exposes_byte_and_cursor_for_continuation() {
-    let page = read_page(Cursor::new("a\nb\nc\n"), 1, 2, 1000).unwrap();
-    assert_eq!(page["next_byte"], 4);
-    assert_eq!(page["next_offset"], 3);
 }

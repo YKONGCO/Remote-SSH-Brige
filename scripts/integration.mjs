@@ -834,8 +834,8 @@ try {
   }
   for (const [name, expected] of Object.entries({
     list_servers: [],
-    read_file: ["server_id", "path", "offset", "limit", "cursor"],
-    list_files: ["server_id", "path", "offset", "limit", "snapshot_id"],
+    read_file: ["server_id", "path", "offset", "limit"],
+    list_files: ["server_id", "path", "offset", "limit"],
     stat_file: ["server_id", "path"],
     write_file: ["server_id", "path", "content", "mode", "create_parents"],
     edit_file: ["server_id", "path", "edits"],
@@ -939,38 +939,6 @@ try {
       listing.next_offset === 1 &&
       typeof listing.entries[0].type === "string" &&
       !Object.hasOwn(listing.entries[0], "path"),
-  );
-  const snapshotPage = await value("list_files", {
-    path: "/workspace",
-    limit: 1,
-  });
-  check(
-    "Directory pagination returns an opaque snapshot id",
-    typeof snapshotPage.snapshot_id === "string" &&
-      snapshotPage.snapshot_id.length > 0 &&
-      snapshotPage.next_offset === 1,
-  );
-  const snapshotNext = await value("list_files", {
-    path: "/workspace",
-    limit: 1,
-    offset: 1,
-    snapshot_id: snapshotPage.snapshot_id,
-  });
-  check(
-    "Snapshot continuation returns the next entry without rescanning",
-    snapshotNext.entries.length === 1 &&
-      snapshotNext.snapshot_id === snapshotPage.snapshot_id,
-  );
-  const staleSnapshot = await call("list_files", {
-    path: "/workspace",
-    limit: 1,
-    offset: 1,
-    snapshot_id: "not-a-valid-snapshot",
-  });
-  check(
-    "Unknown snapshot id fails explicitly instead of silently rescanning",
-    staleSnapshot.error && staleSnapshot.value.startsWith("SNAPSHOT_EXPIRED:"),
-    staleSnapshot,
   );
   const metadata = await value("stat_file", { path: "/workspace/hello.txt" });
   check(
@@ -1159,7 +1127,7 @@ try {
   const afterAlternating = await sessionCount();
   check(
     "Alternating exec and file reads reuse both connection partitions",
-    afterAlternating - beforeAlternating <= 1,
+    afterAlternating - beforeAlternating === 1,
     { beforeAlternating, afterAlternating },
   );
   check(
@@ -1196,51 +1164,12 @@ try {
     !page.error &&
       page.value === "一\r\n二\r\n" &&
       page.notices[0].includes("Showing lines 1-2") &&
-      page.notices[0].includes("cursor="),
-  );
-  const cursorMatch = page.notices[0].match(/cursor=(\S+?) to continue/);
-  check(
-    "Read continuation via byte cursor preserves original bytes",
-    !!cursorMatch &&
-      (
-        await value("read_file", {
-          path: "/workspace/page.txt",
-          cursor: cursorMatch[1],
-          limit: 2,
-        })
-      ).content === "三\r\n",
+      page.notices[0].includes("offset=3"),
   );
   check(
-    "Read continuation by line offset still works",
+    "Read continuation preserves original bytes",
     (await value("read_file", { path: "/workspace/page.txt", offset: 3 }))
       .content === "三\r\n",
-  );
-  await value("write_file", {
-    path: "/workspace/page.txt",
-    content: "一\r\n二\r\n三\r\n四\r\n",
-  });
-  const appended = await value("read_file", {
-    path: "/workspace/page.txt",
-    cursor: cursorMatch[1],
-    limit: 2,
-  });
-  check(
-    "Byte cursor continues across appends to a growing file",
-    appended.content === "三\r\n四\r\n",
-  );
-  await value("write_file", {
-    path: "/workspace/page.txt",
-    content: "一\r\n",
-  });
-  const staleCursor = await call("read_file", {
-    path: "/workspace/page.txt",
-    cursor: cursorMatch[1],
-    limit: 2,
-  });
-  check(
-    "Byte cursor fails explicitly after the file is truncated",
-    staleCursor.error && staleCursor.value.startsWith("CURSOR_INVALID:"),
-    staleCursor,
   );
   await value("write_file", {
     path: "/workspace/edit.txt",
