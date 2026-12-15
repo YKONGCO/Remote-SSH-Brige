@@ -3,6 +3,7 @@ pub(crate) mod engine;
 pub mod planner;
 pub(crate) mod scheduler;
 mod task;
+pub(crate) mod throttle;
 
 use crate::transfer::scheduler::{RunPermit, TransferScheduler};
 use crate::{

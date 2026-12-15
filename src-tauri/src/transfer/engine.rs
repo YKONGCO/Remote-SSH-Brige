@@ -226,6 +226,7 @@ fn stream(
     let mut offset = initial;
     let start = Instant::now();
     let mut progress = Instant::now();
+    let throttle = crate::transfer::throttle::Throttle::new(h.bandwidth(&settings.transfers));
     h.phase("transferring");
     h.report(offset, total, start, initial);
     while offset < total {
@@ -291,18 +292,7 @@ fn stream(
                 h.report(offset + written as u64, total, start, initial);
                 progress = Instant::now();
             }
-            let rate = h.bandwidth(&settings.transfers);
-            if rate > 0 {
-                let due = Duration::from_secs_f64(
-                    (offset + written as u64 - initial) as f64 / (rate as f64 * 1024.0),
-                );
-                while start.elapsed() < due {
-                    h.check_cancelled()?;
-                    std::thread::sleep(
-                        (due - start.elapsed().min(due)).min(Duration::from_millis(50)),
-                    );
-                }
-            }
+            throttle.wait(offset + written as u64 - initial, &|| h.check_cancelled())?;
         }
         hash.update(&bytes[..count]);
         offset += count as u64;
@@ -368,6 +358,7 @@ fn transfer_with_session(
     session: &mut ssh2::Session,
 ) -> Result<Value> {
     h.check_cancelled()?;
+    let rate = h.bandwidth(&settings.transfers);
     let source = h.origin();
     let source = source.as_str();
     let sftp = session.sftp()?;
@@ -445,11 +436,12 @@ fn transfer_with_session(
         h.phase("reconciling");
         let expected = pending.digest.context("Missing commit checksum")?;
         let result = if upload {
-            remote_open(&sftp, &remote, session).and_then(|mut file| digest_reader(&mut file, h))
+            remote_open(&sftp, &remote, session)
+                .and_then(|mut file| digest_reader(&mut file, h, rate))
         } else {
             File::open(local)
                 .map_err(anyhow::Error::from)
-                .and_then(|mut file| digest_reader(&mut file, h))
+                .and_then(|mut file| digest_reader(&mut file, h, 0))
         };
         match result {
             Ok(actual) if actual == expected => {
@@ -506,7 +498,7 @@ fn transfer_with_session(
         source_identity(h, identity.clone())?;
         if spec.skip_existing && sftp.stat(&remote).is_ok() {
             let digest = hash_local(local, h)?;
-            if digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest {
+            if digest_reader(&mut remote_open(&sftp, &remote, session)?, h, rate)? == digest {
                 h.resumed(total);
                 h.verified(total);
                 h.digest(digest);
@@ -533,8 +525,16 @@ fn transfer_with_session(
             inner: remote_temp(&sftp, &temp)?,
             session,
         };
-        let (offset, hash) =
-            verify_prefix(&mut input, &mut output, total, h, true, true, temp_size)?;
+        let (offset, hash) = verify_prefix(
+            &mut input,
+            &mut output,
+            total,
+            h,
+            true,
+            true,
+            temp_size,
+            rate,
+        )?;
         output.close()?;
         let mut output = RemoteFile {
             inner: sftp.open_mode(&temp, ssh2::OpenFlags::WRITE, 0o600, ssh2::OpenType::File)?,
@@ -562,7 +562,7 @@ fn transfer_with_session(
             );
         }
         h.phase("verifying");
-        let actual = digest_reader(&mut remote_open(&sftp, &temp, session)?, h)?;
+        let actual = digest_reader(&mut remote_open(&sftp, &temp, session)?, h, rate)?;
         if actual != digest {
             h.reset_checkpoint();
             return Err(error(
@@ -651,7 +651,7 @@ fn transfer_with_session(
         let total = before.size.context("Remote file size unavailable")?;
         source_identity(h, json!({"size":total,"modified":before.mtime}))?;
         if spec.skip_existing && local.is_file() {
-            let digest = digest_reader(&mut remote_open(&sftp, &remote, session)?, h)?;
+            let digest = digest_reader(&mut remote_open(&sftp, &remote, session)?, h, rate)?;
             if hash_local(local, h)? == digest {
                 h.resumed(total);
                 h.verified(total);
@@ -665,8 +665,16 @@ fn transfer_with_session(
         }
         let mut output = local_temp(&temp)?;
         let temp_size = output.metadata().ok().map(|metadata| metadata.len());
-        let (offset, hash) =
-            verify_prefix(&mut input, &mut output, total, h, false, true, temp_size)?;
+        let (offset, hash) = verify_prefix(
+            &mut input,
+            &mut output,
+            total,
+            h,
+            false,
+            true,
+            temp_size,
+            rate,
+        )?;
         output.seek(SeekFrom::Start(offset))?;
         output.set_len(offset)?;
         let digest = stream(&mut input, &mut output, total, offset, hash, settings, h)?;
@@ -684,7 +692,7 @@ fn transfer_with_session(
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
                 None => anyhow::ensure!(
-                    digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest,
+                    digest_reader(&mut remote_open(&sftp, &remote, session)?, h, rate)? == digest,
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
             }
@@ -810,6 +818,7 @@ mod tests {
             true,
             false,
             None,
+            0,
         )
         .unwrap();
         let digest = stream(

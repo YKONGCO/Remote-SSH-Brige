@@ -98,6 +98,7 @@ pub async fn execute_with_progress(
                 crate::terminal::operate(&state, &live, route, &op, source, &cancel)
             } else if crate::files::uses_session_pool(&op) {
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
+                let signature = route.signature();
                 let mut attempts = 0;
                 loop {
                     let mut lease = state
@@ -119,6 +120,7 @@ pub async fn execute_with_progress(
                         &settings,
                         lease.session(),
                         prepared.as_deref(),
+                        Some((&state.dir_snapshots, &signature)),
                     );
                     let healthy = result
                         .as_ref()
@@ -133,6 +135,9 @@ pub async fn execute_with_progress(
                         || !safe
                         || !result.as_ref().err().is_some_and(crate::error::retryable)
                     {
+                        if result.is_ok() && crate::files::mutates(&op.kind) {
+                            state.dir_snapshots.invalidate_server(&op.server_id);
+                        }
                         break result;
                     }
                     attempts += 1;

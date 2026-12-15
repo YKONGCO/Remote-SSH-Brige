@@ -735,12 +735,14 @@ pub enum FileRequest {
     Read {
         offset: u64,
         limit: u64,
+        cursor: Option<String>,
     },
 
     Preview,
     List {
         offset: u64,
         limit: u64,
+        snapshot_id: Option<String>,
     },
     Write {
         mode: WriteMode,

@@ -1,5 +1,5 @@
 use remote_ssh_brige_lib::{
-    files::{self, edit_text, read_page, MAX_BYTES},
+    files::{self, cursor, edit_text, read_page, read_page_from_byte, MAX_BYTES},
     model::{FileEdit, FileRequest, Operation, RuntimeSettings},
     security,
 };
@@ -352,4 +352,54 @@ fn remote_errors_preserve_native_code_and_are_execution_failures() {
         .as_str()
         .unwrap()
         .contains("cannot open remote file"));
+}
+
+#[test]
+fn byte_cursor_continues_without_rescanning_and_tracks_line_numbers() {
+    let text = "l1\nl2\nl3\nl4\nl5\n";
+    let size = text.len() as u64;
+    let token = |byte: u64, line: u64| cursor::encode("/f", size, Some(11), byte, line);
+
+    let mut first = read_page_from_byte(
+        &mut Cursor::new(text.as_bytes()),
+        0,
+        1,
+        2,
+        1000,
+        size,
+        Some(11),
+        "/f",
+    )
+    .unwrap();
+    assert_eq!(first["content"], "l1\nl2\n");
+    assert_eq!(first["start_line"], 1);
+    assert_eq!(first["end_line"], 2);
+    let next = first["next_cursor"].as_str().unwrap().to_owned();
+
+    let (byte, line) = cursor::decode(&next, "/f", size, Some(11)).unwrap();
+    let second = read_page_from_byte(
+        &mut Cursor::new(text.as_bytes()),
+        byte,
+        line,
+        2,
+        1000,
+        size,
+        Some(11),
+        "/f",
+    )
+    .unwrap();
+    assert_eq!(second["content"], "l3\nl4\n");
+    assert_eq!(second["start_line"], 3);
+    assert_eq!(second["end_line"], 4);
+
+    // A shrink or same-size replacement invalidates the cursor.
+    assert!(cursor::decode(&token(3, 2), "/f", size - 1, Some(11)).is_err());
+    assert!(cursor::decode(&token(3, 2), "/f", size, Some(12)).is_err());
+}
+
+#[test]
+fn first_page_exposes_byte_and_cursor_for_continuation() {
+    let page = read_page(Cursor::new("a\nb\nc\n"), 1, 2, 1000).unwrap();
+    assert_eq!(page["next_byte"], 4);
+    assert_eq!(page["next_offset"], 3);
 }

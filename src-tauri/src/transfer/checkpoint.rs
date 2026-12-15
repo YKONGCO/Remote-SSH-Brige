@@ -68,6 +68,7 @@ pub(crate) fn verify_prefix(
     upload: bool,
     fast: bool,
     temp_size: Option<u64>,
+    rate_kib: u64,
 ) -> Result<(u64, Sha256)> {
     let checkpoint = h.checkpoint.lock().unwrap().clone();
     let hashes = checkpoint.hashes;
@@ -77,6 +78,7 @@ pub(crate) fn verify_prefix(
         && checkpoint.verified_bytes > 0
         && checkpoint.verified_bytes == expected
         && temp_size.is_some_and(|size| size >= expected);
+    let throttle = crate::transfer::throttle::Throttle::new(rate_kib);
     let mut bytes = vec![0; CHUNK_BYTES];
     let mut other = vec![0; CHUNK_BYTES];
     let mut offset = 0;
@@ -117,6 +119,7 @@ pub(crate) fn verify_prefix(
         }
         offset += count as u64;
         valid += 1;
+        throttle.wait(offset, &|| h.check_cancelled())?;
     }
     {
         let mut checkpoint = h.checkpoint.lock().unwrap();
@@ -130,9 +133,11 @@ pub(crate) fn verify_prefix(
     Ok((offset, whole))
 }
 
-pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle) -> Result<String> {
+pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle, rate_kib: u64) -> Result<String> {
+    let throttle = crate::transfer::throttle::Throttle::new(rate_kib);
     let mut hash = Sha256::new();
     let mut bytes = vec![0; CHUNK_BYTES];
+    let mut read = 0u64;
     loop {
         h.check_cancelled()?;
         let count = reader.read(&mut bytes)?;
@@ -140,12 +145,14 @@ pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle) -> Result<String
             break;
         }
         hash.update(&bytes[..count]);
+        read += count as u64;
+        throttle.wait(read, &|| h.check_cancelled())?;
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(crate) fn hash_local(path: &Path, h: &Handle) -> Result<String> {
-    digest_reader(&mut File::open(path)?, h)
+    digest_reader(&mut File::open(path)?, h, 0)
 }
 
 #[cfg(test)]
@@ -172,6 +179,7 @@ mod tests {
             true,
             false,
             None,
+            0,
         )
         .unwrap();
         assert_eq!(offset, CHUNK_BYTES as u64);
@@ -190,6 +198,7 @@ mod tests {
             true,
             false,
             None,
+            0,
         )
         .unwrap_err();
         assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
@@ -213,6 +222,7 @@ mod tests {
             true,
             true,
             Some(CHUNK_BYTES as u64),
+            0,
         )
         .unwrap();
         assert_eq!(offset, CHUNK_BYTES as u64);
@@ -226,6 +236,7 @@ mod tests {
             true,
             true,
             Some(CHUNK_BYTES as u64),
+            0,
         )
         .unwrap_err();
         assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");

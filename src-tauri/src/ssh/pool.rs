@@ -307,7 +307,6 @@ impl SessionPool {
         let io_timeout_secs = settings.io_timeout_secs;
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
-        let mut channel_failures = 0;
         loop {
             if cancelled.is_some_and(|cancel| cancel()) {
                 return Err(Self::cancelled_error());
@@ -349,11 +348,7 @@ impl SessionPool {
             };
             let role = role_for(purpose);
             match step {
-                Step::Reuse {
-                    mut session,
-                    permit,
-                } => {
-                    let healthy = session_healthy(&mut session, role);
+                Step::Reuse { session, permit } => {
                     let mut state = pool.state.lock().unwrap();
                     if !route.is_current() {
                         decrement(&mut state, role);
@@ -362,39 +357,20 @@ impl SessionPool {
                         drop(session);
                         return Err(Self::stale_error());
                     }
-                    if healthy {
-                        state.counters.reused += 1;
-                        drop(state);
-                        return Ok(Self::lease(
-                            pool,
-                            route,
-                            session,
-                            permit,
-                            LeaseInit {
-                                reused: true,
-                                role,
-                                io_timeout_secs,
-                                stats: crate::ssh::ConnectionStats::default(),
-                            },
-                        ));
-                    }
-                    decrement(&mut state, role);
-                    state.counters.discarded += 1;
-                    state.last_error = Some(match purpose {
-                        Purpose::File | Purpose::Transfer => {
-                            "Idle SFTP session is no longer usable".into()
-                        }
-                        _ => "Idle SSH session could not open a channel".into(),
-                    });
-                    pool.changed.notify_all();
+                    state.counters.reused += 1;
                     drop(state);
-                    channel_failures += 1;
-                    if channel_failures > 2 || Instant::now() >= deadline {
-                        return Err(crate::error::error(
-                            "SSH_CHANNEL_FAILED",
-                            "No healthy SSH session could be reused",
-                        ));
-                    }
+                    return Ok(Self::lease(
+                        pool,
+                        route,
+                        session,
+                        permit,
+                        LeaseInit {
+                            reused: true,
+                            role,
+                            io_timeout_secs,
+                            stats: crate::ssh::ConnectionStats::default(),
+                        },
+                    ));
                 }
                 Step::Connect => {
                     let retries = if matches!(purpose, Purpose::File | Purpose::Transfer) {
@@ -720,13 +696,6 @@ fn creation_allowed(state: &PoolState, purpose: Purpose, settings: &RuntimeSetti
             idle_count(state, Purpose::Transfer) + state.transfers + state.transfer_connecting
                 < transfer_limit(settings)
         }
-    }
-}
-
-fn session_healthy(session: &mut Session, role: LeaseRole) -> bool {
-    match role {
-        LeaseRole::File | LeaseRole::Transfer => session.sftp().is_ok(),
-        _ => session.channel_session().is_ok(),
     }
 }
 

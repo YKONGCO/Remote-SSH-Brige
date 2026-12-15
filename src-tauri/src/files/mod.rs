@@ -1,4 +1,6 @@
+pub mod cursor;
 pub mod remove;
+pub mod snapshot;
 
 use crate::{
     model::{FileEdit, FileRequest, Operation, RuntimeSettings, Server, WriteMode},
@@ -10,7 +12,7 @@ use serde_json::{json, Value};
 use ssh2::{Session, Sftp};
 use std::{
     fmt,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -66,7 +68,7 @@ pub fn validate(op: &Operation, settings: &RuntimeSettings) -> Result<()> {
     if let Some(request) = &op.file_request {
         let valid = match request {
             FileRequest::Remove { .. } => op.kind == "remove_path",
-            FileRequest::Read { offset, limit } => {
+            FileRequest::Read { offset, limit, .. } => {
                 op.kind == "read_file" && *offset >= 1 && (1..=MAX_LINES).contains(limit)
             }
             FileRequest::Preview => op.kind == "read_file",
@@ -276,7 +278,166 @@ pub fn read_page(
         "returned_lines":returned, "has_more":has_more, "next_offset":next,
         "total_lines":if !has_more {Some(line_number.saturating_sub(1))} else {None},
         "truncated":has_more, "truncated_by":reason,
-        "first_line_exceeds_limit":first_line_exceeds_limit, "scanned_bytes":scanned
+        "first_line_exceeds_limit":first_line_exceeds_limit, "scanned_bytes":scanned,
+        "next_byte":scanned
+    }))
+}
+
+/// Scan and sort a remote directory into a stable listing. This is the only
+/// path that performs remote directory enumeration; pagination reads the
+/// cached result instead of scanning again.
+fn scan_directory(sftp: &Sftp, server: &Server, op: &Operation) -> Result<(String, Vec<Value>)> {
+    let p = remote_path(sftp, server, &op.path, false)?;
+    let mut directory = sftp.opendir(&p)?;
+    let mut scanned = Vec::new();
+    loop {
+        match directory.readdir() {
+            Ok((name, stat)) => {
+                if name == Path::new(".") || name == Path::new("..") {
+                    continue;
+                }
+                if scanned.len() >= DIRECTORY_SCAN_LIMIT {
+                    return Err(error(
+                        "DIRECTORY_SCAN_LIMIT",
+                        "Directory exceeds 10000 entries; choose a smaller directory",
+                    ));
+                }
+                scanned.push((p.join(name), stat));
+            }
+            Err(e) if e.code() == ssh2::ErrorCode::Session(-16) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut entries = scanned
+        .into_iter()
+        .map(|(p, st)| {
+            json!({"name":p.file_name().unwrap_or_default().to_string_lossy(), "path": p.to_string_lossy().replace('\\', "/"),
+                "is_dir": st.is_dir(), "is_symlink": st.file_type().is_symlink(),
+                "size":if op.file_request.is_some() {st.size} else {Some(st.size.unwrap_or(0))},
+                "modified":st.mtime.unwrap_or(0), "permissions": format!("{:o}", st.perm.unwrap_or(0) & 0o777)})
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| {
+        b["is_dir"]
+            .as_bool()
+            .cmp(&a["is_dir"].as_bool())
+            .then(a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    Ok((p.to_string_lossy().replace('\\', "/"), entries))
+}
+
+/// Read a page starting at an exact byte offset (a previously recorded line
+/// boundary). Unlike `read_page`, it never scans from the start of the file.
+/// `start_line` and `file_size` are carried into the next cursor.
+pub fn read_page_from_byte(
+    reader: &mut (impl BufRead + Seek),
+    byte: u64,
+    start_line: u64,
+    limit: u64,
+    scan_limit: u64,
+    file_size: u64,
+    mtime: Option<u64>,
+    path: &str,
+) -> Result<Value> {
+    if !(1..=MAX_LINES).contains(&limit) {
+        return Err(error("INVALID_ARGUMENT", "limit must be 1-2000"));
+    }
+    reader.seek(SeekFrom::Start(byte))?;
+    let mut scanned = 0u64;
+    let mut line_number = start_line;
+    let mut returned = 0u64;
+    let mut content = String::new();
+    let mut reason = None;
+    loop {
+        if reader.fill_buf()?.is_empty() {
+            break;
+        }
+        if scanned >= scan_limit {
+            reason = Some("scan_bytes");
+            break;
+        }
+        if returned >= limit {
+            reason = Some("requested_limit");
+            break;
+        }
+        let mut line = Vec::new();
+        let mut complete = false;
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                complete = true;
+                break;
+            }
+            let remaining = scan_limit.saturating_sub(scanned) as usize;
+            if remaining == 0 {
+                break;
+            }
+            let end = available
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|n| n + 1)
+                .unwrap_or(available.len())
+                .min(remaining);
+            let segment = &available[..end];
+            let newline = segment.last() == Some(&b'\n');
+            let keep = end.min((MAX_BYTES + 1).saturating_sub(line.len()));
+            line.extend_from_slice(&segment[..keep]);
+            scanned += end as u64;
+            reader.consume(end);
+            if line.len() > MAX_BYTES {
+                return Err(error(
+                    "UNSUPPORTED_TEXT",
+                    "A line exceeds the read size limit",
+                ));
+            }
+            if newline {
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            reason = Some("scan_bytes");
+            break;
+        }
+        if line.contains(&0) {
+            return Err(error(
+                "UNSUPPORTED_TEXT",
+                "Not UTF-8 text; download the file or use exec if permitted",
+            ));
+        }
+        let text = std::str::from_utf8(&line).map_err(|_| {
+            error(
+                "UNSUPPORTED_TEXT",
+                "Not UTF-8 text; download the file if permitted",
+            )
+        })?;
+        if content.len() + line.len() > MAX_BYTES {
+            reason = Some("output_bytes");
+            break;
+        }
+        content.push_str(text);
+        returned += 1;
+        line_number += 1;
+    }
+    let has_more = reason.is_some();
+    let next_byte = byte + scanned;
+    let next = if matches!(reason, Some("requested_limit" | "output_bytes")) && has_more {
+        Some(cursor::encode(
+            path,
+            file_size,
+            mtime,
+            next_byte,
+            line_number,
+        ))
+    } else {
+        None
+    };
+    Ok(json!({
+        "content":content, "start_line":if returned > 0 {Some(start_line)} else {None},
+        "end_line":if returned > 0 {Some(start_line + returned - 1)} else {None},
+        "returned_lines":returned, "has_more":has_more, "next_offset":Some(line_number),
+        "next_cursor":next, "next_byte":next_byte,
+        "truncated":has_more, "truncated_by":reason, "scanned_bytes":scanned
     }))
 }
 
@@ -710,6 +871,7 @@ pub(crate) fn operate_with_route(
         settings,
         &session,
         upload_bytes.as_deref(),
+        None,
     )
 }
 
@@ -719,6 +881,7 @@ pub fn operate_with_session(
     settings: &RuntimeSettings,
     session: &Session,
     upload_bytes: Option<&[u8]>,
+    snapshots: Option<(&crate::files::snapshot::DirSnapshotCache, &str)>,
 ) -> Result<Value> {
     if op.kind == "test" {
         return Ok(json!({"connected": true, "fingerprint": fingerprint(session)?}));
@@ -754,23 +917,53 @@ pub fn operate_with_session(
             crate::files::PREVIEW_BYTES.min(settings.transfer_limit("read_file")),
         );
     }
-    if let Some(FileRequest::Read { offset, limit }) = op.file_request {
+    if let Some(FileRequest::Read {
+        offset,
+        limit,
+        cursor: cursor_token,
+    }) = &op.file_request
+    {
         let p = remote_path(&sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
-        if !file.stat()?.is_file() {
+        let stat = file.stat()?;
+        if !stat.is_file() {
             return Err(crate::error::error(
                 "UNSUPPORTED_TEXT",
                 "Path is not a regular file",
             ));
         }
         let scan_limit = settings.transfer_limit("read_file");
-        let mut value = crate::files::read_page(
-            BufReader::new(file.take(scan_limit + 1)),
-            offset,
-            limit,
-            scan_limit,
-        )?;
-        value["path"] = json!(p.to_string_lossy().replace('\\', "/"));
+        let path = p.to_string_lossy().replace('\\', "/");
+        let size = stat.size.unwrap_or(0);
+        let mtime = stat.mtime;
+        let mut value = if let Some(token) = cursor_token {
+            let (byte, line) = cursor::decode(token, &path, size, mtime)?;
+            crate::files::read_page_from_byte(
+                &mut BufReader::new(&mut file),
+                byte,
+                line,
+                *limit,
+                scan_limit,
+                size,
+                mtime,
+                &path,
+            )?
+        } else {
+            let mut page = crate::files::read_page(
+                BufReader::new(file.take(scan_limit + 1)),
+                *offset,
+                *limit,
+                scan_limit,
+            )?;
+            if let (Some(next_byte), Some(next_line)) =
+                (page["next_byte"].as_u64(), page["next_offset"].as_u64())
+            {
+                page["next_cursor"] =
+                    json!(cursor::encode(&path, size, mtime, next_byte, next_line));
+            }
+            page
+        };
+        value["path"] = json!(path);
         return Ok(value);
     }
     if let Some(FileRequest::Edit { edits }) = &op.file_request {
@@ -808,52 +1001,50 @@ pub fn operate_with_session(
     }
     match op.kind.as_str() {
         "list_files" => {
-            let p = remote_path(&sftp, server, &op.path, false)?;
-            let mut directory = sftp.opendir(&p)?;
-            let mut scanned = Vec::new();
-            loop {
-                match directory.readdir() {
-                    Ok((name, stat)) => {
-                        if name == Path::new(".") || name == Path::new("..") {
-                            continue;
-                        }
-                        if scanned.len() >= crate::files::DIRECTORY_SCAN_LIMIT {
-                            return Err(crate::error::error(
-                                "DIRECTORY_SCAN_LIMIT",
-                                "Directory exceeds 10000 entries; choose a smaller directory",
-                            ));
-                        }
-                        scanned.push((p.join(name), stat));
-                    }
-                    Err(e) if e.code() == ssh2::ErrorCode::Session(-16) => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            let mut entries = scanned.into_iter().map(|(p, st)| {
-                json!({"name":p.file_name().unwrap_or_default().to_string_lossy(), "path": p.to_string_lossy().replace('\\', "/"),
-                    "is_dir": st.is_dir(), "is_symlink": st.file_type().is_symlink(),
-                    "size":if op.file_request.is_some() {st.size} else {Some(st.size.unwrap_or(0))},
-                    "modified":st.mtime.unwrap_or(0), "permissions": format!("{:o}", st.perm.unwrap_or(0) & 0o777)})
-            }).collect::<Vec<_>>();
-            entries.sort_by(|a, b| {
-                b["is_dir"]
-                    .as_bool()
-                    .cmp(&a["is_dir"].as_bool())
-                    .then(a["name"].as_str().cmp(&b["name"].as_str()))
-            });
-            if let Some(FileRequest::List { offset, limit }) = op.file_request {
-                let path = p.to_string_lossy().replace('\\', "/");
-                let envelope = serde_json::to_vec(&json!({"path":path,"entries":[],"has_more":true,"next_offset":u64::MAX,"truncated":true,"truncated_by":"requested_limit"}))?.len();
-                let mut page = crate::files::list_page_with_budget(
-                    entries,
+            let requested = match op.file_request {
+                Some(FileRequest::List {
                     offset,
                     limit,
-                    crate::files::MAX_BYTES.saturating_sub(envelope),
-                )?;
+                    ref snapshot_id,
+                }) => Some((offset, limit, snapshot_id.as_deref())),
+                _ => None,
+            };
+            if let Some((offset, limit, snapshot_id)) = requested {
+                let (path, entries, id) = match (snapshots, snapshot_id) {
+                    (Some((cache, signature)), Some(id)) => {
+                        match cache.get(id, &server.id, &op.path, signature) {
+                            Some(entries) => (op.path.clone(), entries, id.to_owned()),
+                            None => return Err(error(
+                                "SNAPSHOT_EXPIRED",
+                                "Directory snapshot is invalid or expired; request a fresh listing",
+                            )),
+                        }
+                    }
+                    (Some((cache, signature)), None) => {
+                        let (path, entries) = scan_directory(&sftp, server, &op)?;
+                        let id = cache.save(&server.id, &op.path, signature, entries.clone());
+                        (path, entries, id)
+                    }
+                    (None, _) => {
+                        let (path, entries) = scan_directory(&sftp, server, &op)?;
+                        (path, entries, String::new())
+                    }
+                };
+                let mut envelope = json!({"path":path,"entries":[],"has_more":true,"next_offset":u64::MAX,"snapshot_id":id,"truncated":true,"truncated_by":"requested_limit"});
+                if id.is_empty() {
+                    envelope.as_object_mut().unwrap().remove("snapshot_id");
+                }
+                let budget =
+                    crate::files::MAX_BYTES.saturating_sub(serde_json::to_vec(&envelope)?.len());
+                let mut page = crate::files::list_page_with_budget(entries, offset, limit, budget)?;
                 page["path"] = json!(path);
+                if !id.is_empty() {
+                    page["snapshot_id"] = json!(id);
+                }
                 Ok(page)
             } else {
-                Ok(json!({"path":p.to_string_lossy().replace('\\', "/"), "entries": entries}))
+                let (path, entries) = scan_directory(&sftp, server, &op)?;
+                Ok(json!({"path":path, "entries": entries}))
             }
         }
         "stat_file" => {
