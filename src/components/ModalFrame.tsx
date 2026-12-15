@@ -34,7 +34,7 @@ export function ModalFrame({
           left: "50%",
           top: "50%",
           transform: "translate(-50%, -50%)",
-          width: width ?? (className?.includes("compact-modal") ? 480 : 570),
+          width: width ?? (className?.includes("compact-modal") ? 480 : 560),
           maxWidth: "calc(100vw - 48px)",
           maxHeight: "calc(100dvh - 48px)",
           translate: "none",
@@ -46,12 +46,63 @@ export function ModalFrame({
         aria-describedby={undefined}
         showCloseButton={false}
         className={cn(
-          "modal shadcn-dialog flex max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden rounded-[10px] p-0",
+          "modal shadcn-dialog flex max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden",
           className,
         )}
       >
         {children}
       </DialogContent>
     </Dialog>
+  );
+}
+export function ModalHeader({
+  title,
+  subtitle,
+  icon,
+  actions,
+  className,
+}: {
+  title: ReactNode;
+  subtitle?: ReactNode;
+  icon?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn("modal-head", className)}>
+      {icon && <div className="modal-head-icon">{icon}</div>}
+      <div className="modal-head-copy">
+        <DialogTitle asChild>
+          <h2>{title}</h2>
+        </DialogTitle>
+        {subtitle && <p>{subtitle}</p>}
+      </div>
+      {actions && <div className="modal-head-actions">{actions}</div>}
+    </div>
+  );
+}
+export function ModalBody({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return <div className={cn("modal-body", className)}>{children}</div>;
+}
+export function ModalFooter({
+  children,
+  leading,
+  className,
+}: {
+  children: ReactNode;
+  leading?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn("modal-foot", className)}>
+      {leading && <div className="modal-foot-leading">{leading}</div>}
+      <div className="modal-foot-actions">{children}</div>
+    </div>
   );
 }

@@ -1,7 +1,7 @@
 import { usePreferences } from "../preferences";
 import { observeRefresh } from "../refresh";
 import { CompactTime } from "./CompactTime";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import {
@@ -949,25 +949,23 @@ export function Files({
               }
             }}
           >
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>
-                  {dialog.kind === "remove"
-                    ? removingDirectory
-                      ? "删除文件夹"
-                      : "删除文件"
-                    : (
-                        {
-                          rename: "重命名",
-                          mkdir: "新建目录",
-                          write_file: "新建文件",
-                          "upload-conflict": "同名文件已存在",
-                        } as Record<string, string>
-                      )[dialog.kind]}
-                </h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
+            <ModalHeader
+              title={
+                dialog.kind === "remove"
+                  ? removingDirectory
+                    ? "删除文件夹"
+                    : "删除文件"
+                  : (
+                      {
+                        rename: "重命名",
+                        mkdir: "新建目录",
+                        write_file: "新建文件",
+                        "upload-conflict": "同名文件已存在",
+                      } as Record<string, string>
+                    )[dialog.kind]
+              }
+            />
+            <ModalBody>
               {dialog.kind === "remove" ? (
                 <>
                   <p>
@@ -994,8 +992,8 @@ export function Files({
                   />
                 </label>
               )}
-            </div>
-            <div className="modal-foot">
+            </ModalBody>
+            <ModalFooter>
               <Button
                 variant="outline"
                 size="sm"
@@ -1017,7 +1015,7 @@ export function Files({
               >
                 {saving ? "处理中…" : confirmLabel}
               </Button>
-            </div>
+            </ModalFooter>
           </form>
         </ModalFrame>
       )}

@@ -49,7 +49,7 @@ test("MCP auto-start is on by default, persists on toggle and rolls back a faile
   });
   expect(
     within(security.closest("section")!).getByRole("switch", {
-      name: "允许高危命令审批",
+      name: "允许命令审批",
     }),
   ).toBeTruthy();
   expect(control.hasAttribute("disabled")).toBe(true);
@@ -327,7 +327,7 @@ test("server notes MCP tool can be switched off without changing other advanced 
   });
 });
 
-test("protected command dialog shows read-only builtin rules and saves custom rules", async () => {
+test("protected command dialog shows builtin rule toggles and saves custom rules", async () => {
   vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
   render(<Settings />);
   await act(async () => {});
@@ -335,8 +335,9 @@ test("protected command dialog shows read-only builtin rules and saves custom ru
     if (command === "protected_rules")
       return {
         builtin: [
-          { command: "rm", reason: "Deletes files or directories" },
+          { id: "rm", command: "rm", reason: "Deletes files or directories" },
           {
+            id: "find-delete-exec",
             command: "find",
             arguments: ["-delete", "-exec"],
             reason: "find may delete files",
@@ -345,12 +346,15 @@ test("protected command dialog shows read-only builtin rules and saves custom ru
       } as never;
     return args?.settings as never;
   });
-  expect(screen.getAllByRole("button", { name: /受保护命令/ })).toHaveLength(1);
+  expect(screen.getByText("受保护命令")).toBeTruthy();
   expect(screen.queryByText("旧版白名单限制")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "管理受保护命令" }));
-  expect(await screen.findByText("内置规则（只读，始终启用）")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "管理规则" }));
+  expect(await screen.findByText("内置规则")).toBeTruthy();
   expect(await screen.findByText("rm")).toBeTruthy();
   expect(await screen.findByText(/find may delete files/)).toBeTruthy();
+  expect(screen.getByText("2/2 已启用")).toBeTruthy();
+  fireEvent.click(screen.getByRole("switch", { name: "停用内置规则 find" }));
+  expect(screen.getByText(/已停用 1 项内置规则/)).toBeTruthy();
   const editor = screen.getByRole("textbox", {
     name: "自定义受保护命令",
   }) as HTMLTextAreaElement;
@@ -366,6 +370,9 @@ test("protected command dialog shows read-only builtin rules and saves custom ru
     target: { value: "curl\n/opt/deploy\ndocker rmi" },
   });
   fireEvent.click(screen.getByRole("button", { name: "保存规则" }));
+  await screen.findByRole("dialog", { name: "确认停用内置规则" });
+  expect(screen.getByText(/不再因内置规则触发审批/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const saved = vi
     .mocked(api)
@@ -376,6 +383,61 @@ test("protected command dialog shows read-only builtin rules and saves custom ru
     "/opt/deploy",
     "docker rmi",
   ]);
+  expect(saved.command_policy?.disabled_builtin_rules).toEqual([
+    "find-delete-exec",
+  ]);
+});
+
+test("AI approval requires model configuration before enabling", async () => {
+  vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
+  render(<Settings />);
+  await act(async () => {});
+  vi.mocked(api).mockImplementation(async (command, args) => {
+    if (command === "ai_approval_key_configured") return false as never;
+    if (command === "test_ai_approval") return "模型连接正常" as never;
+    if (command === "save_ai_approval")
+      return {
+        ...defaultRuntimeSettings,
+        ai_approval: (
+          args as { settings: typeof defaultRuntimeSettings.ai_approval }
+        ).settings,
+      } as never;
+    return args?.settings as never;
+  });
+  const toggle = screen.getByRole("switch", { name: "AI 自动审批" });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole("dialog", {
+    name: "AI 审批模型配置",
+  });
+  const baseUrl = within(dialog).getByLabelText("API Base URL");
+  const apiKey = within(dialog).getByLabelText("API Key");
+  const model = within(dialog).getByLabelText("Model Name");
+  fireEvent.change(baseUrl, { target: { value: "https://llm.example/v1" } });
+  fireEvent.change(apiKey, { target: { value: "sk-test" } });
+  fireEvent.change(model, { target: { value: "model-a" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(await within(dialog).findByText("模型连接正常")).toBeTruthy();
+  expect(
+    vi
+      .mocked(api)
+      .mock.calls.some(([command]) => command === "save_ai_approval"),
+  ).toBe(false);
+  fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(api).toHaveBeenCalledWith("save_ai_approval", {
+    settings: {
+      enabled: true,
+      base_url: "https://llm.example/v1",
+      model: "model-a",
+    },
+    api_key: "sk-test",
+  });
+  expect(
+    screen
+      .getByRole("switch", { name: "AI 自动审批" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
 });
 
 test("legacy whitelist restriction stays visible until explicitly cleared", async () => {
@@ -419,7 +481,7 @@ test("approval mode can be disabled without changing command limits", async () =
   vi.mocked(api).mockImplementation(
     async (_command, args) => args?.settings as never,
   );
-  const approval = screen.getByRole("switch", { name: "允许高危命令审批" });
+  const approval = screen.getByRole("switch", { name: "允许命令审批" });
   expect(approval.getAttribute("aria-checked")).toBe("true");
   fireEvent.click(approval);
   await waitFor(() =>

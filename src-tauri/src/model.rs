@@ -10,7 +10,7 @@ pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 pub const MAX_SERVER_NOTES_CHARS: usize = 500;
 
-pub const SETTINGS_VERSION: u32 = 7;
+pub const SETTINGS_VERSION: u32 = 8;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -33,6 +33,7 @@ pub struct RuntimeSettings {
     pub mcp_port: u16,
     pub deletion_protection: bool,
     pub command_policy: Option<CommandPolicy>,
+    pub ai_approval: AiApprovalSettings,
     pub remote_read_only: bool,
     pub approval_mode: bool,
     pub approval_timeout_secs: u64,
@@ -109,6 +110,7 @@ impl Default for RuntimeSettings {
             mcp_port: 18920,
             deletion_protection: true,
             command_policy: None,
+            ai_approval: AiApprovalSettings::default(),
             remote_read_only: false,
             approval_mode: true,
             approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
@@ -154,6 +156,7 @@ impl RuntimeSettings {
         if let Some(policy) = &self.command_policy {
             policy.validate()?;
         }
+        self.ai_approval.validate()?;
         anyhow::ensure!(
             (1..=120).contains(&self.approval_timeout_secs),
             "Approval timeout must be 1-120 seconds"
@@ -226,16 +229,53 @@ fn is_false(value: &bool) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct CommandPolicy {
     pub protected_commands: Vec<String>,
-
+    pub disabled_builtin_rules: Vec<String>,
     pub exec_disabled: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_whitelist: Option<Vec<String>>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiApprovalSettings {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl AiApprovalSettings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.base_url.chars().count() <= 2048 && !self.base_url.chars().any(char::is_control),
+            "AI API base URL must be at most 2048 characters without control characters"
+        );
+        anyhow::ensure!(
+            self.model.chars().count() <= 256 && !self.model.chars().any(char::is_control),
+            "AI model name must be at most 256 characters without control characters"
+        );
+        let base_url = self.base_url.trim();
+        let valid_base = base_url.starts_with("https://") || base_url.starts_with("http://");
+        anyhow::ensure!(
+            !self.enabled || (valid_base && !base_url.chars().any(char::is_whitespace)),
+            "AI API base URL must start with http:// or https://"
+        );
+        anyhow::ensure!(
+            !self.enabled || !self.model.trim().is_empty(),
+            "AI model name is required when AI approval is enabled"
+        );
+        Ok(())
+    }
+    pub fn endpoint(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+        format!("{base}/chat/completions")
+    }
+}
+
 impl CommandPolicy {
     pub fn validate(&self) -> anyhow::Result<()> {
-        for list in [&self.protected_commands]
+        for list in [&self.protected_commands, &self.disabled_builtin_rules]
             .into_iter()
             .chain(self.legacy_whitelist.as_ref())
         {
@@ -244,6 +284,12 @@ impl CommandPolicy {
                 "Each command list supports at most {MAX_COMMAND_RULES} entries"
             );
         }
+        anyhow::ensure!(
+            self.disabled_builtin_rules
+                .iter()
+                .all(|id| crate::security::policy::is_builtin_rule_id(id)),
+            "Unknown built-in protected rule ID"
+        );
         for (index, rule) in self.protected_commands.iter().enumerate() {
             let mut words = protected_rule_words(rule);
             anyhow::ensure!(
@@ -318,6 +364,9 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
         .get_mut("command_policy")
         .and_then(serde_json::Value::as_object_mut)
     {
+        policy
+            .entry("disabled_builtin_rules")
+            .or_insert_with(|| serde_json::json!([]));
         policy.remove("allow_mcp_terminal");
         for key in [
             "allow_pipes",
@@ -332,6 +381,9 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
     object
         .entry("advanced_mcp_tools")
         .or_insert_with(|| serde_json::to_value(AdvancedMcpTools::default()).unwrap());
+    object
+        .entry("ai_approval")
+        .or_insert_with(|| serde_json::to_value(AiApprovalSettings::default()).unwrap());
     object
         .entry("approval_mode")
         .or_insert(serde_json::json!(true));
@@ -367,6 +419,8 @@ fn migrate_command_policy(
         .expect("CommandPolicy serializes");
     };
     if old.contains_key("protected_commands") {
+        old.entry("disabled_builtin_rules")
+            .or_insert_with(|| serde_json::json!([]));
         return serde_json::Value::Object(old);
     }
     let execution_mode = old
@@ -397,6 +451,7 @@ fn migrate_command_policy(
     };
     serde_json::to_value(CommandPolicy {
         protected_commands: blocked_commands,
+        disabled_builtin_rules: vec![],
         exec_disabled: execution_mode.as_deref() == Some("disabled"),
         legacy_whitelist,
     })
@@ -941,6 +996,51 @@ mod tests {
         let (groups, partial) = server.mcp_permission_groups(&["exec", "exec_session"]);
         assert_eq!(groups, ["exec"]);
         assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn settings_v7_migrate_to_v8_with_defaults_and_rule_ids_are_validated() {
+        let migrated = migrate_settings_value(serde_json::json!({
+            "settings_version": 7,
+            "approval_mode": true,
+            "command_policy": {
+                "protected_commands": ["curl"],
+                "exec_disabled": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(migrated["settings_version"], 8);
+        assert_eq!(
+            migrated["command_policy"]["disabled_builtin_rules"],
+            serde_json::json!([])
+        );
+        assert_eq!(migrated["ai_approval"]["enabled"], false);
+        assert_eq!(migrated["ai_approval"]["base_url"], "");
+        assert_eq!(migrated["ai_approval"]["model"], "");
+        let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
+        settings.validate().unwrap();
+        let invalid = CommandPolicy {
+            disabled_builtin_rules: vec!["not-a-rule".into()],
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+        let valid = CommandPolicy {
+            disabled_builtin_rules: vec!["rm".into(), crate::security::policy::MKFS_RULE_ID.into()],
+            ..Default::default()
+        };
+        valid.validate().unwrap();
+        let ai = AiApprovalSettings {
+            enabled: true,
+            base_url: "ftp://invalid".into(),
+            model: "model".into(),
+        };
+        assert!(ai.validate().is_err());
+        let ai = AiApprovalSettings {
+            enabled: true,
+            base_url: "https://api.example.com/v1/".into(),
+            model: "model".into(),
+        };
+        ai.validate().unwrap();
     }
 
     #[test]

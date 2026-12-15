@@ -17,6 +17,7 @@ import {
 import {
   defaultTransferSettings,
   defaultAdvancedMcpTools,
+  defaultAiApprovalSettings,
   effectiveCommandPolicy,
   validProtectedCommandRules,
   parseProtectedCommandRules,
@@ -31,10 +32,13 @@ import {
   ShieldBan,
   FolderOpen,
   ShieldAlert,
+  ShieldCheck,
   ChevronRight,
   Download,
+  Settings2,
 } from "lucide-react";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
+import { AiApprovalDialog } from "./AiApprovalDialog";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/textarea";
 import { SelectField } from "./SelectField";
@@ -88,6 +92,11 @@ export function Settings({
   const [pickingDirectories, setPickingDirectories] = useState(false);
   const [protectedDraft, setProtectedDraft] = useState("");
   const [builtinRules, setBuiltinRules] = useState<BuiltinRule[]>([]);
+  const [disabledDraft, setDisabledDraft] = useState<string[]>([]);
+  const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+  const [aiDialogOpen, setAiDialogOpen] = useState(false);
+  const [aiEnableOnSave, setAiEnableOnSave] = useState(false);
+  const [aiDialogKey, setAiDialogKey] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateNotice, setUpdateNotice] = useState("");
@@ -101,6 +110,39 @@ export function Settings({
   const updatePrepared = useRef(false);
   const installingRef = useRef(false);
   const policy = runtime ? effectiveCommandPolicy(runtime) : undefined;
+  const aiApproval = {
+    ...defaultAiApprovalSettings,
+    ...runtime?.ai_approval,
+  };
+  const disabledBuiltin = new Set(disabledDraft);
+  const enabledBuiltinCount = builtinRules.filter(
+    (rule) => !disabledBuiltin.has(rule.id),
+  ).length;
+  const ruleLabel = (rule: BuiltinRule) =>
+    rule.arguments?.length
+      ? `${rule.command} ${rule.arguments.join(" / ")}`
+      : rule.command;
+  async function saveRules() {
+    const protected_commands = parseProtectedCommandRules(protectedDraft);
+    if (!validProtectedCommandRules(protected_commands)) {
+      setError(
+        `最多 ${MAX_COMMAND_RULES} 条，每行填写命令名或绝对路径，可带固定参数。不支持通配符和 Shell 语法。`,
+      );
+      return;
+    }
+    const known = new Set(builtinRules.map((rule) => rule.id));
+    const disabled_builtin_rules = disabledDraft.filter((id) => known.has(id));
+    if (
+      await updateCommand({
+        protected_commands,
+        disabled_builtin_rules,
+      })
+    ) {
+      setListsOpen(false);
+      setConfirmDisableOpen(false);
+      setError("");
+    }
+  }
   useEffect(() => {
     installingRef.current = installingUpdate;
   }, [installingUpdate]);
@@ -157,7 +199,9 @@ export function Settings({
   async function openRules() {
     if (!policy || !runtime) return;
     setProtectedDraft(policy.protected_commands.join("\n"));
+    setDisabledDraft(policy.disabled_builtin_rules ?? []);
     setListsOpen(true);
+    setConfirmDisableOpen(false);
     setError("");
     try {
       const rules = await api<{ builtin: BuiltinRule[] }>("protected_rules");
@@ -165,6 +209,38 @@ export function Settings({
     } catch (e) {
       setError(String(e));
     }
+  }
+  async function toggleAiApproval() {
+    if (!runtime || saving) return;
+    if (aiApproval.enabled) {
+      await updateRuntime("ai_approval", { ...aiApproval, enabled: false });
+      return;
+    }
+    let configured = false;
+    try {
+      configured = await api<boolean>("ai_approval_key_configured");
+    } catch {
+      configured = false;
+    }
+    if (configured) {
+      await updateRuntime("ai_approval", { ...aiApproval, enabled: true });
+      return;
+    }
+    setAiDialogKey(false);
+    setAiEnableOnSave(true);
+    setAiDialogOpen(true);
+    setError("");
+  }
+  async function openAiDialog() {
+    if (!runtime || saving) return;
+    try {
+      setAiDialogKey(await api<boolean>("ai_approval_key_configured"));
+    } catch {
+      setAiDialogKey(false);
+    }
+    setAiEnableOnSave(false);
+    setAiDialogOpen(true);
+    setError("");
   }
   async function loadRuntime() {
     const request = ++loadRequest.current;
@@ -488,16 +564,20 @@ export function Settings({
   }
   return (
     <div className="settings-layout" aria-busy={saving}>
-      {error && !listsOpen && !rootsEditor && (
-        <p role="alert" className="error-inline">
-          {error}{" "}
-          {loadFailed && (
-            <button className="text-btn" onClick={() => void loadRuntime()}>
-              重试
-            </button>
-          )}
-        </p>
-      )}
+      {error &&
+        !listsOpen &&
+        !rootsEditor &&
+        !aiDialogOpen &&
+        !confirmDisableOpen && (
+          <p role="alert" className="error-inline">
+            {error}{" "}
+            {loadFailed && (
+              <button className="text-btn" onClick={() => void loadRuntime()}>
+                重试
+              </button>
+            )}
+          </p>
+        )}
       <section className="settings-section">
         <h2 className="settings-group-title">常规</h2>
         <div className="settings-card">
@@ -542,10 +622,7 @@ export function Settings({
       <section className="settings-section">
         <h2 className="settings-group-title">MCP</h2>
         <div className="settings-card">
-          <Row
-            title="自动启动 MCP 服务"
-            description="打开应用时自动启动服务。"
-          >
+          <Row title="自动启动 MCP 服务" description="打开应用时自动启动服务。">
             {runtimeToggle("mcp_auto_start", "自动启动 MCP 服务")}
           </Row>
           <Row
@@ -594,16 +671,10 @@ export function Settings({
               <option value="lite">简洁模式</option>
             </SelectField>
           </Row>
-          <Row
-            title="交互式终端"
-            description="允许 Agent 使用交互式终端。"
-          >
+          <Row title="交互式终端" description="允许 Agent 使用交互式终端。">
             {advancedToggle("terminal", "交互式终端")}
           </Row>
-          <Row
-            title="端口转发"
-            description="允许 Agent 创建和管理端口转发。"
-          >
+          <Row title="端口转发" description="允许 Agent 创建和管理端口转发。">
             {advancedToggle("port_forward", "端口转发")}
           </Row>
           <Row
@@ -612,10 +683,7 @@ export function Settings({
           >
             {advancedToggle("server_notes", "服务器备注")}
           </Row>
-          <Row
-            title="默认命令等待时间"
-            description="命令首次输出的等待时间。"
-          >
+          <Row title="默认命令等待时间" description="命令首次输出的等待时间。">
             {runtimeSelect(
               "command_wait_secs",
               "默认命令等待时间",
@@ -623,10 +691,7 @@ export function Settings({
               "秒",
             )}
           </Row>
-          <Row
-            title="保留执行会话"
-            description="超时后仍可继续读取命令输出。"
-          >
+          <Row title="保留执行会话" description="超时后仍可继续读取命令输出。">
             {runtimeToggle("retain_exec_session", "保留执行会话")}
           </Row>
         </div>
@@ -642,20 +707,14 @@ export function Settings({
           </Row>
           <Row
             title="删除保护"
-            description="禁止删除远端文件。"
+            description="主要约束文件工具中的删除操作，不等同于限制所有 Shell 删除行为。"
           >
             {runtimeToggle("deletion_protection", "删除保护")}
           </Row>
-          <Row
-            title="允许高危命令审批"
-            description="受保护命令需在应用中审批后才会执行。"
-          >
-            {runtimeToggle("approval_mode", "允许高危命令审批")}
+          <Row title="允许命令审批" description="受保护命令经过审批后执行。">
+            {runtimeToggle("approval_mode", "允许命令审批")}
           </Row>
-          <Row
-            title="受保护命令"
-            description="内置规则始终生效，可额外添加需要审批的命令。"
-          >
+          <Row title="受保护命令" description="管理内置与自定义规则。">
             <Button
               variant="outline"
               size="sm"
@@ -663,9 +722,45 @@ export function Settings({
               onClick={() => void openRules()}
             >
               <ShieldAlert size={14} />
-              管理受保护命令
+              管理规则
             </Button>
           </Row>
+          <Row
+            title="AI 自动审批"
+            description="使用大模型自动审核受保护命令，普通命令不会调用模型。"
+          >
+            <button
+              type="button"
+              className="setting-switch"
+              role="switch"
+              aria-label="AI 自动审批"
+              disabled={!runtime || saving}
+              aria-checked={aiApproval.enabled}
+              onClick={() => void toggleAiApproval()}
+            >
+              <span />
+            </button>
+          </Row>
+          {runtime?.ai_approval?.enabled && (
+            <Row
+              title="审批模型"
+              description={
+                aiApproval.model
+                  ? `当前模型：${aiApproval.model}`
+                  : "尚未配置模型，受保护命令将转人工审批。"
+              }
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!runtime || saving}
+                onClick={() => void openAiDialog()}
+              >
+                <Settings2 size={14} />
+                配置模型
+              </Button>
+            </Row>
+          )}
           {policy?.legacy_whitelist ? (
             <Row
               title="旧版白名单限制"
@@ -840,10 +935,7 @@ export function Settings({
           >
             {commandToggle("exec_disabled", "禁止命令执行")}
           </Row>
-          <Row
-            title="审批等待时间"
-            description="审批超时后自动拒绝。"
-          >
+          <Row title="审批等待时间" description="审批超时后自动拒绝。">
             {runtimeSelect(
               "approval_timeout_secs",
               "审批等待时间",
@@ -920,7 +1012,7 @@ export function Settings({
       </details>
       {rootsEditor && (
         <ModalFrame
-          className="settings-editor-dialog directory-roots-modal"
+          className="directory-roots-modal"
           width={640}
           onClose={() => {
             if (!saving && !pickingDirectories) {
@@ -945,31 +1037,19 @@ export function Settings({
               if (await updateRuntime(rootsEditor, paths)) setRootsEditor(null);
             }}
           >
-            <div className="modal-head settings-editor-head">
-              <DialogTitle>
-                {rootsEditor === "local_upload_roots"
+            <ModalHeader
+              title={
+                rootsEditor === "local_upload_roots"
                   ? "MCP 本地上传目录"
-                  : "MCP 本地下载目录"}
-              </DialogTitle>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label="关闭目录管理"
-                disabled={saving || pickingDirectories}
-                onClick={() => {
-                  setRootsEditor(null);
-                  setError("");
-                }}
-              >
-                <X size={16} />
-              </Button>
-            </div>
-            <div className="modal-body">
+                  : "MCP 本地下载目录"
+              }
+              subtitle="目录位于运行此应用的电脑，保存后生效。"
+            />
+            <ModalBody>
               <div className="directory-roots-toolbar">
                 <label htmlFor="local-roots-editor">
                   授权目录{" "}
-                  <span>
+                  <span className="tabular-nums">
                     {
                       new Set(
                         rootsDraft
@@ -1015,20 +1095,22 @@ export function Settings({
                   {error}
                 </p>
               )}
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
-              <Button
-                type="button"
-                variant="ghost"
-                className="settings-editor-reset"
-                disabled={saving || pickingDirectories}
-                onClick={() => {
-                  setRootsDraft("");
-                  setError("");
-                }}
-              >
-                清空目录
-              </Button>
+            </ModalBody>
+            <ModalFooter
+              leading={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={saving || pickingDirectories}
+                  onClick={() => {
+                    setRootsDraft("");
+                    setError("");
+                  }}
+                >
+                  清空目录
+                </Button>
+              }
+            >
               <Button
                 type="button"
                 variant="outline"
@@ -1043,13 +1125,13 @@ export function Settings({
               <Button type="submit" disabled={saving || pickingDirectories}>
                 {saving ? "保存中…" : "保存目录"}
               </Button>
-            </div>
+            </ModalFooter>
           </form>
         </ModalFrame>
       )}
       {listsOpen && (
         <ModalFrame
-          className="settings-editor-dialog command-list-modal"
+          className="command-list-modal"
           onClose={() => {
             if (!saving) {
               setListsOpen(false);
@@ -1060,74 +1142,101 @@ export function Settings({
         >
           <form
             className="modal-layout"
-            onSubmit={async (event) => {
+            onSubmit={(event) => {
               event.preventDefault();
-              const protected_commands =
-                parseProtectedCommandRules(protectedDraft);
-              if (!validProtectedCommandRules(protected_commands)) {
-                setError(
-                  `最多 ${MAX_COMMAND_RULES} 条，每行填写命令名或绝对路径，可带固定参数。不支持通配符和 Shell 语法。`,
-                );
+              if (disabledDraft.length > 0) {
+                const protected_commands =
+                  parseProtectedCommandRules(protectedDraft);
+                if (!validProtectedCommandRules(protected_commands)) {
+                  setError(
+                    `最多 ${MAX_COMMAND_RULES} 条，每行填写命令名或绝对路径，可带固定参数。不支持通配符和 Shell 语法。`,
+                  );
+                  return;
+                }
+                setError("");
+                setConfirmDisableOpen(true);
                 return;
               }
-              if (await updateCommand({ protected_commands })) {
-                setListsOpen(false);
-                setError("");
-              }
+              void saveRules();
             }}
           >
-            <div className="modal-head settings-editor-head">
-              <DialogTitle>受保护命令</DialogTitle>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="command-modal-close"
-                aria-label="关闭受保护命令管理"
-                disabled={saving}
-                onClick={() => {
-                  setListsOpen(false);
-                  setError("");
-                }}
-              >
-                <X size={18} />
-              </Button>
-            </div>
-            <div className="modal-body">
-              <div className="command-builtin">
+            <ModalHeader
+              title="受保护命令"
+              actions={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="icon-btn"
+                  aria-label="关闭受保护命令管理"
+                  disabled={saving}
+                  onClick={() => {
+                    setListsOpen(false);
+                    setError("");
+                  }}
+                >
+                  <X size={16} />
+                </Button>
+              }
+            />
+            <ModalBody>
+              <div className="rule-section-head">
                 <span className="command-editor-label">
-                  <span>
-                    <ShieldAlert size={14} />
-                    内置规则（只读，始终启用）
-                  </span>
-                  <small>{builtinRules.length} 条</small>
+                  <ShieldAlert size={14} />
+                  内置规则
                 </span>
-                <ul className="protected-rule-list">
-                  {builtinRules.map((rule) => (
-                    <li key={rule.command}>
-                      <code>
-                        {rule.command}
-                        {rule.arguments?.length
-                          ? ` ${rule.arguments.join(" / ")}`
-                          : ""}
-                      </code>
-                      <span>{rule.reason}</span>
-                    </li>
-                  ))}
-                  {!builtinRules.length && <li>正在加载内置规则…</li>}
-                </ul>
+                <small className="tabular-nums">
+                  {enabledBuiltinCount}/{builtinRules.length} 已启用
+                </small>
               </div>
-              <div
-                className="command-list-editors"
-                title="拖动右下角可调整输入区高度"
-              >
+              <ul className="builtin-rule-list">
+                {builtinRules.map((rule) => {
+                  const enabled = !disabledBuiltin.has(rule.id);
+                  return (
+                    <li
+                      key={rule.id}
+                      className={enabled ? "" : "rule-disabled"}
+                    >
+                      <div className="builtin-rule-copy">
+                        <code>{ruleLabel(rule)}</code>
+                        <span>{rule.reason}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="setting-switch"
+                        role="switch"
+                        aria-label={`${enabled ? "停用" : "启用"}内置规则 ${rule.command}`}
+                        aria-checked={enabled}
+                        disabled={saving}
+                        onClick={() =>
+                          setDisabledDraft((current) =>
+                            current.includes(rule.id)
+                              ? current.filter((id) => id !== rule.id)
+                              : [...current, rule.id],
+                          )
+                        }
+                      >
+                        <span />
+                      </button>
+                    </li>
+                  );
+                })}
+                {!builtinRules.length && <li>正在加载内置规则…</li>}
+              </ul>
+              {disabledDraft.length > 0 && (
+                <p className="rule-warning" role="status">
+                  已停用 {disabledDraft.length}{" "}
+                  项内置规则，对应命令可能未经审批直接执行。
+                </p>
+              )}
+              <div className="command-list-editors">
                 <label>
                   <span className="command-editor-label">
                     <span>
                       <ShieldBan size={14} />
                       自定义规则
                     </span>
-                    <small>
+                    <small className="tabular-nums">
                       {parseProtectedCommandRules(protectedDraft).length}
                       <em> / {MAX_COMMAND_RULES}</em>
                     </small>
@@ -1135,7 +1244,7 @@ export function Settings({
                   <Textarea
                     aria-label="自定义受保护命令"
                     className="mono"
-                    rows={8}
+                    rows={7}
                     placeholder={
                       "每行一条，按命令开头匹配\ndocker rmi\ndocker compose down\n/opt/tools/deploy"
                     }
@@ -1150,21 +1259,23 @@ export function Settings({
                   {error}
                 </p>
               )}
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
-              <Button
-                type="button"
-                variant="ghost"
-                className="settings-editor-reset"
-                disabled={saving}
-                onClick={() => {
-                  setProtectedDraft("");
-                  setError("");
-                }}
-              >
-                <RotateCcw size={13} />
-                清空自定义规则
-              </Button>
+            </ModalBody>
+            <ModalFooter
+              leading={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => {
+                    setDisabledDraft([]);
+                    setError("");
+                  }}
+                >
+                  <RotateCcw size={13} />
+                  恢复默认
+                </Button>
+              }
+            >
               <Button
                 type="button"
                 variant="outline"
@@ -1176,80 +1287,130 @@ export function Settings({
               >
                 取消
               </Button>
-              <Button
-                type="submit"
-                className="command-save-button"
-                disabled={saving}
-              >
+              <Button type="submit" disabled={saving}>
                 <Check size={15} />
                 {saving ? "保存中…" : "保存规则"}
               </Button>
-            </div>
+            </ModalFooter>
           </form>
         </ModalFrame>
       )}
+      {listsOpen && confirmDisableOpen && (
+        <ModalFrame
+          className="compact-modal"
+          width={440}
+          onClose={() => {
+            if (!saving) setConfirmDisableOpen(false);
+          }}
+        >
+          <ModalHeader title="确认停用内置规则" />
+          <ModalBody>
+            <p>
+              停用后，以下命令命中时将不再因内置规则触发审批，可能被直接执行：
+            </p>
+            <ul className="disabled-rule-names">
+              {builtinRules
+                .filter((rule) => disabledBuiltin.has(rule.id))
+                .map((rule) => (
+                  <li key={rule.id}>
+                    <code>{ruleLabel(rule)}</code>
+                  </li>
+                ))}
+            </ul>
+            <p className="rule-warning">
+              停用规则不会绕过只读模式、命令执行开关等基础安全检查。
+            </p>
+            {error && (
+              <p className="error-inline" role="alert">
+                {error}
+              </p>
+            )}
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              disabled={saving}
+              onClick={() => setConfirmDisableOpen(false)}
+            >
+              取消
+            </Button>
+            <Button disabled={saving} onClick={() => void saveRules()}>
+              {saving ? "保存中…" : "确认保存"}
+            </Button>
+          </ModalFooter>
+        </ModalFrame>
+      )}
+      {aiDialogOpen && runtime && (
+        <AiApprovalDialog
+          initial={aiApproval}
+          enableOnSave={aiEnableOnSave}
+          hasKey={aiDialogKey}
+          onClose={() => setAiDialogOpen(false)}
+          onSaved={(saved) => {
+            setRuntime(saved);
+            setAiDialogOpen(false);
+            setAiEnableOnSave(false);
+            setAiDialogKey(true);
+            setLoadFailed(false);
+            setError("");
+            window.dispatchEvent(new Event(RUNTIME_SETTINGS_CHANGED));
+          }}
+        />
+      )}
       {updateDialogOpen && (updateInfo || updateError) && (
         <ModalFrame className="compact-modal" onClose={closeUpdateDialog}>
-          <div className="modal-layout">
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>
-                  {updateInfo
-                    ? `发现新版本 v${updateInfo.version}`
-                    : "检查更新失败"}
-                </h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
-              {updateInfo?.date && (
-                <p className="audit-message">{updateInfo.date}</p>
-              )}
-              {updateInfo?.body ? (
-                <pre className="audit-code audit-output" tabIndex={0}>
-                  {updateInfo.body}
-                </pre>
-              ) : (
-                updateInfo && (
-                  <p className="audit-message">
-                    新版本已准备好，可以开始更新。
-                  </p>
-                )
-              )}
-              {updateError && (
-                <p className="error-inline" role="alert">
-                  {updateError}
-                </p>
-              )}
-              {installingUpdate && (
-                <p className="audit-message" role="status">
-                  {updateProgress?.total
-                    ? `已下载 ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%`
-                    : "正在准备更新…"}
-                </p>
-              )}
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
+          <ModalHeader
+            title={
+              updateInfo ? `发现新版本 v${updateInfo.version}` : "检查更新失败"
+            }
+          />
+          <ModalBody>
+            {updateInfo?.date && (
+              <p className="audit-message tabular-nums">{updateInfo.date}</p>
+            )}
+            {updateInfo?.body ? (
+              <pre className="audit-code audit-output" tabIndex={0}>
+                {updateInfo.body}
+              </pre>
+            ) : (
+              updateInfo && (
+                <p className="audit-message">新版本已准备好，可以开始更新。</p>
+              )
+            )}
+            {updateError && (
+              <p className="error-inline" role="alert">
+                {updateError}
+              </p>
+            )}
+            {installingUpdate && (
+              <p className="audit-message" role="status">
+                {updateProgress?.total
+                  ? `已下载 ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%`
+                  : "正在准备更新…"}
+              </p>
+            )}
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              disabled={installingUpdate}
+              onClick={closeUpdateDialog}
+            >
+              {updateInfo ? "取消" : "关闭"}
+            </Button>
+            {updateInfo ? (
               <Button
-                variant="outline"
                 disabled={installingUpdate}
-                onClick={closeUpdateDialog}
+                aria-busy={installingUpdate}
+                onClick={() => void startUpdate()}
               >
-                {updateInfo ? "取消" : "关闭"}
+                <Download size={15} />
+                {installingUpdate ? "更新中…" : "更新应用"}
               </Button>
-              {updateInfo ? (
-                <Button
-                  disabled={installingUpdate}
-                  aria-busy={installingUpdate}
-                  onClick={() => void startUpdate()}
-                >
-                  <Download size={15} />
-                  {installingUpdate ? "更新中…" : "更新应用"}
-                </Button>
-              ) : (
-                <Button onClick={() => void checkUpdates()}>重试</Button>
-              )}
-            </div>
-          </div>
+            ) : (
+              <Button onClick={() => void checkUpdates()}>重试</Button>
+            )}
+          </ModalFooter>
         </ModalFrame>
       )}
       {confirmMcpUpdate && (
@@ -1259,35 +1420,29 @@ export function Settings({
             if (!installingUpdate) void cancelUpdate();
           }}
         >
-          <div className="modal-layout">
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>更新前需要关闭 MCP 服务</h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
-              <p>
-                当前 MCP 服务正在运行。更新应用需要暂时停止 MCP 服务，已连接的
-                Agent 将断开，正在执行的 MCP 请求可能受到影响。
-              </p>
-              <p>更新完成后，可重新启动 MCP 服务。</p>
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
-              <Button
-                variant="outline"
-                disabled={installingUpdate}
-                onClick={() => void cancelUpdate()}
-              >
-                取消更新
-              </Button>
-              <Button
-                disabled={installingUpdate}
-                onClick={() => void installNow(true)}
-              >
-                关闭 MCP 并更新
-              </Button>
-            </div>
-          </div>
+          <ModalHeader title="更新前需要关闭 MCP 服务" />
+          <ModalBody>
+            <p>
+              当前 MCP 服务正在运行。更新应用需要暂时停止 MCP 服务，已连接的
+              Agent 将断开，正在执行的 MCP 请求可能受到影响。
+            </p>
+            <p>更新完成后，可重新启动 MCP 服务。</p>
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              disabled={installingUpdate}
+              onClick={() => void cancelUpdate()}
+            >
+              取消更新
+            </Button>
+            <Button
+              disabled={installingUpdate}
+              onClick={() => void installNow(true)}
+            >
+              关闭 MCP 并更新
+            </Button>
+          </ModalFooter>
         </ModalFrame>
       )}
       <footer className="settings-footer">

@@ -402,7 +402,64 @@ fn runtime_settings(state: Shared<'_>) -> model::RuntimeSettings {
 }
 #[tauri::command]
 fn protected_rules() -> serde_json::Value {
-    serde_json::json!({"builtin": security::policy::builtin_rules()})
+    let rules: Vec<serde_json::Value> = security::policy::BUILTIN_RULES
+        .iter()
+        .map(|rule| {
+            serde_json::json!({
+                "id": rule.id,
+                "command": rule.command,
+                "arguments": rule.arguments,
+                "reason": rule.reason,
+            })
+        })
+        .chain(std::iter::once(serde_json::json!({
+            "id": security::policy::MKFS_RULE_ID,
+            "command": "mkfs.*",
+            "arguments": [],
+            "reason": "Formats a filesystem; existing data is destroyed",
+        })))
+        .collect();
+    serde_json::json!({ "builtin": rules })
+}
+#[tauri::command]
+fn ai_approval_key_configured() -> bool {
+    matches!(config::read_ai_api_key(), Ok(Some(_)))
+}
+#[tauri::command]
+async fn save_ai_approval(
+    state: Shared<'_>,
+    settings: model::AiApprovalSettings,
+    api_key: Option<String>,
+) -> Result<model::RuntimeSettings, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || state.save_ai_approval(settings, api_key))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+#[tauri::command]
+async fn test_ai_approval(
+    mut settings: model::AiApprovalSettings,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    settings.base_url = settings.base_url.trim().to_string();
+    settings.model = settings.model.trim().to_string();
+    let key = match api_key
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => key,
+        None => tokio::task::spawn_blocking(config::read_ai_api_key)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "请填写 API Key".to_string())?,
+    };
+    settings.enabled = true;
+    security::ai_approval::validate_settings(&settings, &key).map_err(|e| format!("{e:#}"))?;
+    security::ai_approval::test_connection(&settings, &key)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
 fn list_exec_sessions(state: Shared<'_>) -> serde_json::Value {
@@ -786,6 +843,9 @@ pub fn run() {
             configure_mcp_client,
             runtime_settings,
             protected_rules,
+            ai_approval_key_configured,
+            save_ai_approval,
+            test_ai_approval,
             list_exec_sessions,
             list_port_forwards,
             delete_port_forward,

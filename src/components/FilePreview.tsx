@@ -14,7 +14,7 @@ import {
 import type { FileEntry, FilePreview as Preview } from "../types";
 import type { EditorStats } from "./CodeEditor";
 import { formatBytes } from "../transfers";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody } from "./ModalFrame";
 import { Button } from "./ui/button";
 
 const CodeEditor = lazy(() => import("./CodeEditor"));
@@ -145,211 +145,216 @@ export function FilePreview({
         if (editorEscape.current()) event.preventDefault();
       }}
     >
-      <div className="modal-head file-preview-head">
-        <span className="file-preview-icon">
-          <Code2 size={21} />
-        </span>
-        <div className="file-preview-heading">
-          <DialogTitle asChild>
-            <h2>
-              {entry.name}
-              {dirty && (
-                <span className="file-unsaved-dot" title="有未保存的修改" />
-              )}
-            </h2>
-          </DialogTitle>
-          <p title={entry.path}>{entry.path}</p>
-        </div>
-        <span className="file-preview-size">
-          {formatBytes(data?.bytes ?? entry.size)}
-        </span>
-        <Button variant="outline" size="sm" onClick={onDownload}>
-          <Download size={14} />
-          下载
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={expanded ? "还原窗口" : "放大窗口"}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="关闭文件预览"
-          disabled={saving}
-          onClick={close}
-        >
-          <X size={17} />
-        </Button>
-      </div>
-      <div className="file-preview-toolbar">
-        <div className="file-view-switch" role="group" aria-label="查看模式">
+      <ModalHeader
+        className="file-preview-head"
+        icon={<Code2 size={17} />}
+        title={
+          <>
+            {entry.name}
+            {dirty && (
+              <span className="file-unsaved-dot" title="有未保存的修改" />
+            )}
+          </>
+        }
+        subtitle={entry.path}
+        actions={
+          <>
+            <span className="file-preview-size">
+              {formatBytes(data?.bytes ?? entry.size)}
+            </span>
+            <Button variant="outline" size="sm" onClick={onDownload}>
+              <Download size={14} />
+              下载
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="icon-btn"
+              aria-label={expanded ? "还原窗口" : "放大窗口"}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="icon-btn"
+              aria-label="关闭文件预览"
+              disabled={saving}
+              onClick={close}
+            >
+              <X size={17} />
+            </Button>
+          </>
+        }
+      />
+      <ModalBody className="file-preview-content">
+        <div className="file-preview-toolbar">
+          <div className="file-view-switch" role="group" aria-label="查看模式">
+            <Button
+              variant={!editing ? "secondary" : "ghost"}
+              size="sm"
+              aria-pressed={!editing}
+              disabled={saving || loadingFull}
+              onClick={() => setEditing(false)}
+            >
+              <Eye size={14} />
+              预览
+            </Button>
+            {!readOnly && (
+              <Button
+                variant={editing ? "secondary" : "ghost"}
+                size="sm"
+                aria-pressed={editing}
+                disabled={!data || loading || loadingFull || saving}
+                onClick={() => void edit()}
+              >
+                {loadingFull ? (
+                  <LoaderCircle size={14} className="spinning" />
+                ) : (
+                  <Pencil size={14} />
+                )}
+                编辑
+              </Button>
+            )}
+          </div>
+          <span className="file-mode-label">
+            {readOnly
+              ? "只读模式"
+              : dirty
+                ? "有未保存的修改"
+                : editing
+                  ? "正在编辑远程文件"
+                  : "只读预览"}
+          </span>
           <Button
-            variant={!editing ? "secondary" : "ghost"}
+            variant="ghost"
             size="sm"
-            aria-pressed={!editing}
-            disabled={saving || loadingFull}
-            onClick={() => setEditing(false)}
+            aria-pressed={wrap}
+            disabled={!data}
+            onClick={() => setWrap(!wrap)}
           >
-            <Eye size={14} />
-            预览
+            <WrapText size={15} />
+            自动换行
           </Button>
           {!readOnly && (
             <Button
-              variant={editing ? "secondary" : "ghost"}
+              variant="default"
               size="sm"
-              aria-pressed={editing}
-              disabled={!data || loading || loadingFull || saving}
-              onClick={() => void edit()}
+              disabled={
+                !dirty || saving || loadingFull || !data || data.truncated
+              }
+              onClick={() => void save()}
             >
-              {loadingFull ? (
+              {saving ? (
                 <LoaderCircle size={14} className="spinning" />
               ) : (
-                <Pencil size={14} />
+                <Save size={14} />
               )}
-              编辑
+              {saving ? "保存中…" : "保存更改"}
             </Button>
           )}
         </div>
-        <span className="file-mode-label">
-          {readOnly
-            ? "只读模式"
-            : dirty
-              ? "有未保存的修改"
-              : editing
-                ? "正在编辑远程文件"
-                : "只读预览"}
-        </span>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-pressed={wrap}
-          disabled={!data}
-          onClick={() => setWrap(!wrap)}
-        >
-          <WrapText size={15} />
-          自动换行
-        </Button>
-        {!readOnly && (
-          <Button
-            variant="default"
-            size="sm"
-            disabled={
-              !dirty || saving || loadingFull || !data || data.truncated
-            }
-            onClick={() => void save()}
-          >
-            {saving ? (
-              <LoaderCircle size={14} className="spinning" />
-            ) : (
-              <Save size={14} />
+        {data?.truncated && (
+          <p className="file-preview-notice">
+            文件较大，仅预览前{" "}
+            {formatBytes(data.preview_limit_bytes ?? 20 * 1024 * 1024)}。
+            {readOnly
+              ? "下载可查看完整内容。"
+              : "点击编辑将先加载完整内容，加载成功后才可保存。"}
+          </p>
+        )}
+        {(error || localError) && (
+          <div className="file-preview-error" role="alert">
+            <span>{localError || error}</span>
+            {!data && !loading && (
+              <Button variant="outline" size="sm" onClick={onRetry}>
+                重试
+              </Button>
             )}
-            {saving ? "保存中…" : "保存更改"}
-          </Button>
+          </div>
         )}
-      </div>
-      {data?.truncated && (
-        <p className="file-preview-notice">
-          文件较大，仅预览前{" "}
-          {formatBytes(data.preview_limit_bytes ?? 20 * 1024 * 1024)}。
-          {readOnly
-            ? "下载可查看完整内容。"
-            : "点击编辑将先加载完整内容，加载成功后才可保存。"}
-        </p>
-      )}
-      {(error || localError) && (
-        <div className="file-preview-error" role="alert">
-          <span>{localError || error}</span>
-          {!data && !loading && (
-            <Button variant="outline" size="sm" onClick={onRetry}>
-              重试
-            </Button>
+        <div className="file-preview-body" aria-busy={loading || loadingFull}>
+          {loading ? (
+            <div className="file-preview-placeholder" role="status">
+              <LoaderCircle size={24} className="spinning" />
+              <span>正在读取远程文件…</span>
+            </div>
+          ) : data ? (
+            <Suspense
+              fallback={
+                <div className="file-preview-placeholder" role="status">
+                  正在加载代码视图…
+                </div>
+              }
+            >
+              <CodeEditor
+                filename={entry.path}
+                value={content}
+                readOnly={
+                  !editing || readOnly || saving || loadingFull || confirmClose
+                }
+                wrap={wrap}
+                onChange={setContent}
+                onSave={() => void save()}
+                onStats={setStats}
+                onLanguage={setLanguage}
+                onEscapeReady={(handler) => {
+                  editorEscape.current = handler;
+                }}
+              />
+            </Suspense>
+          ) : (
+            <div className="file-preview-placeholder">
+              <Code2 size={30} />
+              <span>暂时无法预览此文件，可重试或下载后查看。</span>
+            </div>
           )}
         </div>
-      )}
-      <div className="file-preview-body" aria-busy={loading || loadingFull}>
-        {loading ? (
-          <div className="file-preview-placeholder" role="status">
-            <LoaderCircle size={24} className="spinning" />
-            <span>正在读取远程文件…</span>
-          </div>
-        ) : data ? (
-          <Suspense
-            fallback={
-              <div className="file-preview-placeholder" role="status">
-                正在加载代码视图…
-              </div>
-            }
-          >
-            <CodeEditor
-              filename={entry.path}
-              value={content}
-              readOnly={
-                !editing || readOnly || saving || loadingFull || confirmClose
-              }
-              wrap={wrap}
-              onChange={setContent}
-              onSave={() => void save()}
-              onStats={setStats}
-              onLanguage={setLanguage}
-              onEscapeReady={(handler) => {
-                editorEscape.current = handler;
-              }}
-            />
-          </Suspense>
-        ) : (
-          <div className="file-preview-placeholder">
-            <Code2 size={30} />
-            <span>暂时无法预览此文件，可重试或下载后查看。</span>
+        {confirmClose && (
+          <div className="file-close-confirm" role="alert">
+            <div>
+              <strong>修改尚未保存</strong>
+              <p>关闭前保存更改，或放弃本次修改。</p>
+            </div>
+            <div className="file-close-actions">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={saving}
+                onClick={() => setConfirmClose(false)}
+              >
+                继续编辑
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={saving}
+                onClick={onClose}
+              >
+                放弃修改
+              </Button>
+              <Button
+                size="sm"
+                disabled={saving || readOnly}
+                onClick={() => void save(true)}
+              >
+                保存并关闭
+              </Button>
+            </div>
           </div>
         )}
-      </div>
-      {confirmClose && (
-        <div className="file-close-confirm" role="alert">
-          <div>
-            <strong>修改尚未保存</strong>
-            <p>关闭前保存更改，或放弃本次修改。</p>
-          </div>
-          <div className="file-close-actions">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={saving}
-              onClick={() => setConfirmClose(false)}
-            >
-              继续编辑
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              disabled={saving}
-              onClick={onClose}
-            >
-              放弃修改
-            </Button>
-            <Button
-              size="sm"
-              disabled={saving || readOnly}
-              onClick={() => void save(true)}
-            >
-              保存并关闭
-            </Button>
-          </div>
+        <div className="file-preview-status">
+          <span>
+            {language} · UTF-8 · {lineEnding}
+          </span>
+          <span>
+            {stats.lines.toLocaleString()} 行 · 第 {stats.line} 行，第{" "}
+            {stats.column} 列
+          </span>
+          <span>Ctrl/⌘ F 搜索{!readOnly && " · Ctrl/⌘ S 保存"}</span>
         </div>
-      )}
-      <div className="file-preview-status">
-        <span>
-          {language} · UTF-8 · {lineEnding}
-        </span>
-        <span>
-          {stats.lines.toLocaleString()} 行 · 第 {stats.line} 行，第{" "}
-          {stats.column} 列
-        </span>
-        <span>Ctrl/⌘ F 搜索{!readOnly && " · Ctrl/⌘ S 保存"}</span>
-      </div>
+      </ModalBody>
     </ModalFrame>
   );
 }

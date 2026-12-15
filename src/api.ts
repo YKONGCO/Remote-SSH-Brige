@@ -1,10 +1,12 @@
 import {
   defaultRuntimeSettings,
   defaultCommandPolicy,
+  defaultAiApprovalSettings,
   MAX_TRANSFER_MIB,
   validCommandRules,
   validProtectedCommandRules,
   type RuntimeSettings,
+  type AiApprovalSettings,
 } from "./runtime-settings";
 import { MAX_SERVER_NOTES_CHARS } from "./types";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -44,6 +46,57 @@ function shortId(): string {
 const demoTunnels: TunnelInfo[] = [];
 export const desktop = isTauri();
 let demoSettings = { ...defaultRuntimeSettings };
+let demoAiKeyConfigured = false;
+const demoApprovals: import("./types").ApprovalRequest[] = [];
+const demoBuiltinRules = [
+  ["rm", "rm", [], "Deletes files or directories; data may be unrecoverable"],
+  ["unlink", "unlink", [], "Removes a filesystem entry"],
+  ["rmdir", "rmdir", [], "Removes directories"],
+  ["shred", "shred", [], "Overwrites file contents irrecoverably"],
+  ["truncate", "truncate", [], "Can discard file contents"],
+  ["dd", "dd", [], "Can overwrite disks, devices or files"],
+  ["mkswap", "mkswap", [], "Reformats a swap device"],
+  ["wipefs", "wipefs", [], "Erases filesystem signatures"],
+  ["fdisk", "fdisk", [], "Modifies disk partitions"],
+  ["sfdisk", "sfdisk", [], "Modifies disk partitions"],
+  ["cfdisk", "cfdisk", [], "Modifies disk partitions"],
+  ["parted", "parted", [], "Modifies disk partitions"],
+  ["gdisk", "gdisk", [], "Modifies disk partitions"],
+  ["sgdisk", "sgdisk", [], "Modifies disk partitions"],
+  ["shutdown", "shutdown", [], "Powers off or restarts the machine"],
+  ["reboot", "reboot", [], "Restarts the machine"],
+  ["halt", "halt", [], "Stops the machine"],
+  ["poweroff", "poweroff", [], "Powers off the machine"],
+  ["init", "init", [], "Changes the system runlevel"],
+  ["telinit", "telinit", [], "Changes the system runlevel"],
+  ["kill", "kill", [], "Terminates processes"],
+  ["killall", "killall", [], "Terminates processes by name"],
+  ["pkill", "pkill", [], "Terminates processes by pattern"],
+  [
+    "chroot",
+    "chroot",
+    [],
+    "Changes the filesystem root and executes a command",
+  ],
+  [
+    "find",
+    "find",
+    ["-delete", "-exec", "-execdir", "-ok", "-okdir"],
+    "find may delete files or execute commands",
+  ],
+  [
+    "systemctl",
+    "systemctl",
+    ["reboot", "poweroff", "halt", "rescue", "emergency"],
+    "System power or rescue state changes",
+  ],
+  ["mkfs", "mkfs.*", [], "Formats a filesystem; existing data is destroyed"],
+].map(([id, command, args, reason]) => ({
+  id: String(id),
+  command: String(command),
+  arguments: args as string[],
+  reason: String(reason),
+}));
 const now = Date.now();
 const demoSessions: ExecSessionInfo[] = [
   {
@@ -336,21 +389,89 @@ export async function api<T = unknown>(
     throw new Error("请选择桌面应用中的文件夹，浏览器预览支持手动填写目录。");
   if (command === "runtime_settings") return structuredClone(demoSettings) as T;
   if (command === "protected_rules")
-    return {
-      builtin: [
-        { command: "rm", reason: "Deletes files or directories" },
-        { command: "dd", reason: "Can overwrite disks or devices" },
-        { command: "shutdown", reason: "Powers off or restarts the machine" },
-        {
-          command: "find",
-          arguments: ["-delete", "-exec", "-execdir", "-ok", "-okdir"],
-          reason: "find may delete files or execute commands",
-        },
-      ],
-    } as T;
-  if (command === "pending_approvals") return [] as T;
-  if (command === "resolve_approval")
-    throw new Error("操作审批需要在桌面应用中使用。");
+    return { builtin: structuredClone(demoBuiltinRules) } as T;
+  if (command === "ai_approval_key_configured") return demoAiKeyConfigured as T;
+  if (command === "test_ai_approval") {
+    const settings = args.settings as AiApprovalSettings;
+    const baseUrl = settings.base_url.trim();
+    if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://"))
+      throw new Error("AI API base URL must start with http:// or https://");
+    if (!settings.model.trim()) throw new Error("请填写模型名称");
+    if (!args.api_key && !demoAiKeyConfigured)
+      throw new Error("请填写 API Key");
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    return `连接成功 · ${settings.model.trim()} · 320ms` as T;
+  }
+  if (command === "save_ai_approval") {
+    const settings = args.settings as AiApprovalSettings;
+    if (!settings.base_url.trim().startsWith("http"))
+      throw new Error("AI API base URL must start with http:// or https://");
+    if (!settings.model.trim()) throw new Error("请填写模型名称");
+    if (settings.enabled && !args.api_key && !demoAiKeyConfigured)
+      throw new Error("AI 审批已启用，请先填写 API Key");
+    if (typeof args.api_key === "string" && args.api_key.trim())
+      demoAiKeyConfigured = true;
+    demoSettings = {
+      ...demoSettings,
+      ai_approval: {
+        enabled: settings.enabled,
+        base_url: settings.base_url.trim(),
+        model: settings.model.trim(),
+      },
+    };
+    return structuredClone(demoSettings) as T;
+  }
+  if (command === "pending_approvals") {
+    if (
+      typeof location !== "undefined" &&
+      new URLSearchParams(location.search).has("demoApproval")
+    ) {
+      if (!demoApprovals.length) {
+        const now = Date.now();
+        demoApprovals.push({
+          id: "ai-review-demo",
+          server_id: "demo-2",
+          server_name: "开发服务器",
+          host: "192.168.1.101:22",
+          username: "developer",
+          source: "mcp",
+          kind: "exec",
+          command: "kill 12345",
+          reason: "Terminates processes",
+          risk: "high",
+          matched_rules: [
+            {
+              source: "builtin",
+              rule_id: "kill",
+              command: "kill",
+              reason: "Terminates processes",
+            },
+          ],
+          command_bytes: 10,
+          command_sha256: "9f2c".repeat(16),
+          server_sha256: "7a1b".repeat(16),
+          workdir: "/home/developer/project",
+          created_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 96000).toISOString(),
+          decided_by: "desktop",
+          ai_review: {
+            model: "gpt-4.1-mini",
+            decision: "manual",
+            reason: "无法确认目标进程的用途，需要人工判断。",
+            elapsed_ms: 820,
+            elapsed_display: "820ms",
+          },
+        });
+      }
+      return structuredClone(demoApprovals) as T;
+    }
+    return [] as T;
+  }
+  if (command === "resolve_approval") {
+    const index = demoApprovals.findIndex((item) => item.id === args.id);
+    if (index >= 0) demoApprovals.splice(index, 1);
+    return undefined as T;
+  }
   if (command === "save_runtime_settings") {
     const next = args.settings as RuntimeSettings;
     const ranges = {
@@ -401,10 +522,18 @@ export async function api<T = unknown>(
     )
       throw new Error("高级 MCP 工具设置无效");
     if (
+      !next.ai_approval ||
+      typeof next.ai_approval.enabled !== "boolean" ||
+      typeof next.ai_approval.base_url !== "string" ||
+      typeof next.ai_approval.model !== "string"
+    )
+      throw new Error("AI 审批设置无效");
+    if (
       next.command_policy &&
       (!validProtectedCommandRules(
         next.command_policy.protected_commands ?? [],
       ) ||
+        !Array.isArray(next.command_policy.disabled_builtin_rules) ||
         (next.command_policy.legacy_whitelist != null &&
           !validCommandRules(next.command_policy.legacy_whitelist)))
     )

@@ -7,7 +7,7 @@ import { useRefreshRequest } from "../refresh";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { SelectField } from "./SelectField";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { CompactTime } from "./CompactTime";
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 
@@ -334,18 +334,20 @@ export function PortForwards({
       </div>
       {deleting && (
         <ModalFrame
-          className="confirm-modal"
-          width={480}
+          className="compact-modal confirm-modal"
+          width={460}
           onClose={() => {
             if (!deleteBusy) setDeleting(null);
           }}
         >
-          <DialogTitle>删除端口转发记录</DialogTitle>
-          <p>
-            删除 {deleting.server_name} 的 {deleting.local_port} →{" "}
-            {deleting.remote_port} 转发记录？删除后无法恢复。
-          </p>
-          <div className="dialog-actions">
+          <ModalHeader title="删除端口转发记录" />
+          <ModalBody>
+            <p>
+              删除 {deleting.server_name} 的 {deleting.local_port} →{" "}
+              {deleting.remote_port} 转发记录？删除后无法恢复。
+            </p>
+          </ModalBody>
+          <ModalFooter>
             <Button
               variant="outline"
               disabled={deleteBusy}
@@ -372,7 +374,7 @@ export function PortForwards({
             >
               {deleteBusy ? "正在删除…" : "删除记录"}
             </Button>
-          </div>
+          </ModalFooter>
         </ModalFrame>
       )}
       {creating && (
@@ -382,65 +384,72 @@ export function PortForwards({
             if (!busy) setCreating(false);
           }}
         >
-          <form onSubmit={open} className="tunnel-form">
-            <DialogTitle>新建端口转发</DialogTitle>
-            <label>
-              服务器
-              <SelectField
-                aria-label="转发服务器"
-                value={serverId}
-                onValueChange={setServerId}
-              >
-                {servers
-                  .filter((s) => s.enabled)
-                  .map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} · {s.host}
-                    </option>
-                  ))}
-              </SelectField>
-            </label>
-            <label>
-              本地端口
-              <Input
-                aria-label="本地端口"
-                type="number"
-                min={0}
-                max={65535}
-                required
-                value={localPort}
-                onChange={(e) => setLocalPort(e.target.value)}
-              />
-            </label>
-            <p>本地监听地址为 127.0.0.1；端口填 0 自动分配。</p>
-            <label>
-              远端地址
-              <SelectField
-                aria-label="远端地址"
-                value={remoteHost}
-                onValueChange={setRemoteHost}
-              >
-                <option value="127.0.0.1">127.0.0.1</option>
-                <option value="::1">::1（IPv6）</option>
-              </SelectField>
-            </label>
-            <label>
-              远端端口
-              <Input
-                aria-label="远端端口"
-                type="number"
-                min={1}
-                max={65535}
-                required
-                value={remotePort}
-                onChange={(e) => setRemotePort(e.target.value)}
-              />
-            </label>
-            <p>
-              远端地址指 SSH 服务器自身。历史记录会保留；重启应用后转发会关闭。
-            </p>
-            {formError && <p role="alert">{formError}</p>}
-            <div className="dialog-actions">
+          <form onSubmit={open} className="modal-layout tunnel-form">
+            <ModalHeader title="新建端口转发" />
+            <ModalBody>
+              <label>
+                服务器
+                <SelectField
+                  aria-label="转发服务器"
+                  value={serverId}
+                  onValueChange={setServerId}
+                >
+                  {servers
+                    .filter((s) => s.enabled)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} · {s.host}
+                      </option>
+                    ))}
+                </SelectField>
+              </label>
+              <label>
+                本地端口
+                <Input
+                  aria-label="本地端口"
+                  type="number"
+                  min={0}
+                  max={65535}
+                  required
+                  value={localPort}
+                  onChange={(e) => setLocalPort(e.target.value)}
+                />
+              </label>
+              <p>本地监听地址为 127.0.0.1；端口填 0 自动分配。</p>
+              <label>
+                远端地址
+                <SelectField
+                  aria-label="远端地址"
+                  value={remoteHost}
+                  onValueChange={setRemoteHost}
+                >
+                  <option value="127.0.0.1">127.0.0.1</option>
+                  <option value="::1">::1（IPv6）</option>
+                </SelectField>
+              </label>
+              <label>
+                远端端口
+                <Input
+                  aria-label="远端端口"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  required
+                  value={remotePort}
+                  onChange={(e) => setRemotePort(e.target.value)}
+                />
+              </label>
+              <p>
+                远端地址指 SSH
+                服务器自身。历史记录会保留；重启应用后转发会关闭。
+              </p>
+              {formError && (
+                <p className="error-inline" role="alert">
+                  {formError}
+                </p>
+              )}
+            </ModalBody>
+            <ModalFooter>
               <Button
                 type="button"
                 variant="outline"
@@ -452,7 +461,7 @@ export function PortForwards({
               <Button type="submit" disabled={busy || !serverId}>
                 {busy ? "正在创建…" : "创建转发"}
               </Button>
-            </div>
+            </ModalFooter>
           </form>
         </ModalFrame>
       )}

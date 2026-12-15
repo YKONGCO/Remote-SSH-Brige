@@ -142,13 +142,198 @@ impl AppState {
         if previous.approval_mode && !settings.approval_mode {
             self.approvals.cancel_all();
         }
+        if crate::security::security_digest(&previous)
+            != crate::security::security_digest(&settings)
+        {
+            self.approvals.cancel_all();
+        }
         if previous.approval_mode != settings.approval_mode {
             self.mcp_sessions.notify_tools_changed();
         }
         if previous.mcp_tool_mode != settings.mcp_tool_mode {
             self.mcp_sessions.notify_tools_changed();
         }
+        self.log_settings_change(&previous, &settings);
         Ok(settings)
+    }
+
+    fn log_settings_change(&self, previous: &RuntimeSettings, next: &RuntimeSettings) {
+        let mut parts = Vec::new();
+        let old_policy = previous.effective_command_policy();
+        let new_policy = next.effective_command_policy();
+        let old_disabled = old_policy.disabled_builtin_rules.clone();
+        let new_disabled = new_policy.disabled_builtin_rules.clone();
+        if old_disabled != new_disabled {
+            let name = |id: &str| {
+                if id == crate::security::policy::MKFS_RULE_ID {
+                    return "mkfs.*".to_string();
+                }
+                crate::security::policy::builtin_rules()
+                    .iter()
+                    .find(|rule| rule.id == id)
+                    .map(|rule| rule.command.to_string())
+                    .unwrap_or_else(|| id.to_string())
+            };
+            let disabled: Vec<String> = new_disabled
+                .iter()
+                .filter(|id| !old_disabled.contains(id))
+                .map(|id| name(id))
+                .collect();
+            let enabled: Vec<String> = old_disabled
+                .iter()
+                .filter(|id| !new_disabled.contains(id))
+                .map(|id| name(id))
+                .collect();
+            if !disabled.is_empty() {
+                parts.push(format!("停用内置规则：{}", disabled.join("、")));
+            }
+            if !enabled.is_empty() {
+                parts.push(format!("启用内置规则：{}", enabled.join("、")));
+            }
+        }
+        if previous.ai_approval.enabled != next.ai_approval.enabled {
+            parts.push(if next.ai_approval.enabled {
+                "开启 AI 自动审批".to_string()
+            } else {
+                "关闭 AI 自动审批".to_string()
+            });
+        } else if previous.ai_approval != next.ai_approval {
+            parts.push("更新 AI 审批模型配置".to_string());
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let op = Operation {
+            kind: "settings_change".into(),
+            command: parts.join("；"),
+            ..Default::default()
+        };
+        let result = Ok(json!({
+            "settings_change": {
+                "disabled_builtin_rules": new_policy.disabled_builtin_rules,
+                "ai_approval_enabled": next.ai_approval.enabled,
+                "ai_approval_model": next.ai_approval.model,
+                "ai_approval_base_url": next.ai_approval.base_url,
+            }
+        }));
+        if let Err(error) = self.log_event(
+            &Server::default(),
+            "desktop",
+            &op,
+            &result,
+            0,
+            AuditEventKind::ToolCall,
+        ) {
+            eprintln!("Audit write failed for settings change: {error:#}");
+        }
+    }
+
+    pub fn save_ai_approval(
+        &self,
+        mut ai_approval: crate::model::AiApprovalSettings,
+        api_key: Option<String>,
+    ) -> Result<RuntimeSettings> {
+        ai_approval.base_url = ai_approval.base_url.trim().to_string();
+        ai_approval.model = ai_approval.model.trim().to_string();
+        ai_approval.validate()?;
+        let new_key = api_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty());
+        let previous_key = crate::config::read_ai_api_key()?;
+        anyhow::ensure!(
+            !ai_approval.enabled || new_key.is_some() || previous_key.is_some(),
+            "AI 审批已启用，请先填写 API Key"
+        );
+        if let Some(key) = &new_key {
+            crate::config::write_ai_api_key(key)?;
+        }
+        let next = {
+            let mut settings = self.settings.lock().unwrap().clone();
+            settings.ai_approval = ai_approval;
+            settings
+        };
+        match self.save_settings(next) {
+            Ok(saved) => Ok(saved),
+            Err(error) => {
+                if new_key.is_some() {
+                    if let Err(restore) =
+                        crate::config::restore_ai_api_key_value(previous_key.as_deref())
+                    {
+                        anyhow::bail!("{error:#}；恢复 API Key 失败：{restore}");
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn log_ai_approval(
+        &self,
+        server: &Server,
+        op: &Operation,
+        source: &str,
+        assessment: &crate::security::policy::Assessment,
+        review: &crate::security::AiReviewView,
+        approved: bool,
+        request_id: &str,
+    ) -> Result<()> {
+        let server_sha256 = {
+            use sha2::{Digest, Sha256};
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&server.without_notes())?)
+            )
+        };
+        let command_sha256 = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(op.command.as_bytes()))
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let payload = json!({"approval": {
+            "request_id": request_id,
+            "status": if approved { "approved" } else { "rejected" },
+            "approved": approved,
+            "kind": "exec",
+            "request_source": source,
+            "decision_by": "ai",
+            "ai_model": review.model,
+            "ai_decision": review.decision,
+            "ai_reason": review.reason,
+            "ai_elapsed_ms": review.elapsed_ms,
+            "ai_fallback": review.fallback,
+            "server_name": server.name,
+            "host": format!("{}:{}", server.host, server.port),
+            "username": server.username,
+            "command": op.command,
+            "reason": assessment.reason,
+            "risk": assessment.risk,
+            "matched_rules": assessment.matched_rules,
+            "workdir": op.workdir,
+            "requested_at": now,
+            "decided_at": now,
+            "expires_at": null,
+            "command_bytes": op.command.len(),
+            "command_sha256": command_sha256,
+            "server_sha256": server_sha256,
+        }});
+        let audit_op = Operation {
+            kind: if approved {
+                "security_approve".into()
+            } else {
+                "security_reject".into()
+            },
+            server_id: server.id.clone(),
+            command: op.command.clone(),
+            ..Default::default()
+        };
+        self.log_event(
+            server,
+            source,
+            &audit_op,
+            &Ok(payload),
+            review.elapsed_ms,
+            AuditEventKind::ApprovalDecision,
+        )
     }
     pub fn snapshot(&self) -> Value {
         self.snapshot_with_audits(true)
@@ -233,7 +418,11 @@ impl AppState {
                 "requested_at":view.created_at,"decided_at":chrono::Utc::now().to_rfc3339(),"expires_at":view.expires_at,
                 "workdir":view.workdir,
                 "command_bytes":view.command_bytes,"command_sha256":view.command_sha256,
-                "server_sha256":view.server_sha256
+                "server_sha256":view.server_sha256,
+                "ai_model":view.ai_review.as_ref().map(|r| r.model.clone()).unwrap_or_default(),
+                "ai_decision":view.ai_review.as_ref().map(|r| r.decision.clone()),
+                "ai_reason":view.ai_review.as_ref().map(|r| r.reason.clone()),
+                "ai_elapsed_ms":view.ai_review.as_ref().map(|r| r.elapsed_ms),
             }})), 0, AuditEventKind::ApprovalDecision)
         }).map(|_| ())
     }

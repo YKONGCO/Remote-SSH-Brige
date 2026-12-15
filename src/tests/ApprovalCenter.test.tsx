@@ -62,7 +62,7 @@ test("approval requires an explicit decision and renders remote commands as iner
   const user = userEvent.setup();
   const onResolved = vi.fn();
   render(<ApprovalCenter enabled onResolved={onResolved} />);
-  await screen.findByRole("dialog", { name: "审批命令执行" });
+  await screen.findByRole("dialog", { name: "命令审批" });
   expect(screen.getByText(mock.pending[0].command)).toBeTruthy();
   expect(screen.getByText("/srv/app")).toBeTruthy();
   expect(screen.getByText("高（命中内置受保护规则）")).toBeTruthy();
@@ -110,4 +110,28 @@ test("approval entry with no requests links to protected command settings", asyn
   await user.click(screen.getByRole("button", { name: "打开安全设置" }));
   expect(settings).toHaveBeenCalledOnce();
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("manual fallback shows AI review while keeping technical details collapsed", async () => {
+  setup([
+    {
+      ...pending(),
+      ai_review: {
+        model: "gpt-4.1-mini",
+        decision: "manual",
+        reason: "命令涉及生产目录清理，需要人工确认",
+        elapsed_ms: 812,
+        elapsed_display: "812ms",
+      },
+    },
+  ]);
+  render(<ApprovalCenter enabled onResolved={vi.fn()} />);
+  await screen.findByRole("dialog", { name: "命令审批" });
+  expect(screen.getByText("AI 转人工复核")).toBeTruthy();
+  expect(screen.getByText("AI 审批意见")).toBeTruthy();
+  expect(screen.getByText("命令涉及生产目录清理，需要人工确认")).toBeTruthy();
+  expect(screen.getByText(/gpt-4\.1-mini/)).toBeTruthy();
+  const details = document.querySelector("details.approval-details");
+  expect(details?.hasAttribute("open")).toBe(false);
+  expect(screen.queryByText(/SHA-256/)).toBeNull();
 });

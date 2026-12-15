@@ -1,11 +1,22 @@
 export const MAX_TRANSFER_MIB = 8_589_934_591;
 export const RUNTIME_SETTINGS_CHANGED = "runtime-settings-changed";
-export const SETTINGS_VERSION = 7;
+export const SETTINGS_VERSION = 8;
 export interface CommandPolicy {
   protected_commands: string[];
+  disabled_builtin_rules: string[];
   exec_disabled: boolean;
   legacy_whitelist?: string[] | null;
 }
+export interface AiApprovalSettings {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+}
+export const defaultAiApprovalSettings: AiApprovalSettings = {
+  enabled: false,
+  base_url: "",
+  model: "",
+};
 export const MAX_COMMAND_RULES = 4096;
 export function parseProtectedCommandRules(value: string): string[] {
   return [
@@ -54,13 +65,20 @@ export function validProtectedCommandRules(rules: unknown) {
 }
 export const defaultCommandPolicy: CommandPolicy = {
   protected_commands: [],
+  disabled_builtin_rules: [],
   exec_disabled: false,
   legacy_whitelist: null,
 };
 export function effectiveCommandPolicy(
   settings: RuntimeSettings,
 ): CommandPolicy {
-  return { ...defaultCommandPolicy, ...settings.command_policy };
+  const policy = settings.command_policy;
+  return {
+    ...defaultCommandPolicy,
+    ...policy,
+    protected_commands: policy?.protected_commands ?? [],
+    disabled_builtin_rules: [...(policy?.disabled_builtin_rules ?? [])],
+  };
 }
 export interface AdvancedMcpTools {
   terminal: boolean;
@@ -85,6 +103,7 @@ export interface RuntimeSettings {
   mcp_port: number;
   deletion_protection: boolean;
   command_policy?: CommandPolicy | null;
+  ai_approval: AiApprovalSettings;
   remote_read_only: boolean;
   approval_mode: boolean;
   approval_timeout_secs: number;
@@ -130,6 +149,7 @@ export const defaultRuntimeSettings: RuntimeSettings = {
   mcp_host: "127.0.0.1",
   mcp_port: 18920,
   deletion_protection: true,
+  ai_approval: { ...defaultAiApprovalSettings },
   remote_read_only: false,
   approval_mode: true,
   approval_timeout_secs: 120,
@@ -151,6 +171,7 @@ export type NumericRuntimeSetting = {
 }[keyof RuntimeSettings];
 
 export interface BuiltinRule {
+  id: string;
   command: string;
   arguments?: string[];
   reason: string;

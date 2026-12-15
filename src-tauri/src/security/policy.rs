@@ -26,6 +26,8 @@ pub struct RuleMatch {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub argument: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -63,6 +65,7 @@ impl Assessment {
 
 #[derive(Clone, Serialize, Debug)]
 pub struct BuiltinRule {
+    pub id: &'static str,
     pub command: &'static str,
 
     #[serde(skip_serializing_if = "is_empty_slice")]
@@ -72,139 +75,208 @@ pub struct BuiltinRule {
 
 pub const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
+        id: "rm",
         command: "rm",
         arguments: &[],
         reason: "Deletes files or directories; data may be unrecoverable",
     },
     BuiltinRule {
+        id: "unlink",
         command: "unlink",
         arguments: &[],
         reason: "Removes a filesystem entry",
     },
     BuiltinRule {
+        id: "rmdir",
         command: "rmdir",
         arguments: &[],
         reason: "Removes directories",
     },
     BuiltinRule {
+        id: "shred",
         command: "shred",
         arguments: &[],
         reason: "Overwrites file contents irrecoverably",
     },
     BuiltinRule {
+        id: "truncate",
         command: "truncate",
         arguments: &[],
         reason: "Can discard file contents",
     },
     BuiltinRule {
+        id: "dd",
         command: "dd",
         arguments: &[],
         reason: "Can overwrite disks, devices or files",
     },
     BuiltinRule {
+        id: "mkswap",
         command: "mkswap",
         arguments: &[],
         reason: "Reformats a swap device",
     },
     BuiltinRule {
+        id: "wipefs",
         command: "wipefs",
         arguments: &[],
         reason: "Erases filesystem signatures",
     },
     BuiltinRule {
+        id: "fdisk",
         command: "fdisk",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "sfdisk",
         command: "sfdisk",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "cfdisk",
         command: "cfdisk",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "parted",
         command: "parted",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "gdisk",
         command: "gdisk",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "sgdisk",
         command: "sgdisk",
         arguments: &[],
         reason: "Modifies disk partitions",
     },
     BuiltinRule {
+        id: "shutdown",
         command: "shutdown",
         arguments: &[],
         reason: "Powers off or restarts the machine",
     },
     BuiltinRule {
+        id: "reboot",
         command: "reboot",
         arguments: &[],
         reason: "Restarts the machine",
     },
     BuiltinRule {
+        id: "halt",
         command: "halt",
         arguments: &[],
         reason: "Stops the machine",
     },
     BuiltinRule {
+        id: "poweroff",
         command: "poweroff",
         arguments: &[],
         reason: "Powers off the machine",
     },
     BuiltinRule {
+        id: "init",
         command: "init",
         arguments: &[],
         reason: "Changes the system runlevel",
     },
     BuiltinRule {
+        id: "telinit",
         command: "telinit",
         arguments: &[],
         reason: "Changes the system runlevel",
     },
     BuiltinRule {
+        id: "kill",
         command: "kill",
         arguments: &[],
         reason: "Terminates processes",
     },
     BuiltinRule {
+        id: "killall",
         command: "killall",
         arguments: &[],
         reason: "Terminates processes by name",
     },
     BuiltinRule {
+        id: "pkill",
         command: "pkill",
         arguments: &[],
         reason: "Terminates processes by pattern",
     },
     BuiltinRule {
+        id: "chroot",
         command: "chroot",
         arguments: &[],
         reason: "Changes the filesystem root and executes a command",
     },
     BuiltinRule {
+        id: "find",
         command: "find",
         arguments: &["-delete", "-exec", "-execdir", "-ok", "-okdir"],
         reason: "find may delete files or execute commands",
     },
     BuiltinRule {
+        id: "systemctl",
         command: "systemctl",
         arguments: &["reboot", "poweroff", "halt", "rescue", "emergency"],
         reason: "System power or rescue state changes",
     },
 ];
 
+pub const MKFS_RULE_ID: &str = "mkfs";
+
 pub fn builtin_rules() -> &'static [BuiltinRule] {
     BUILTIN_RULES
+}
+
+pub fn is_builtin_rule_id(id: &str) -> bool {
+    id == MKFS_RULE_ID || BUILTIN_RULES.iter().any(|rule| rule.id == id)
+}
+
+pub fn builtin_rule_label(rule: &BuiltinRule) -> String {
+    if rule.arguments.is_empty() {
+        rule.command.to_string()
+    } else {
+        format!("{} {}", rule.command, rule.arguments.join(" / "))
+    }
+}
+
+pub fn requires_manual_approval(assessment: &Assessment) -> bool {
+    assessment.uncertain
+        || assessment.matched_rules.iter().any(|rule| {
+            rule.source == "analysis"
+                || rule.rule_id.as_deref().is_some_and(|id| {
+                    matches!(
+                        id,
+                        "mkfs"
+                            | "dd"
+                            | "wipefs"
+                            | "mkswap"
+                            | "fdisk"
+                            | "sfdisk"
+                            | "cfdisk"
+                            | "parted"
+                            | "gdisk"
+                            | "sgdisk"
+                            | "shutdown"
+                            | "reboot"
+                            | "halt"
+                            | "poweroff"
+                            | "init"
+                            | "telinit"
+                            | "chroot"
+                    )
+                })
+        })
 }
 
 #[derive(Default)]
@@ -403,23 +475,14 @@ fn inspect_command(
         uncertain(analysis, "<unknown>", "Cannot determine the command name");
         return Ok(());
     };
-    if has_dynamic(name) {
-        let raw: String = text(name, source).chars().take(200).collect();
-        uncertain(
-            analysis,
-            &raw,
-            "Dynamic command names cannot be statically verified",
-        );
-        analysis.commands.push(raw);
-        return Ok(());
-    }
+    let name_dynamic = has_dynamic(name);
     let mut words = shlex::split(text(name, source))
         .filter(|words| !words.is_empty())
         .unwrap_or_else(|| vec![text(name, source).to_string()]);
     if words.is_empty() {
         return Ok(());
     }
-    let mut dynamic = vec![false; words.len()];
+    let mut dynamic = vec![name_dynamic; words.len()];
     let mut cursor = node.walk();
     for argument in node.children_by_field_name("argument", &mut cursor) {
         let raw = text(argument, source);
@@ -435,6 +498,23 @@ fn inspect_command(
 
 fn basename(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+fn resolve_home_command(word: &str) -> Option<String> {
+    let tail = word
+        .strip_prefix("$HOME/")
+        .or_else(|| word.strip_prefix("${HOME}/"))?;
+    if tail.is_empty() || tail.ends_with('/') {
+        return None;
+    }
+    if !tail
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/_.+-:@%,".contains(c))
+    {
+        return None;
+    }
+    let name = basename(tail);
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
 }
 
 pub(crate) fn trusted_executable(name: &str) -> bool {
@@ -469,17 +549,40 @@ fn inspect_words(
     let Some(first) = words.first() else {
         return Ok(());
     };
-    let name = basename(first);
     let args = &words[1..];
     analysis.commands.push(first.clone());
 
-    if dynamic.first() == Some(&true) || first.chars().any(|c| "$`*?[]{}".contains(c)) {
+    let dynamic_name = dynamic.first() == Some(&true);
+    let resolved = if dynamic_name {
+        resolve_home_command(first)
+    } else {
+        None
+    };
+    if (dynamic_name && resolved.is_none())
+        || (!dynamic_name && first.chars().any(|c| "$`*?[]{}".contains(c)))
+    {
         uncertain(
             analysis,
             first,
             "Dynamic command names cannot be statically verified",
         );
         return Ok(());
+    }
+    let dynamic_path = resolved.is_some();
+    let name = resolved.as_deref().unwrap_or_else(|| basename(first));
+
+    if dynamic_path {
+        if let Some(rule) = policy.protected_commands.iter().find(|rule| {
+            protected_rule_words(rule)
+                .next()
+                .is_some_and(|command| command.contains('/') && basename(command) == name)
+        }) {
+            uncertain(
+                analysis,
+                first,
+                format!("Dynamic command path could match protected rule '{rule}'"),
+            );
+        }
     }
 
     let mut possible_rule = None;
@@ -510,6 +613,7 @@ fn inspect_words(
                 command: name.to_string(),
                 reason: format!("'{rule}' is protected by a user rule"),
                 argument: None,
+                rule_id: None,
             });
             break;
         }
@@ -523,7 +627,7 @@ fn inspect_words(
     }
 
     for rule in BUILTIN_RULES {
-        if rule.command != name {
+        if rule.command != name || policy.disabled_builtin_rules.iter().any(|id| id == rule.id) {
             continue;
         }
         let matched = args.iter().enumerate().find(|(index, arg)| {
@@ -535,6 +639,7 @@ fn inspect_words(
                 command: name.to_string(),
                 reason: rule.reason.into(),
                 argument: matched.map(|(_, arg)| arg.clone()),
+                rule_id: Some(rule.id.to_string()),
             });
         } else if dynamic.iter().skip(1).any(|argument| *argument) {
             uncertain(
@@ -544,12 +649,18 @@ fn inspect_words(
             );
         }
     }
-    if name.starts_with("mkfs.") {
+    if name.starts_with("mkfs.")
+        && !policy
+            .disabled_builtin_rules
+            .iter()
+            .any(|id| id == MKFS_RULE_ID)
+    {
         analysis.matches.push(RuleMatch {
             source: "builtin",
             command: name.to_string(),
             reason: "Formats a filesystem; existing data is destroyed".into(),
             argument: None,
+            rule_id: Some(MKFS_RULE_ID.to_string()),
         });
     }
 
@@ -562,6 +673,7 @@ fn inspect_words(
                     "'{name}' is outside the preserved legacy allowlist and requires approval"
                 ),
                 argument: None,
+                rule_id: None,
             });
         } else if let Some(reason) = legacy_argument_violation(name, words) {
             analysis.matches.push(RuleMatch {
@@ -569,6 +681,7 @@ fn inspect_words(
                 command: name.to_string(),
                 reason,
                 argument: None,
+                rule_id: None,
             });
         }
     }
@@ -748,6 +861,7 @@ fn uncertain(analysis: &mut Analysis, command: &str, reason: impl Into<String>) 
         command: command.to_string(),
         reason: reason.into(),
         argument: None,
+        rule_id: None,
     });
 }
 
@@ -977,6 +1091,38 @@ mod tests {
     }
 
     #[test]
+    fn disabled_builtin_rules_stop_matching_while_user_rules_still_apply() {
+        let policy = CommandPolicy {
+            disabled_builtin_rules: vec!["rm".into(), MKFS_RULE_ID.into()],
+            ..Default::default()
+        };
+        let removed = classify("rm -rf /tmp/x", policy.clone());
+        assert_eq!(removed.decision, Decision::Allow, "{removed:?}");
+        assert!(removed.matched_rules.is_empty());
+        let filesystem = classify("mkfs.ext4 /dev/sdb1", policy.clone());
+        assert_eq!(filesystem.decision, Decision::Allow, "{filesystem:?}");
+        assert!(filesystem.matched_rules.is_empty());
+        let still_active = classify("dd if=/dev/zero of=/dev/sda", policy.clone());
+        assert_eq!(still_active.decision, Decision::RequireApproval);
+        assert!(still_active
+            .matched_rules
+            .iter()
+            .any(|rule| rule.source == "builtin"));
+        let custom = CommandPolicy {
+            protected_commands: vec!["rm".into()],
+            ..policy
+        };
+        let covered = classify("rm -rf /tmp/x", custom);
+        assert_eq!(covered.decision, Decision::RequireApproval);
+        assert!(covered
+            .matched_rules
+            .iter()
+            .any(|rule| rule.source == "user"));
+        let rule = classify("rm -rf /tmp/x", CommandPolicy::default());
+        assert_eq!(rule.matched_rules[0].rule_id.as_deref(), Some("rm"));
+    }
+
+    #[test]
     fn user_rules_add_protection_without_disabling_builtins() {
         let result = classify(
             "curl https://example.com",
@@ -1175,5 +1321,95 @@ mod tests {
         );
         assert_eq!(result.decision, Decision::RequireApproval);
         assert!(result.commands.iter().any(|command| command == "rm"));
+    }
+
+    #[test]
+    fn home_relative_paths_resolve_to_command_names_for_rule_matching() {
+        for command in [
+            "$HOME/.local/bin/uv pip install requests",
+            "${HOME}/bin/python train.py",
+            "~/bin/python train.py",
+            "\"${HOME}/bin/python\" train.py",
+            "nohup $HOME/bin/python train.py",
+            "env A=1 $HOME/bin/python train.py",
+            "sudo $HOME/bin/python train.py",
+            "bash -c '$HOME/bin/python train.py'",
+        ] {
+            let result = classify(command, CommandPolicy::default());
+            assert_eq!(result.decision, Decision::Allow, "{command}: {result:?}");
+            assert!(!result.uncertain, "{command}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn resolved_home_paths_still_match_rules_and_keep_dynamic_names_uncertain() {
+        for command in [
+            "$HOME/bin/rm file",
+            "${HOME}/bin/rm -rf /tmp/x",
+            "\"$HOME/bin/rm\" file",
+            "nohup $HOME/bin/rm -f /tmp/x",
+            "env A=1 $HOME/bin/rm -f /tmp/x",
+            "sudo $HOME/bin/rm -f /tmp/x",
+            "bash -c '$HOME/bin/rm -f /tmp/x'",
+        ] {
+            let result = classify(command, CommandPolicy::default());
+            assert_eq!(
+                result.decision,
+                Decision::RequireApproval,
+                "{command}: {result:?}"
+            );
+            assert!(
+                result
+                    .matched_rules
+                    .iter()
+                    .any(|rule| rule.source == "builtin" && rule.command == "rm"),
+                "{command}: {result:?}"
+            );
+            assert!(!result.uncertain, "{command}: {result:?}");
+        }
+        for command in [
+            "$COMMAND",
+            "$HOME/bin/$COMMAND",
+            "${HOME}/bin/$COMMAND",
+            "$HOME/bin/rm$SUFFIX",
+            "./bin/py*",
+            "$HOME/bin/py*",
+            "$(printf rm) file",
+            "\"$HOME/bin/$COMMAND\"",
+        ] {
+            let result = classify(command, CommandPolicy::default());
+            assert_eq!(
+                result.decision,
+                Decision::RequireApproval,
+                "{command}: {result:?}"
+            );
+            assert!(result.uncertain, "{command}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_home_paths_cannot_bypass_user_rules() {
+        let by_name = CommandPolicy {
+            protected_commands: vec!["python".into()],
+            ..Default::default()
+        };
+        let result = classify("$HOME/bin/python train.py", by_name);
+        assert_eq!(result.decision, Decision::RequireApproval);
+        assert!(result
+            .matched_rules
+            .iter()
+            .any(|rule| rule.source == "user"));
+        assert!(!result.uncertain);
+
+        let by_path = CommandPolicy {
+            protected_commands: vec!["/opt/tools/report".into()],
+            ..Default::default()
+        };
+        let possible = classify("$HOME/bin/report", by_path.clone());
+        assert_eq!(possible.decision, Decision::RequireApproval);
+        assert!(possible.uncertain);
+
+        let unrelated = classify("$HOME/.local/bin/uv pip list", by_path);
+        assert_eq!(unrelated.decision, Decision::Allow, "{unrelated:?}");
     }
 }

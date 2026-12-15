@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { usePreferences } from "../preferences";
 import { SelectField } from "./SelectField";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Button } from "./ui/button";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -365,38 +365,30 @@ export function Terminals({
           }}
           className="compact-modal"
         >
-          <div className="modal-layout">
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>关闭终端会话？</h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
-              <p>
-                「{closing.name}」的 SSH 通道将关闭。前台进程可能随会话结束。
-              </p>
-            </div>
-            <div className="modal-foot">
-              <Button
-                variant="outline"
-                size="sm"
-                className="btn"
-                disabled={!!closingId}
-                onClick={() => setClosing(null)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                className="btn danger-fill"
-                disabled={!!closingId}
-                onClick={() => void close(closing)}
-              >
-                {closingId ? "正在关闭…" : "关闭会话"}
-              </Button>
-            </div>
-          </div>
+          <ModalHeader title="关闭终端会话？" />
+          <ModalBody>
+            <p>「{closing.name}」的 SSH 通道将关闭。前台进程可能随会话结束。</p>
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              className="btn"
+              disabled={!!closingId}
+              onClick={() => setClosing(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="btn danger-fill"
+              disabled={!!closingId}
+              onClick={() => void close(closing)}
+            >
+              {closingId ? "正在关闭…" : "关闭会话"}
+            </Button>
+          </ModalFooter>
         </ModalFrame>
       )}
     </>

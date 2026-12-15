@@ -6,6 +6,40 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 pub(crate) const CREDENTIAL_SERVICE: &str = "dev.remotedesk.ssh";
+pub(crate) const AI_API_KEY_ACCOUNT: &str = "ai_approval_api_key";
+
+pub fn read_ai_api_key() -> Result<Option<String>> {
+    match keyring::Entry::new(CREDENTIAL_SERVICE, AI_API_KEY_ACCOUNT)?.get_password() {
+        Ok(password) if !password.is_empty() => Ok(Some(password)),
+        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn write_ai_api_key(key: &str) -> Result<()> {
+    keyring::Entry::new(CREDENTIAL_SERVICE, AI_API_KEY_ACCOUNT)?
+        .set_password(key)
+        .context("Cannot save AI approval API key in system credential storage")
+}
+
+fn restore_ai_api_key(previous: Option<&str>) -> Option<String> {
+    let entry = match keyring::Entry::new(CREDENTIAL_SERVICE, AI_API_KEY_ACCOUNT) {
+        Ok(entry) => entry,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    let result = match previous {
+        Some(key) => entry.set_password(key),
+        None => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    result.err().map(|error| format!("{error:#}"))
+}
+
+pub(crate) fn restore_ai_api_key_value(previous: Option<&str>) -> std::result::Result<(), String> {
+    restore_ai_api_key(previous).map_or(Ok(()), Err)
+}
 
 fn validate_notes(notes: &str) -> Result<()> {
     anyhow::ensure!(

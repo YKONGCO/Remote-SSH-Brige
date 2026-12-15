@@ -8,7 +8,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 import { EnvironmentGroup } from "./EnvironmentGroup";
 import { Checkbox } from "./ui/checkbox";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 import { Button } from "./ui/button";
@@ -213,28 +213,24 @@ export function ServerModal({
           }
         }}
       >
-        <div className="modal-head">
-          <div className="heading-icon">
-            <ServerIcon size={21} />
-          </div>
-          <div>
-            <DialogTitle asChild>
-              <h2>{server.id ? "编辑服务器" : "添加服务器"}</h2>
-            </DialogTitle>
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="关闭"
-            disabled={busy}
-          >
-            <X size={20} />
-          </Button>
-        </div>
-        <div className="modal-body">
+        <ModalHeader
+          title={server.id ? "编辑服务器" : "添加服务器"}
+          icon={<ServerIcon size={17} />}
+          actions={
+            <Button
+              variant="ghost"
+              size="icon"
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              aria-label="关闭"
+              disabled={busy}
+            >
+              <X size={16} />
+            </Button>
+          }
+        />
+        <ModalBody>
           <div className="section-label">基本信息</div>
           <div className="form-grid">
             <label>
@@ -649,6 +645,7 @@ export function ServerModal({
                   type="button"
                   variant="ghost"
                   size="icon"
+                  className="icon-btn"
                   aria-label="清空 PATH"
                   title="清空 PATH"
                   disabled={busy || identityChanged || pathRows.length === 0}
@@ -693,6 +690,7 @@ export function ServerModal({
                     type="button"
                     variant="ghost"
                     size="icon"
+                    className="icon-btn"
                     aria-label={"删除 PATH 目录 " + (index + 1)}
                     disabled={busy || identityChanged}
                     onClick={() =>
@@ -712,8 +710,8 @@ export function ServerModal({
               {error}
             </div>
           )}
-        </div>
-        <div className="modal-foot">
+        </ModalBody>
+        <ModalFooter>
           <Button
             variant="outline"
             size="sm"
@@ -733,7 +731,7 @@ export function ServerModal({
             {saving ? "正在保存…" : "保存服务器"}
             <ArrowRight size={15} />
           </Button>
-        </div>
+        </ModalFooter>
       </form>
     </ModalFrame>
   );

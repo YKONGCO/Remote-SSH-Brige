@@ -9,7 +9,7 @@ import {
   execSessionStatusLabels,
 } from "../exec-sessions";
 import { CompactTime } from "./CompactTime";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
@@ -253,6 +253,7 @@ export function ExecSessions({
                       <Button
                         variant="ghost"
                         size="icon"
+                        className="icon-btn"
                         aria-label={`查看执行会话 ${item.session_id}`}
                         title="查看输出"
                         onClick={(e) => {
@@ -266,6 +267,7 @@ export function ExecSessions({
                         <Button
                           variant="ghost"
                           size="icon"
+                          className="icon-btn"
                           aria-label={`关闭执行会话 ${item.session_id}`}
                           title="关闭会话"
                           onClick={(e) => {
@@ -357,10 +359,8 @@ export function ExecSessions({
               }
             }}
           >
-            <div className="modal-head">
-              <DialogTitle>关闭执行会话</DialogTitle>
-            </div>
-            <div className="modal-body">
+            <ModalHeader title="关闭执行会话" />
+            <ModalBody>
               <pre className="audit-code">
                 {closing.command || closing.session_id}
               </pre>
@@ -373,8 +373,8 @@ export function ExecSessions({
                   {closeError}
                 </p>
               )}
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
+            </ModalBody>
+            <ModalFooter>
               <Button
                 type="button"
                 variant="outline"
@@ -386,7 +386,7 @@ export function ExecSessions({
               <Button type="submit" disabled={busy}>
                 {busy ? "关闭中…" : "关闭会话"}
               </Button>
-            </div>
+            </ModalFooter>
           </form>
         </ModalFrame>
       )}
@@ -517,18 +517,21 @@ function SessionDetails({
   return (
     <ModalFrame width={860} onClose={onClose}>
       <div className="modal-layout exec-session-detail-layout">
-        <div className="modal-head">
-          <DialogTitle>执行会话输出</DialogTitle>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="关闭执行会话详情"
-            onClick={onClose}
-          >
-            <X size={16} />
-          </Button>
-        </div>
-        <div className="modal-body">
+        <ModalHeader
+          title="执行会话输出"
+          actions={
+            <Button
+              variant="ghost"
+              size="icon"
+              className="icon-btn"
+              aria-label="关闭执行会话详情"
+              onClick={onClose}
+            >
+              <X size={16} />
+            </Button>
+          }
+        />
+        <ModalBody>
           <div className="audit-detail-meta">
             <span>{session.server_name || session.server_id}</span>
             <span>{session.source === "mcp" ? "MCP" : "手动操作"}</span>
@@ -606,15 +609,15 @@ function SessionDetails({
               {view.output || (loading ? "正在读取…" : "（无输出）")}
             </pre>
           </section>
-        </div>
-        <div className="modal-foot flex gap-2 justify-end">
+        </ModalBody>
+        <ModalFooter>
           {view.status === "running" && (
             <Button variant="outline" onClick={onCloseSession}>
               关闭会话
             </Button>
           )}
           <Button onClick={onClose}>关闭</Button>
-        </div>
+        </ModalFooter>
       </div>
     </ModalFrame>
   );

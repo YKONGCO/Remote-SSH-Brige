@@ -1,3 +1,4 @@
+pub mod ai_approval;
 pub mod policy;
 
 use crate::model::{Operation, RuntimeSettings, Server};
@@ -67,6 +68,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AiReviewView {
+    pub model: String,
+    pub decision: String,
+    pub reason: String,
+    pub elapsed_ms: u64,
+    pub elapsed_display: String,
+    #[serde(default)]
+    pub fallback: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ApprovalView {
     pub id: String,
@@ -88,6 +100,60 @@ pub struct ApprovalView {
     pub workdir: String,
     pub created_at: String,
     pub expires_at: String,
+    pub decided_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_review: Option<AiReviewView>,
+    #[serde(skip)]
+    pub security_digest: String,
+}
+
+pub fn security_digest(settings: &RuntimeSettings) -> String {
+    let value = serde_json::json!({
+        "command_policy": settings.effective_command_policy(),
+        "approval_mode": settings.approval_mode,
+        "ai_approval": settings.ai_approval,
+        "remote_read_only": settings.remote_read_only,
+        "deletion_protection": settings.deletion_protection,
+    });
+    sha256_hex(&serde_json::to_vec(&value).unwrap_or_default())
+}
+
+fn approval_view(
+    server: &Server,
+    op: &Operation,
+    assessment: &Assessment,
+    source: &str,
+    timeout_secs: u64,
+    revision_value: u64,
+    decided_by: &str,
+    ai_review: Option<AiReviewView>,
+    security_digest: &str,
+) -> Result<ApprovalView> {
+    let server_sha256 = sha256_hex(&serde_json::to_vec(&server.without_notes())?);
+    Ok(ApprovalView {
+        id: String::new(),
+        server_id: server.id.clone(),
+        server_name: server.name.clone(),
+        host: format!("{}:{}", server.host, server.port),
+        username: server.username.clone(),
+        source: source.into(),
+        kind: "exec".into(),
+        command: op.command.clone(),
+        workdir: op.workdir.clone(),
+        reason: assessment.reason.clone().unwrap_or_default(),
+        risk: assessment.risk.unwrap_or("unknown").into(),
+        matched_rules: assessment.matched_rules.clone(),
+        command_bytes: op.command.len(),
+        command_sha256: sha256_hex(op.command.as_bytes()),
+        server_sha256,
+        revision_value,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
+            .to_rfc3339(),
+        decided_by: decided_by.into(),
+        ai_review,
+        security_digest: security_digest.into(),
+    })
 }
 
 enum ApprovalDecision {
@@ -178,6 +244,8 @@ impl ApprovalQueue {
         source: &str,
         timeout_secs: u64,
         revision_value: u64,
+        ai_review: Option<AiReviewView>,
+        security_digest: &str,
     ) -> Result<ApprovalView> {
         anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
@@ -193,27 +261,17 @@ impl ApprovalQueue {
             .as_bytes(),
         );
         let (tx, rx) = oneshot::channel();
-        let mut view = ApprovalView {
-            id: String::new(),
-            server_id: server.id.clone(),
-            server_name: server.name.clone(),
-            host: format!("{}:{}", server.host, server.port),
-            username: server.username.clone(),
-            source: source.into(),
-            kind: "exec".into(),
-            command: op.command.clone(),
-            workdir: op.workdir.clone(),
-            reason: assessment.reason.clone().unwrap_or_default(),
-            risk: assessment.risk.unwrap_or("unknown").into(),
-            matched_rules: assessment.matched_rules.clone(),
-            command_bytes: op.command.len(),
-            command_sha256: sha256_hex(op.command.as_bytes()),
-            server_sha256,
+        let mut view = approval_view(
+            server,
+            op,
+            assessment,
+            source,
+            timeout_secs,
             revision_value,
-            created_at: chrono::Utc::now().to_rfc3339(),
-            expires_at: (chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64))
-                .to_rfc3339(),
-        };
+            "desktop",
+            ai_review,
+            security_digest,
+        )?;
         let id;
         {
             let mut pending = self.pending.lock().unwrap();
@@ -259,6 +317,34 @@ impl ApprovalQueue {
             )),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_with_ai(
+        &self,
+        server: &Server,
+        op: &Operation,
+        assessment: &Assessment,
+        source: &str,
+        revision_value: u64,
+        ai_review: AiReviewView,
+        security_digest: &str,
+    ) -> Result<ApprovalView> {
+        let mut view = approval_view(
+            server,
+            op,
+            assessment,
+            source,
+            0,
+            revision_value,
+            "ai",
+            Some(ai_review),
+            security_digest,
+        )?;
+        view.id = crate::id::generate_unique(|candidate| {
+            Ok(self.pending.lock().unwrap().contains_key(candidate))
+        })?;
+        Ok(view)
+    }
 }
 
 struct PendingGuard<'a> {
@@ -297,6 +383,8 @@ mod tests {
                     "mcp",
                     5,
                     0,
+                    None,
+                    "digest",
                 )
                 .await
         });
@@ -340,6 +428,8 @@ mod tests {
                     "mcp",
                     30,
                     0,
+                    None,
+                    "digest",
                 )
                 .await
         });
@@ -377,6 +467,8 @@ mod tests {
                     "mcp",
                     30,
                     7,
+                    None,
+                    "digest",
                 )
                 .await
         });

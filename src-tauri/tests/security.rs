@@ -49,6 +49,49 @@ fn ordinary_commands_run_without_an_allowlist() {
 }
 
 #[test]
+fn home_prefixed_command_paths_keep_static_rule_checks_without_bypassing_dynamic_names() {
+    let allow = CommandPolicy::default();
+    for command in [
+        "$HOME/.local/bin/uv pip install requests",
+        "${HOME}/bin/python train.py",
+        "nohup $HOME/bin/python train.py",
+        "env A=1 $HOME/bin/python train.py",
+    ] {
+        assert_eq!(
+            decision(command, allow.clone()),
+            Decision::Allow,
+            "{command}"
+        );
+    }
+    for command in [
+        "$HOME/bin/rm file",
+        "${HOME}/bin/rm -rf /tmp/x",
+        "nohup $HOME/bin/rm -f /tmp/x",
+        "$COMMAND",
+        "$HOME/bin/$COMMAND",
+        "echo $(rm file)",
+        "./bin/py*",
+    ] {
+        assert_eq!(
+            decision(command, allow.clone()),
+            Decision::RequireApproval,
+            "{command}"
+        );
+    }
+    let protected = CommandPolicy {
+        protected_commands: vec!["/opt/tools/report".into()],
+        ..Default::default()
+    };
+    let possible = assess("$HOME/bin/report", &settings_with(protected.clone()));
+    assert_eq!(possible.decision, Decision::RequireApproval);
+    assert!(possible.uncertain);
+    assert_eq!(
+        decision("$HOME/.local/bin/uv pip list", protected),
+        Decision::Allow
+    );
+}
+
+#[test]
 fn builtin_protection_requires_approval_and_user_rules_only_add_protection() {
     let policy = CommandPolicy {
         protected_commands: vec!["curl".into()],
@@ -241,7 +284,7 @@ fn version_four_settings_keep_their_execution_preferences() {
     assert_eq!(settings.command_wait_secs, 45);
     assert!(settings.retain_exec_session);
     assert!(settings.advanced_mcp_tools.server_notes);
-    assert_eq!(settings.settings_version, 7);
+    assert_eq!(settings.settings_version, 8);
 }
 
 #[test]
@@ -387,6 +430,8 @@ async fn approval_is_single_use_cancellable_and_fails_closed_when_journaling_fai
                 "mcp",
                 30,
                 0,
+                None,
+                "digest",
             )
             .await
     });

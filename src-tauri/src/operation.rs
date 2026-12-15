@@ -223,7 +223,106 @@ async fn execute_exec(
             );
         }
         crate::security::policy::Decision::RequireApproval if source == "mcp" => {
-            if !op.approval_request {
+            let security_digest = crate::security::security_digest(&settings);
+            let revision_value = route.revision_value();
+            let mut ai_review: Option<crate::security::AiReviewView> = None;
+            if settings.ai_approval.enabled {
+                let review = ai_review_for_command(&server, &op, &assessment, &settings).await;
+                let review_view: crate::security::AiReviewView = review.clone().into();
+                match review.decision {
+                    crate::security::ai_approval::AiDecision::Approve => {
+                        let live_settings = state.settings.lock().unwrap().clone();
+                        let live = match state.server(&server.id) {
+                            Ok(live) => live,
+                            Err(error) => {
+                                return exec_failure(&state, &server, &op, source, start, error)
+                            }
+                        };
+                        let unchanged = crate::security::security_digest(&live_settings)
+                            == security_digest
+                            && serde_json::to_value(live.without_notes())?
+                                == serde_json::to_value(server.without_notes())?
+                            && route.is_current()
+                            && route.revision_value() == revision_value;
+                        if !unchanged {
+                            return exec_failure(
+                                &state,
+                                &server,
+                                &op,
+                                source,
+                                start,
+                                crate::error::error(
+                                    "SOURCE_CHANGED",
+                                    "Security settings or server configuration changed during AI review; approval is invalid",
+                                ),
+                            );
+                        }
+                        match state.approvals.approve_with_ai(
+                            &server,
+                            &op,
+                            &assessment,
+                            source,
+                            revision_value,
+                            review_view.clone(),
+                            &security_digest,
+                        ) {
+                            Ok(view) => {
+                                if let Err(error) = state.log_ai_approval(
+                                    &server,
+                                    &op,
+                                    source,
+                                    &assessment,
+                                    &review_view,
+                                    true,
+                                    &view.id,
+                                ) {
+                                    eprintln!("Audit write failed for AI approval: {error:#}");
+                                }
+                                approval = Some(view);
+                            }
+                            Err(error) => {
+                                return exec_failure(&state, &server, &op, source, start, error)
+                            }
+                        }
+                    }
+                    crate::security::ai_approval::AiDecision::Reject => {
+                        let request_id = crate::id::generate();
+                        if let Err(error) = state.log_ai_approval(
+                            &server,
+                            &op,
+                            source,
+                            &assessment,
+                            &review_view,
+                            false,
+                            &request_id,
+                        ) {
+                            eprintln!("Audit write failed for AI rejection: {error:#}");
+                        }
+                        return exec_failure(
+                            &state,
+                            &server,
+                            &op,
+                            source,
+                            start,
+                            crate::error::error_with_details(
+                                "APPROVAL_REJECTED",
+                                "AI approval rejected this command; it was not executed",
+                                serde_json::json!({
+                                    "reason": review_view.reason,
+                                    "risk": assessment.risk,
+                                    "matched_rules": assessment.matched_rules,
+                                    "ai_review": review_view,
+                                    "command_sent": false,
+                                    "outcome_unknown": false,
+                                }),
+                            ),
+                        );
+                    }
+                    crate::security::ai_approval::AiDecision::Manual => {
+                        ai_review = Some(review_view);
+                    }
+                }
+            } else if !op.approval_request {
                 return exec_failure(
                     &state,
                     &server,
@@ -247,81 +346,96 @@ async fn execute_exec(
                     ),
                 );
             }
-
-            let revision_value = route.revision_value();
-            let view = match state
-                .approvals
-                .request(
-                    &server,
-                    &op,
-                    &assessment,
-                    source,
-                    settings.approval_timeout_secs,
-                    revision_value,
-                )
-                .await
-                .map_err(|error| crate::error::with_stage(error, "approval"))
-            {
-                Ok(view) => view,
-                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-            };
-            let live = match state.server(&server.id) {
-                Ok(live) => live,
-                Err(error) => return exec_failure(&state, &server, &op, source, start, error),
-            };
-            if serde_json::to_value(live.without_notes())?
-                != serde_json::to_value(server.without_notes())?
-            {
-                return exec_failure(
-                    &state,
-                    &server,
-                    &op,
-                    source,
-                    start,
-                    crate::error::error(
-                        "SOURCE_CHANGED",
-                        "Server configuration changed; approval is invalid",
-                    ),
-                );
+            if approval.is_none() {
+                let view = match state
+                    .approvals
+                    .request(
+                        &server,
+                        &op,
+                        &assessment,
+                        source,
+                        settings.approval_timeout_secs,
+                        revision_value,
+                        ai_review.clone(),
+                        &security_digest,
+                    )
+                    .await
+                    .map_err(|error| crate::error::with_stage(error, "approval"))
+                {
+                    Ok(view) => view,
+                    Err(error) => return exec_failure(&state, &server, &op, source, start, error),
+                };
+                let live = match state.server(&server.id) {
+                    Ok(live) => live,
+                    Err(error) => return exec_failure(&state, &server, &op, source, start, error),
+                };
+                if serde_json::to_value(live.without_notes())?
+                    != serde_json::to_value(server.without_notes())?
+                {
+                    return exec_failure(
+                        &state,
+                        &server,
+                        &op,
+                        source,
+                        start,
+                        crate::error::error(
+                            "SOURCE_CHANGED",
+                            "Server configuration changed; approval is invalid",
+                        ),
+                    );
+                }
+                if view.command != op.command
+                    || view.workdir != op.workdir
+                    || view.server_id != live.id
+                    || view.revision_value != route.revision_value()
+                {
+                    return exec_failure(
+                        &state,
+                        &server,
+                        &op,
+                        source,
+                        start,
+                        crate::error::error(
+                            "SOURCE_CHANGED",
+                            "Approval does not match this command; it was not executed",
+                        ),
+                    );
+                }
+                let live_settings = state.settings.lock().unwrap().clone();
+                if view.security_digest != crate::security::security_digest(&live_settings) {
+                    return exec_failure(
+                        &state,
+                        &server,
+                        &op,
+                        source,
+                        start,
+                        crate::error::error(
+                            "SOURCE_CHANGED",
+                            "Security settings changed; approval is invalid",
+                        ),
+                    );
+                }
+                if let Err(error) = crate::security::check(&live_settings, &op, source)
+                    .map_err(|error| crate::error::with_stage(error, "policy"))
+                {
+                    return exec_failure(&state, &server, &op, source, start, error);
+                }
+                let fresh = crate::security::policy::assess(&op.command, &live_settings);
+                if fresh.decision == crate::security::policy::Decision::Deny {
+                    return exec_failure(
+                        &state,
+                        &server,
+                        &op,
+                        source,
+                        start,
+                        crate::error::error(
+                            "COMMAND_POLICY_DENIED",
+                            "Command policy changed after approval; the command was not executed",
+                        ),
+                    );
+                }
+                approval = Some(view);
             }
-            if view.command != op.command
-                || view.workdir != op.workdir
-                || view.server_id != live.id
-                || view.revision_value != route.revision_value()
-            {
-                return exec_failure(
-                    &state,
-                    &server,
-                    &op,
-                    source,
-                    start,
-                    crate::error::error(
-                        "SOURCE_CHANGED",
-                        "Approval does not match this command; it was not executed",
-                    ),
-                );
-            }
-            let live_settings = state.settings.lock().unwrap().clone();
-            if let Err(error) = crate::security::check(&live_settings, &op, source)
-                .map_err(|error| crate::error::with_stage(error, "policy"))
-            {
-                return exec_failure(&state, &server, &op, source, start, error);
-            }
-            let fresh = crate::security::policy::assess(&op.command, &live_settings);
-            if fresh.decision == crate::security::policy::Decision::Deny {
-                return exec_failure(
-                    &state,
-                    &server,
-                    &op,
-                    source,
-                    start,
-                    crate::error::error(
-                        "COMMAND_POLICY_DENIED",
-                        "Command policy changed after approval; the command was not executed",
-                    ),
-                );
-            }
-            approval = Some(view);
         }
         crate::security::policy::Decision::RequireApproval
         | crate::security::policy::Decision::Allow => {}
@@ -355,6 +469,55 @@ async fn execute_exec(
         result
     })
     .await?
+}
+
+async fn ai_review_for_command(
+    server: &Server,
+    op: &Operation,
+    assessment: &crate::security::policy::Assessment,
+    settings: &RuntimeSettings,
+) -> crate::security::ai_approval::AiReview {
+    use crate::security::ai_approval::{self, AiReview};
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    if assessment.uncertain || crate::security::policy::requires_manual_approval(assessment) {
+        return AiReview::manual_fallback(
+            "存在无法静态确认的风险或系统级破坏性操作，已转人工审批",
+            elapsed(),
+        );
+    }
+    if ai_approval::contains_sensitive(&op.command) {
+        return AiReview::manual_fallback("命令可能包含敏感信息，已转人工审批", elapsed());
+    }
+    let key = match crate::config::read_ai_api_key() {
+        Ok(Some(key)) => key,
+        Ok(None) => return AiReview::manual_fallback("尚未配置 API Key，已转人工审批", elapsed()),
+        Err(error) => {
+            return AiReview::manual_fallback(
+                format!("无法读取 API Key，已转人工审批：{error:#}"),
+                elapsed(),
+            )
+        }
+    };
+    let mut rules = Vec::new();
+    for rule in &assessment.matched_rules {
+        if !rules.contains(&rule.command) {
+            rules.push(rule.command.clone());
+        }
+    }
+    let context = ai_approval::build_context(
+        &server.name,
+        &op.command,
+        &op.workdir,
+        rules,
+        assessment.uncertain,
+    );
+    match ai_approval::review(&settings.ai_approval, &key, &context).await {
+        Ok(review) => review,
+        Err(error) => {
+            AiReview::manual_fallback(format!("AI 审批不可用，已转人工审批：{error:#}"), elapsed())
+        }
+    }
 }
 
 fn exec_failure(

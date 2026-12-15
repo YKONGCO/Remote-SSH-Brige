@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { AuditDeleteRange, AuditPage, AuditQuery } from "../types";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Button } from "./ui/button";
 import { AuditTimeFilter } from "./AuditTimeFilter";
 
@@ -78,43 +78,46 @@ export function AuditDeleteDialog({
         if (!busy) onClose();
       }}
     >
-      <div className="audit-delete-heading">
-        <DialogTitle>删除操作记录</DialogTitle>
-        <p>删除所选日期内的全部记录，无法恢复。</p>
-      </div>
-      <AuditTimeFilter
-        query={{ ...dates, category: "all", search: "", offset: 0, limit: 1 }}
-        onChange={setDates}
-        placeholder="选择日期范围"
-        disabled={busy}
-        onOpenChange={setPicking}
+      <ModalHeader
+        title="删除操作记录"
+        subtitle="删除所选日期内的全部记录，无法恢复。"
       />
-      {error && (
-        <p className="error-inline" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="audit-delete-footer">
-        <span role="status" aria-live="polite">
-          {currentPreview
-            ? `${currentPreview.total.toLocaleString()} 条记录`
-            : valid && !error
-              ? "统计中…"
-              : ""}
-        </span>
-        <div className="audit-delete-actions">
-          <Button variant="outline" disabled={busy} onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            variant="destructive"
-            disabled={busy || picking || !currentPreview?.total}
-            onClick={() => void remove()}
-          >
-            {busy ? "删除中…" : "删除"}
-          </Button>
-        </div>
-      </div>
+      <ModalBody>
+        <AuditTimeFilter
+          query={{ ...dates, category: "all", search: "", offset: 0, limit: 1 }}
+          onChange={setDates}
+          placeholder="选择日期范围"
+          disabled={busy}
+          onOpenChange={setPicking}
+        />
+        {error && (
+          <p className="error-inline" role="alert">
+            {error}
+          </p>
+        )}
+      </ModalBody>
+      <ModalFooter
+        leading={
+          <span role="status" aria-live="polite">
+            {currentPreview
+              ? `${currentPreview.total.toLocaleString()} 条记录`
+              : valid && !error
+                ? "统计中…"
+                : ""}
+          </span>
+        }
+      >
+        <Button variant="outline" disabled={busy} onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          variant="destructive"
+          disabled={busy || picking || !currentPreview?.total}
+          onClick={() => void remove()}
+        >
+          {busy ? "删除中…" : "删除"}
+        </Button>
+      </ModalFooter>
     </ModalFrame>
   );
 }

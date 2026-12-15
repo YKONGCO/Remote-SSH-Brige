@@ -24,7 +24,7 @@ import type { McpStatus, Server } from "../types";
 import { mcpPermissionSummary } from "../mcp-permissions";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import claudeIcon from "../assets/clients/claude-color.svg";
 import codexIcon from "../assets/clients/openai.svg";
 import geminiIcon from "../assets/clients/gemini-color.svg";
@@ -295,42 +295,36 @@ export function McpPanel({
             if (!rotating) setConfirmRotate(false);
           }}
         >
-          <div className="modal-layout">
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>更新 MCP Token</h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
-              <p>
-                更新后将生成新 Token 并保存到系统凭据存储，旧 Token
-                立即失效；自动同步开启时会更新已配置客户端，部分客户端需要重新连接才能生效。
+          <ModalHeader title="更新 MCP Token" />
+          <ModalBody>
+            <p>
+              更新后将生成新 Token 并保存到系统凭据存储，旧 Token
+              立即失效；自动同步开启时会更新已配置客户端，部分客户端需要重新连接才能生效。
+            </p>
+            <p>更新无需重启 MCP 服务，正在执行的任务不受影响。</p>
+            {error && (
+              <p role="alert" className="error-inline">
+                {error}
               </p>
-              <p>更新无需重启 MCP 服务，正在执行的任务不受影响。</p>
-              {error && (
-                <p role="alert" className="error-inline">
-                  {error}
-                </p>
-              )}
-            </div>
-            <div className="modal-foot flex gap-2 justify-end">
-              <Button
-                variant="outline"
-                disabled={rotating}
-                onClick={() => setConfirmRotate(false)}
-              >
-                取消
-              </Button>
-              <Button
-                disabled={rotating}
-                aria-busy={rotating}
-                onClick={() => void rotate()}
-              >
-                <RefreshCw size={14} />
-                {rotating ? "更新中…" : "确认更新"}
-              </Button>
-            </div>
-          </div>
+            )}
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              disabled={rotating}
+              onClick={() => setConfirmRotate(false)}
+            >
+              取消
+            </Button>
+            <Button
+              disabled={rotating}
+              aria-busy={rotating}
+              onClick={() => void rotate()}
+            >
+              <RefreshCw size={14} />
+              {rotating ? "更新中…" : "确认更新"}
+            </Button>
+          </ModalFooter>
         </ModalFrame>
       )}
       <section className="mcp-clients-section">

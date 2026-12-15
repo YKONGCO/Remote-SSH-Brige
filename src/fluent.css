@@ -1226,15 +1226,12 @@
     min-height: 0;
     overflow: auto;
   }
-  .approval-modal {
-    aspect-ratio: 1.618 / 1;
-  }
   .approval-empty-modal .approval-body {
     display: flex;
     flex-direction: column;
     justify-content: center;
     flex: 1;
-    padding: 16px 20px;
+    padding: 16px 0 8px;
   }
   .approval-empty {
     display: flex;

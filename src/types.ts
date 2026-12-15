@@ -164,6 +164,15 @@ export interface ApprovalRuleMatch {
   command: string;
   reason: string;
   argument?: string;
+  rule_id?: string;
+}
+export interface AiReview {
+  model: string;
+  decision: "approve" | "reject" | "manual" | string;
+  reason: string;
+  elapsed_ms: number;
+  elapsed_display: string;
+  fallback?: boolean;
 }
 export interface ApprovalRequest {
   id: string;
@@ -183,6 +192,8 @@ export interface ApprovalRequest {
   workdir?: string;
   created_at: string;
   expires_at: string;
+  decided_by?: string;
+  ai_review?: AiReview | null;
 }
 export const newServer = (): Server => ({
   id: "",
@@ -239,6 +250,7 @@ export const labels: Record<string, string> = {
   terminal_resize: "调整终端尺寸",
   terminal_write: "终端输入",
   terminal_close: "关闭终端",
+  settings_change: "设置变更",
 };
 export function isExecSession(kind: string) {
   return kind === "exec_session" || kind === "job";

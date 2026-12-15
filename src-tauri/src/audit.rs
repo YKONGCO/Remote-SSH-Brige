@@ -176,10 +176,12 @@ pub fn log_event(
     elapsed: u64,
     event_kind: AuditEventKind,
 ) -> Result<()> {
-    if source != "mcp" {
+    if source != "mcp" && op.kind != "settings_change" {
         return Ok(());
     }
-    let detail = if op.kind.starts_with("port_forward_") {
+    let detail = if op.kind == "settings_change" {
+        op.command.chars().take(1000).collect()
+    } else if op.kind.starts_with("port_forward_") {
         if op.kind == "port_forward_open" {
             format!(
                 "127.0.0.1:{} → {}:{}",
@@ -467,6 +469,9 @@ fn audit_summary(
         } else {
             "审批已拒绝，操作未执行".into()
         };
+    }
+    if op.kind == "settings_change" {
+        return op.command.chars().take(500).collect();
     }
     match result {
         Ok(v) if op.kind == "exec" && v.get("session_id").is_some() => {

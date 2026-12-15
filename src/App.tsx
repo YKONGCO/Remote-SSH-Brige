@@ -22,7 +22,12 @@ import {
 } from "./components/ui/dropdown-menu";
 import { SelectField } from "./components/SelectField";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
-import { ModalFrame, DialogTitle } from "./components/ModalFrame";
+import {
+  ModalFrame,
+  ModalHeader,
+  ModalBody,
+  ModalFooter,
+} from "./components/ModalFrame";
 import { Input } from "./components/ui/input";
 import { Button } from "./components/ui/button";
 import {
@@ -1440,110 +1445,98 @@ export default function App() {
       )}
       {trust && (
         <ModalFrame onClose={() => setTrust(null)} className="compact-modal">
-          <div className="modal-layout">
-            <div className="modal-head">
-              <div className="heading-icon">
-                <ShieldCheck size={22} />
-              </div>
-              <DialogTitle asChild>
-                <h2>核验 SSH 主机指纹</h2>
-              </DialogTitle>
+          <ModalHeader
+            title="核验 SSH 主机指纹"
+            icon={<ShieldCheck size={17} />}
+          />
+          <ModalBody>
+            <p>
+              请通过服务器控制台或管理员提供的信息核对以下指纹，然后信任此主机。
+            </p>
+            <div className="fingerprint-host">
+              {trust.server.host}:{trust.server.port}
             </div>
-            <div className="modal-body">
-              <p>
-                请通过服务器控制台或管理员提供的信息核对以下指纹，然后信任此主机。
-              </p>
-              <div className="fingerprint-host">
-                {trust.server.host}:{trust.server.port}
-              </div>
-              <pre className="fingerprint">{trust.fingerprint}</pre>
-              {trust.server.fingerprint &&
-                trust.server.fingerprint !== trust.fingerprint && (
-                  <div className="error-inline">
-                    主机指纹发生变化，请确认服务器是否更换了密钥。
-                  </div>
-                )}
-              <p className="field-help">
-                在服务器上运行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-                -E sha256
-                可核验对应密钥。服务器协商了其他密钥类型时，请核验对应的公钥文件。
-              </p>
-            </div>
-            <div className="modal-foot">
-              <Button
-                variant="outline"
-                size="sm"
-                className="btn"
-                onClick={() => setTrust(null)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="default"
-                size="sm"
-                className="btn primary"
-                onClick={async () => {
-                  try {
-                    await save({
-                      ...trust.server,
-                      fingerprint: trust.fingerprint,
-                    });
-                    setTrust(null);
-                    notify("主机指纹已信任，可以测试连接");
-                  } catch (e) {
-                    notify(String(e), true);
-                  }
-                }}
-              >
-                <ShieldCheck size={15} />
-                信任此指纹
-              </Button>
-            </div>
-          </div>
+            <pre className="fingerprint">{trust.fingerprint}</pre>
+            {trust.server.fingerprint &&
+              trust.server.fingerprint !== trust.fingerprint && (
+                <div className="error-inline">
+                  主机指纹发生变化，请确认服务器是否更换了密钥。
+                </div>
+              )}
+            <p className="field-help">
+              在服务器上运行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E
+              sha256
+              可核验对应密钥。服务器协商了其他密钥类型时，请核验对应的公钥文件。
+            </p>
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              className="btn"
+              onClick={() => setTrust(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="default"
+              size="sm"
+              className="btn primary"
+              onClick={async () => {
+                try {
+                  await save({
+                    ...trust.server,
+                    fingerprint: trust.fingerprint,
+                  });
+                  setTrust(null);
+                  notify("主机指纹已信任，可以测试连接");
+                } catch (e) {
+                  notify(String(e), true);
+                }
+              }}
+            >
+              <ShieldCheck size={15} />
+              信任此指纹
+            </Button>
+          </ModalFooter>
         </ModalFrame>
       )}
       {deleting && (
         <ModalFrame onClose={() => setDeleting(null)} className="compact-modal">
-          <div className="modal-layout">
-            <div className="modal-head">
-              <DialogTitle asChild>
-                <h2>删除服务器？</h2>
-              </DialogTitle>
-            </div>
-            <div className="modal-body">
-              <p>
-                将从本机移除「{deleting.name}
-                」及其保存的凭据。远程服务器上的文件不会改变。请先关闭该服务器的终端。
-              </p>
-            </div>
-            <div className="modal-foot">
-              <Button
-                variant="outline"
-                size="sm"
-                className="btn"
-                onClick={() => setDeleting(null)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                className="btn danger-fill"
-                onClick={async () => {
-                  try {
-                    await api("remove_server", { id: deleting.id });
-                    await refresh();
-                    setDeleting(null);
-                    notify("服务器已移除");
-                  } catch (e) {
-                    notify(String(e), true);
-                  }
-                }}
-              >
-                删除服务器
-              </Button>
-            </div>
-          </div>
+          <ModalHeader title="删除服务器？" />
+          <ModalBody>
+            <p>
+              将从本机移除「{deleting.name}
+              」及其保存的凭据。远程服务器上的文件不会改变。请先关闭该服务器的终端。
+            </p>
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              className="btn"
+              onClick={() => setDeleting(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="btn danger-fill"
+              onClick={async () => {
+                try {
+                  await api("remove_server", { id: deleting.id });
+                  await refresh();
+                  setDeleting(null);
+                  notify("服务器已移除");
+                } catch (e) {
+                  notify(String(e), true);
+                }
+              }}
+            >
+              删除服务器
+            </Button>
+          </ModalFooter>
         </ModalFrame>
       )}
       {confirmAuditDelete && (

@@ -369,6 +369,33 @@ pub(crate) fn execute(
     let live_settings = state.settings.lock().unwrap().clone();
     crate::security::check(&live_settings, op, source)
         .map_err(|error| crate::error::with_stage(error, "policy"))?;
+    if let Some(approval) = approval {
+        if approval.command != op.command
+            || approval.workdir != op.workdir
+            || approval.server_id != server.id
+            || approval.revision_value != route.revision_value()
+        {
+            return Err(error_with_details(
+                "SOURCE_CHANGED",
+                "Approval does not match this command; it was not executed",
+                json!({"command_sent":false,"outcome_unknown":false}),
+            ));
+        }
+        if approval.security_digest != crate::security::security_digest(&live_settings) {
+            return Err(error_with_details(
+                "SOURCE_CHANGED",
+                "Security settings changed after approval; the command was not executed",
+                json!({"command_sent":false,"outcome_unknown":false}),
+            ));
+        }
+        if approval.decided_by == "ai" && !live_settings.ai_approval.enabled {
+            return Err(error_with_details(
+                "SOURCE_CHANGED",
+                "AI approval was disabled after approval; the command was not executed",
+                json!({"command_sent":false,"outcome_unknown":false}),
+            ));
+        }
+    }
     let assessment = crate::security::policy::assess(&op.command, &live_settings);
     match assessment.decision {
         crate::security::policy::Decision::Allow => {}

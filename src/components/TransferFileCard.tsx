@@ -210,11 +210,6 @@ export function TransferFileCard({
           {!!item.resumed_bytes && (
             <p>已复用 {formatBytes(item.resumed_bytes)} 断点数据</p>
           )}
-          {item.sha256 && (
-            <p className="transfer-checksum">
-              SHA-256 <code>{item.sha256}</code>
-            </p>
-          )}
           {item.status !== "completed" && (
             <>
               <label>

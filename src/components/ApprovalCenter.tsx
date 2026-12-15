@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ShieldCheck, X } from "lucide-react";
 import { api, desktop } from "../api";
 import type { ApprovalRequest } from "../types";
-import { ModalFrame, DialogTitle } from "./ModalFrame";
+import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Button } from "./ui/button";
 
 const ruleSourceLabels: Record<string, string> = {
@@ -10,6 +10,11 @@ const ruleSourceLabels: Record<string, string> = {
   user: "自定义规则",
   legacy_whitelist: "旧版白名单",
   analysis: "静态分析",
+};
+const aiDecisionLabels: Record<string, string> = {
+  approve: "建议批准",
+  reject: "建议拒绝",
+  manual: "转人工复核",
 };
 
 export function ApprovalCenter({
@@ -27,8 +32,12 @@ export function ApprovalCenter({
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now);
   const known = useRef(new Set<string>());
+  const demo =
+    typeof location !== "undefined" &&
+    new URLSearchParams(location.search).has("demoApproval");
+  const available = enabled && (desktop || demo);
   useEffect(() => {
-    if (!desktop || !enabled) return;
+    if (!available) return;
     let disposed = false;
     let loading = false;
     const load = async () => {
@@ -57,7 +66,7 @@ export function ApprovalCenter({
       clearInterval(timer);
       window.removeEventListener("focus", load);
     };
-  }, [enabled]);
+  }, [available]);
   if (!enabled) return null;
   const request = requests[0];
   const remainingSeconds = request
@@ -91,12 +100,12 @@ export function ApprovalCenter({
         <ShieldCheck size={17} />
         <span>命令审批</span>
         {requests.length > 0 && (
-          <span className="nav-count">{requests.length}</span>
+          <span className="nav-count tabular-nums">{requests.length}</span>
         )}
       </button>
       {open && (
         <ModalFrame
-          width={request ? 700 : 520}
+          width={request ? 600 : 480}
           className={
             request ? "approval-modal" : "approval-modal approval-empty-modal"
           }
@@ -104,36 +113,54 @@ export function ApprovalCenter({
             if (!busy) setOpen(false);
           }}
         >
-          <div className="modal-head">
-            <div className="heading-icon">
-              <ShieldCheck size={18} />
-            </div>
-            <DialogTitle asChild>
-              <h2>审批命令执行</h2>
-            </DialogTitle>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="icon-btn"
-              aria-label="关闭审批窗口"
-              disabled={busy}
-              onClick={() => setOpen(false)}
-            >
-              <X size={16} />
-            </Button>
-          </div>
-          <div className="modal-body approval-body">
+          <ModalHeader
+            title="命令审批"
+            icon={<ShieldCheck size={16} />}
+            actions={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="icon-btn"
+                aria-label="关闭审批窗口"
+                disabled={busy}
+                onClick={() => setOpen(false)}
+              >
+                <X size={16} />
+              </Button>
+            }
+          />
+          <ModalBody className="approval-body">
             {request ? (
               <>
+                <div className="approval-topline">
+                  <span className="approval-badge">待人工审批</span>
+                  {request.ai_review && (
+                    <span className="approval-ai-decision">
+                      AI{" "}
+                      {aiDecisionLabels[request.ai_review.decision] ||
+                        request.ai_review.decision}
+                    </span>
+                  )}
+                  <span
+                    className={
+                      "approval-countdown tabular-nums" +
+                      (remainingSeconds > 0 ? "" : " expired")
+                    }
+                  >
+                    {remainingSeconds > 0
+                      ? `剩余 ${remainingSeconds} 秒`
+                      : "已超时"}
+                  </span>
+                </div>
                 <dl className="approval-meta">
                   <dt>服务器</dt>
                   <dd>
                     {request.server_name} · {request.username}@{request.host}
                   </dd>
-                  <dt>来源</dt>
-                  <dd>MCP 客户端</dd>
-                  <dt>风险</dt>
+                  <dt>工作目录</dt>
+                  <dd className="mono">{request.workdir || "默认目录"}</dd>
+                  <dt>风险等级</dt>
                   <dd>
                     {request.risk === "high"
                       ? "高（命中内置受保护规则）"
@@ -141,61 +168,68 @@ export function ApprovalCenter({
                         ? "自定义受保护命令"
                         : "无法静态确认"}
                   </dd>
-                  <dt>工作目录</dt>
-                  <dd className="mono">{request.workdir || "默认目录"}</dd>
-                  <dt>有效期</dt>
-                  <dd>
-                    {new Date(request.expires_at).toLocaleTimeString("zh-CN", {
-                      hour12: false,
-                    })}{" "}
-                    前
-                    {remainingSeconds > 0
-                      ? `（剩余 ${remainingSeconds} 秒，超时自动拒绝）`
-                      : "（已超时，自动拒绝）"}
-                  </dd>
                 </dl>
+                <section className="approval-block">
+                  <h3>执行命令</h3>
+                  <pre className="approval-code">{request.command}</pre>
+                </section>
+                {request.ai_review && (
+                  <section className="approval-ai">
+                    <div className="approval-ai-head">
+                      <strong>AI 审批意见</strong>
+                      <span className="tabular-nums muted">
+                        {request.ai_review.model || "未调用模型"} ·{" "}
+                        {request.ai_review.elapsed_display ||
+                          `${request.ai_review.elapsed_ms}ms`}
+                      </span>
+                    </div>
+                    <p>{request.ai_review.reason}</p>
+                  </section>
+                )}
                 {request.reason && (
                   <p className="approval-warning">{request.reason}</p>
                 )}
-                <pre className="approval-code">{request.command}</pre>
-                <div className="approval-rules">
-                  <p>命中的规则</p>
-                  <ul>
-                    {request.matched_rules.map((rule, index) => (
-                      <li key={`${rule.source}-${rule.command}-${index}`}>
-                        <strong>
-                          {ruleSourceLabels[rule.source] || rule.source}
-                        </strong>
-                        <code>
-                          {rule.command}
-                          {rule.argument ? ` ${rule.argument}` : ""}
-                        </code>
-                        <span>{rule.reason}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <p className="approval-digest">
-                  命令 SHA-256：{request.command_sha256}
-                  <br />
-                  服务器配置 SHA-256：{request.server_sha256}
-                </p>
-                <p className="approval-warning">
-                  批准仅对上述原始命令执行一次。执行前仍会重新校验服务器配置、权限、只读模式和命令策略；无法覆盖任何拒绝。
-                </p>
+                <details className="approval-details">
+                  <summary>
+                    命中规则
+                    <span className="tabular-nums muted">
+                      {request.matched_rules.length} 条规则命中
+                    </span>
+                  </summary>
+                  <div className="approval-rules">
+                    <ul>
+                      {request.matched_rules.map((rule, index) => (
+                        <li key={`${rule.source}-${rule.command}-${index}`}>
+                          <strong>
+                            {ruleSourceLabels[rule.source] || rule.source}
+                          </strong>
+                          <code>
+                            {rule.command}
+                            {rule.argument ? ` ${rule.argument}` : ""}
+                          </code>
+                          <span>{rule.reason}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <p className="approval-note">
+                    批准仅对上述原始命令执行一次。执行前仍会重新校验服务器配置、权限、只读模式和命令策略；无法覆盖任何拒绝。
+                  </p>
+                </details>
+                {error && (
+                  <p className="error-inline" role="alert">
+                    {error}
+                  </p>
+                )}
               </>
             ) : (
               <div className="approval-empty">
                 <ShieldCheck size={26} />
                 <h3>暂无待审批命令</h3>
-                <p>
-                  当 Agent 通过 exec_approved
-                  提交受保护命令时，会在这里等待你的单次批准。
-                </p>
+                <p>当受保护命令需要人工处理时，会在这里等待你的单次批准。</p>
                 {onOpenSettings && (
                   <Button
                     variant="outline"
-                    className="btn"
                     onClick={() => {
                       setOpen(false);
                       onOpenSettings();
@@ -206,31 +240,23 @@ export function ApprovalCenter({
                 )}
               </div>
             )}
-            {error && (
-              <p className="error-inline" role="alert">
-                {error}
-              </p>
-            )}
-          </div>
+          </ModalBody>
           {request && (
-            <div className="modal-foot">
-              <span>{requests.length} 条待处理</span>
+            <ModalFooter leading={<span>{requests.length} 条待处理</span>}>
               <Button
                 variant="outline"
-                className="btn"
                 disabled={busy}
                 onClick={() => void decide(false)}
               >
                 拒绝
               </Button>
               <Button
-                className="btn primary"
                 disabled={busy || Date.parse(request.expires_at) <= Date.now()}
                 onClick={() => void decide(true)}
               >
                 {busy ? "处理中…" : "批准本次执行"}
               </Button>
-            </div>
+            </ModalFooter>
           )}
         </ModalFrame>
       )}
