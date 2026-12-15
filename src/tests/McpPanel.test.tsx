@@ -60,6 +60,12 @@ test("refresh keeps client rows mounted while awaiting updated status", async ()
   expect(screen.getByText("Cursor")).toBe(row);
 });
 
+test("panel displays the active tool mode", async () => {
+  vi.mocked(api).mockResolvedValue([client]);
+  render(<McpPanel {...props} toolMode="lite" />);
+  expect(screen.getByText(/工具模式 · 简洁/)).toBeTruthy();
+});
+
 test("wildcard binding requires a reachable IP for remote configuration", async () => {
   const user = userEvent.setup();
   vi.mocked(api).mockResolvedValue([client]);

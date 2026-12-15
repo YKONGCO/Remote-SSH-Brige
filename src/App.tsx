@@ -1408,6 +1408,7 @@ export default function App() {
               setPort={setPort}
               host={mcpHost}
               setHost={setMcpHost}
+              toolMode={runtimeSettings?.mcp_tool_mode ?? "standard"}
               busy={mcpBusy}
               toggle={toggleMcp}
               edit={setModal}

@@ -73,12 +73,14 @@ export const defaultAdvancedMcpTools: AdvancedMcpTools = {
   server_notes: true,
 };
 export type McpTokenRotation = "on_app_start" | "manual";
+export type McpToolMode = "standard" | "lite";
 export interface RuntimeSettings {
   settings_version?: number;
   close_to_tray: boolean;
   mcp_auto_start: boolean;
   mcp_auto_sync_clients: boolean;
   mcp_token_rotation: McpTokenRotation;
+  mcp_tool_mode: McpToolMode;
   mcp_host: string;
   mcp_port: number;
   deletion_protection: boolean;
@@ -124,6 +126,7 @@ export const defaultRuntimeSettings: RuntimeSettings = {
   mcp_auto_start: true,
   mcp_auto_sync_clients: true,
   mcp_token_rotation: "manual",
+  mcp_tool_mode: "standard",
   mcp_host: "127.0.0.1",
   mcp_port: 18920,
   deletion_protection: true,

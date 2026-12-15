@@ -76,6 +76,25 @@ test("MCP auto-start is on by default, persists on toggle and rolls back a faile
   expect(control.getAttribute("aria-checked")).toBe("false");
 });
 
+test("tool mode can be switched to lite and persists", async () => {
+  vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
+  render(<Settings />);
+  await act(async () => {});
+  vi.mocked(api).mockImplementation(
+    async (_command, args) => args?.settings as never,
+  );
+  const mode = screen.getByRole("combobox", { name: "工具模式" });
+  expect(mode.textContent).toContain("标准模式");
+  fireEvent.keyDown(mode, { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("option", { name: "简洁模式" }));
+  await waitFor(() => expect(mode.textContent).toContain("简洁模式"));
+  const saved = vi
+    .mocked(api)
+    .mock.calls.filter(([command]) => command === "save_runtime_settings")
+    .at(-1)![1]!.settings as import("../runtime-settings").RuntimeSettings;
+  expect(saved.mcp_tool_mode).toBe("lite");
+});
+
 test("settings footer shows the application version", async () => {
   vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
   render(<Settings />);

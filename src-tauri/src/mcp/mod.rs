@@ -235,6 +235,7 @@ impl RemoteMcp {
                 .effective_mcp_permissions()
                 .into_iter()
                 .filter(|kind| *kind != "remove_path" || !policy.deletion_protection)
+                .filter(|kind| policy.mcp_tool_registered(kind))
                 .filter(|kind| {
                     let kind = *kind;
                     let terminal = kind.starts_with("terminal_") || kind == "list_terminals";
@@ -443,14 +444,11 @@ impl RemoteMcp {
         }
     }
     fn tool_registered(&self, name: &str) -> bool {
-        let settings = self.state.settings.lock().unwrap();
-        match name {
-            "terminal" | "port_forward" | "server_notes" => {
-                settings.advanced_mcp_tools.enabled(name)
-            }
-            "exec_approved" => settings.approval_mode,
-            _ => true,
-        }
+        self.state
+            .settings
+            .lock()
+            .unwrap()
+            .mcp_tool_registered(name)
     }
     fn list_terminal_sessions(&self) -> CallToolResult {
         let allowed: Vec<_> = self
@@ -569,20 +567,25 @@ impl ServerHandler for RemoteMcp {
         )
         .with_server_info(info)
         .with_instructions({
+            let settings = self.state.settings.lock().unwrap();
             let mut instructions = String::from(
-                "Use list_servers to discover servers and reuse returned IDs. \
+                "Use list_servers to discover servers and reuse their IDs. \
                  Use server_info when capabilities or limits are needed. \
-                 Remote file paths must be absolute and within the allowed file root. \
-                 Local paths refer to the app host. \
-                 Use exec_session to continue unfinished commands and transfer to track file transfers. \
-                 Follow returned cursors, offsets, and continuation notices. \
-                 Use exec_approved with identical arguments when approval is required. \
-                 Inspect remote state before retrying operations with unknown outcomes. \
-                 Prefer dedicated file tools for file operations. \
-                 Use exec for shell commands and complex workflows. \
+                 Use exec for shell commands and remote workflows. \
+                 Use dedicated file tools when available and appropriate. \
+                 Use exec_session to continue unfinished commands. \
+                 Use upload_file and download_file for file transfers, and transfer to manage them. \
+                 Remote file paths must respect the allowed file root. Local paths refer to the app host. \
+                 Follow continuation notices and inspect remote state before retrying uncertain operations. \
+                 Respect server permissions and security policies. \
                  Do not use exec to bypass file operation restrictions.",
             );
-            if self.state.settings.lock().unwrap().advanced_mcp_tools.server_notes {
+            if settings.approval_mode {
+                instructions.push_str(
+                    " Use exec_approved with identical arguments when approval is required.",
+                );
+            }
+            if settings.advanced_mcp_tools.server_notes {
                 instructions.push_str(
                     " Review server notes before working on a server. \
                      Record background tasks immediately and periodically consolidate notes. \
@@ -846,5 +849,42 @@ mod tests {
         assert!(!mcp.tool_registered("port_forward"));
         assert!(!mcp.tool_registered("server_notes"));
         assert!(mcp.tool_registered("exec"));
+    }
+
+    #[test]
+    fn lite_mode_hides_only_dedicated_file_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::open(dir.path().to_path_buf()).unwrap();
+        let mcp = RemoteMcp::new(state.clone());
+        let file_tools = [
+            "read_file",
+            "list_files",
+            "stat_file",
+            "write_file",
+            "edit_file",
+            "remove_path",
+        ];
+        assert!(file_tools.iter().all(|name| mcp.tool_registered(name)));
+        state
+            .save_settings(RuntimeSettings {
+                mcp_tool_mode: McpToolMode::Lite,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(file_tools.iter().all(|name| !mcp.tool_registered(name)));
+        for name in [
+            "list_servers",
+            "server_info",
+            "exec",
+            "exec_approved",
+            "exec_session",
+            "upload_file",
+            "download_file",
+            "transfer",
+            "port_forward",
+            "server_notes",
+        ] {
+            assert!(mcp.tool_registered(name), "{name} must stay available");
+        }
     }
 }

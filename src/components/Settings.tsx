@@ -2,6 +2,7 @@ import { api, desktop } from "../api";
 import type {
   CommandPolicy,
   McpTokenRotation,
+  McpToolMode,
   RuntimeSettings,
   NumericRuntimeSetting,
 } from "../runtime-settings";
@@ -574,6 +575,23 @@ export function Settings({
               )}
               <option value="manual">手动更新</option>
               <option value="on_app_start">应用启动时更新</option>
+            </SelectField>
+          </Row>
+          <Row
+            title="工具模式"
+            description="保留命令执行与文件传输，减少工具上下文开销。"
+          >
+            <SelectField
+              className="setting-select"
+              aria-label="工具模式"
+              disabled={!runtime || saving}
+              value={runtime?.mcp_tool_mode ?? "standard"}
+              onValueChange={(value) =>
+                void updateRuntime("mcp_tool_mode", value as McpToolMode)
+              }
+            >
+              <option value="standard">标准模式</option>
+              <option value="lite">简洁模式</option>
             </SelectField>
           </Row>
           <Row

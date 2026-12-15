@@ -12,11 +12,13 @@ import {
   RefreshCw,
   Server as ServerIcon,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   WandSparkles,
 } from "lucide-react";
 import { api, desktop } from "../api";
 import { mcpServerName } from "../branding";
+import type { McpToolMode } from "../runtime-settings";
 import { clientNames, type ClientId, type McpClient } from "../mcp-clients";
 import type { McpStatus, Server } from "../types";
 import { mcpPermissionSummary } from "../mcp-permissions";
@@ -138,6 +140,7 @@ export function McpPanel({
   setPort,
   host = "127.0.0.1",
   setHost,
+  toolMode = "standard",
   busy,
   toggle,
   edit,
@@ -150,6 +153,7 @@ export function McpPanel({
   setPort: (port: number) => void;
   host?: string;
   setHost?: (host: string) => void;
+  toolMode?: McpToolMode;
   busy: boolean;
   toggle: () => Promise<void>;
   edit: (server: Server) => void;
@@ -265,6 +269,10 @@ export function McpPanel({
               onChange={(e) => setPort(Number(e.target.value))}
             />
           </label>
+          <span className="mcp-tool-mode">
+            <SlidersHorizontal size={15} />
+            工具模式 · {toolMode === "lite" ? "简洁" : "标准"}
+          </span>
           <span>
             <ShieldCheck size={15} />
             {

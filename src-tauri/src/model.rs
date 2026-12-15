@@ -28,6 +28,7 @@ pub struct RuntimeSettings {
     pub mcp_auto_start: bool,
     pub mcp_auto_sync_clients: bool,
     pub mcp_token_rotation: McpTokenRotation,
+    pub mcp_tool_mode: McpToolMode,
     pub mcp_host: String,
     pub mcp_port: u16,
     pub deletion_protection: bool,
@@ -55,6 +56,14 @@ pub enum McpTokenRotation {
     OnAppStart,
     #[default]
     Manual,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolMode {
+    #[default]
+    Standard,
+    Lite,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -95,6 +104,7 @@ impl Default for RuntimeSettings {
             mcp_auto_start: true,
             mcp_auto_sync_clients: true,
             mcp_token_rotation: McpTokenRotation::Manual,
+            mcp_tool_mode: McpToolMode::Standard,
             mcp_host: "127.0.0.1".into(),
             mcp_port: 18920,
             deletion_protection: true,
@@ -120,6 +130,15 @@ impl Default for RuntimeSettings {
 impl RuntimeSettings {
     pub fn effective_command_policy(&self) -> CommandPolicy {
         self.command_policy.clone().unwrap_or_default()
+    }
+    pub fn mcp_tool_registered(&self, name: &str) -> bool {
+        match name {
+            "read_file" | "list_files" | "stat_file" | "write_file" | "edit_file"
+            | "remove_path" => self.mcp_tool_mode == McpToolMode::Standard,
+            "terminal" | "port_forward" | "server_notes" => self.advanced_mcp_tools.enabled(name),
+            "exec_approved" => self.approval_mode,
+            _ => true,
+        }
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -836,6 +855,54 @@ mod tests {
             mcp_enabled: true,
             mcp_permissions: Some(permissions.iter().map(|s| s.to_string()).collect()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tool_mode_serializes_and_defaults_to_standard() {
+        assert_eq!(
+            serde_json::to_string(&McpToolMode::Standard).unwrap(),
+            "\"standard\""
+        );
+        assert_eq!(
+            serde_json::to_string(&McpToolMode::Lite).unwrap(),
+            "\"lite\""
+        );
+        let settings: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.mcp_tool_mode, McpToolMode::Standard);
+        let lite: RuntimeSettings = serde_json::from_str("{\"mcp_tool_mode\":\"lite\"}").unwrap();
+        assert_eq!(lite.mcp_tool_mode, McpToolMode::Lite);
+    }
+
+    #[test]
+    fn tool_mode_gates_only_dedicated_file_operations() {
+        let standard = RuntimeSettings::default();
+        let lite = RuntimeSettings {
+            mcp_tool_mode: McpToolMode::Lite,
+            ..Default::default()
+        };
+        for kind in [
+            "read_file",
+            "list_files",
+            "stat_file",
+            "write_file",
+            "edit_file",
+            "remove_path",
+        ] {
+            assert!(standard.mcp_tool_registered(kind));
+            assert!(!lite.mcp_tool_registered(kind));
+        }
+        for kind in [
+            "exec",
+            "exec_session",
+            "upload_file",
+            "download_file",
+            "transfer",
+            "list_servers",
+            "server_info",
+        ] {
+            assert!(standard.mcp_tool_registered(kind));
+            assert!(lite.mcp_tool_registered(kind));
         }
     }
 

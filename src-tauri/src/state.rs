@@ -145,6 +145,9 @@ impl AppState {
         if previous.approval_mode != settings.approval_mode {
             self.mcp_sessions.notify_tools_changed();
         }
+        if previous.mcp_tool_mode != settings.mcp_tool_mode {
+            self.mcp_sessions.notify_tools_changed();
+        }
         Ok(settings)
     }
     pub fn snapshot(&self) -> Value {
