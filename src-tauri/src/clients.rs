@@ -247,9 +247,6 @@ pub fn list(targets: &[ClientTarget], status: &McpStatus) -> Vec<ClientConnectio
         .collect()
 }
 
-/// Refreshes configured clients only when automatic synchronization is
-/// enabled and the MCP service is running; individual client failures are
-/// aggregated without stopping the service.
 pub fn sync_enabled(state: &AppState, targets: &[ClientTarget]) -> Result<()> {
     let settings = state.settings.lock().unwrap().clone();
     let status = state.mcp.lock().unwrap().clone();

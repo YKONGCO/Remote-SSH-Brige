@@ -678,9 +678,6 @@ fn token_entry() -> Result<keyring::Entry> {
     keyring::Entry::new(TOKEN_SERVICE, TOKEN_USER).context("无法访问系统凭据存储")
 }
 
-/// Loads the persisted token, generating and storing a new one when it is
-/// missing or when the rotation strategy regenerates it on every app start.
-/// Credential failures are reported instead of silently rotating.
 pub fn init_token(state: &Arc<AppState>) -> Result<()> {
     let rotation = state.settings.lock().unwrap().mcp_token_rotation;
     let entry = token_entry()?;
@@ -704,14 +701,11 @@ pub fn init_token(state: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-/// Replaces the runtime token after the new one has been persisted.
 pub fn apply_token(state: &Arc<AppState>, token: &str) {
     *state.mcp_token.lock().unwrap() = token.to_string();
     state.mcp.lock().unwrap().token = token.to_string();
 }
 
-/// Rotates the MCP token: persists it first, then swaps the runtime value so
-/// the authentication middleware picks it up without restarting the service.
 pub fn rotate_token(state: &Arc<AppState>) -> Result<String> {
     let entry = token_entry()?;
     let token = generate_token();
@@ -808,8 +802,6 @@ pub async fn stop(state: Arc<AppState>) -> Result<()> {
     if let Some(cancel) = state.cancel.lock().unwrap().clone() {
         cancel.cancel();
     }
-    // Nothing new may reach a remote host and pending approvals are withdrawn;
-    // sessions already created by MCP release their channels before the service ends.
     state.approvals.cancel_all();
     state.tunnels.stop_mcp();
     crate::terminal::stop_mcp(&state.terminals);

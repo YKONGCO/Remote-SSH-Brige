@@ -150,25 +150,89 @@ pub fn read_preview(reader: impl Read, size: u64, limit: u64) -> Result<Value> {
     }))
 }
 
-pub fn read_page(
-    mut reader: impl BufRead,
-    offset: u64,
+struct PageData {
+    content: String,
+    returned: u64,
+    page_start_line: u64,
+    scanned: u64,
+    next_byte: u64,
+    next_line: u64,
+    first_line_exceeds_limit: bool,
+    truncated_by: Option<&'static str>,
+}
+
+fn read_scan_error() -> anyhow::Error {
+    error(
+        "READ_SCAN_LIMIT",
+        "Scan budget exhausted before reading a complete line at this offset; use bounded exec inspection if permitted",
+    )
+}
+
+fn offset_out_of_range() -> anyhow::Error {
+    error(
+        "OFFSET_OUT_OF_RANGE",
+        "Offset is beyond EOF; read again from offset=1",
+    )
+}
+
+fn read_page_core(
+    reader: &mut impl BufRead,
+    base_byte: u64,
+    start_line: u64,
+    skip_lines: u64,
     limit: u64,
     scan_limit: u64,
-) -> Result<Value> {
-    if offset == 0 || !(1..=MAX_LINES).contains(&limit) {
-        return Err(error(
-            "INVALID_ARGUMENT",
-            "offset must be >=1; limit must be 1-2000",
-        ));
-    }
+    offset_check: Option<u64>,
+) -> Result<PageData> {
     let mut scanned = 0u64;
-    let mut line_number = 1u64;
-    let mut returned = 0u64;
-    let mut content = String::new();
+    let mut line_number = start_line;
     let mut eof = false;
+    let mut skipped = 0u64;
+    while skipped < skip_lines {
+        if reader.fill_buf()?.is_empty() {
+            eof = true;
+            break;
+        }
+        if scanned >= scan_limit {
+            return Err(read_scan_error());
+        }
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                eof = true;
+                skipped += 1;
+                line_number += 1;
+                break;
+            }
+            let remaining = (scan_limit - scanned) as usize;
+            if remaining == 0 {
+                return Err(read_scan_error());
+            }
+            let end = available
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|n| n + 1)
+                .unwrap_or(available.len())
+                .min(remaining);
+            let newline = available[end - 1] == b'\n';
+            scanned += end as u64;
+            reader.consume(end);
+            if newline {
+                skipped += 1;
+                line_number += 1;
+                break;
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    let page_start_line = line_number;
+    let mut content = String::new();
+    let mut returned = 0u64;
+    let mut next_byte = base_byte + scanned;
     let mut reason = None;
-    let mut long_line = false;
+    let mut first_line_exceeds_limit = false;
     loop {
         if reader.fill_buf()?.is_empty() {
             eof = true;
@@ -182,17 +246,19 @@ pub fn read_page(
             reason = Some("requested_limit");
             break;
         }
-        let selected = line_number >= offset;
+        let line_start = base_byte + scanned;
         let mut line = Vec::new();
         let mut complete = false;
+        let mut line_eof = false;
+        let mut long_line = false;
         loop {
             let available = reader.fill_buf()?;
             if available.is_empty() {
                 complete = true;
-                eof = true;
+                line_eof = true;
                 break;
             }
-            let remaining = scan_limit.saturating_sub(scanned) as usize;
+            let remaining = (scan_limit - scanned) as usize;
             if remaining == 0 {
                 break;
             }
@@ -204,13 +270,11 @@ pub fn read_page(
                 .min(remaining);
             let segment = &available[..end];
             let newline = segment.last() == Some(&b'\n');
-            if selected {
-                let keep = end.min((MAX_BYTES + 1).saturating_sub(line.len()));
-                line.extend_from_slice(&segment[..keep]);
-            }
+            let keep = end.min((MAX_BYTES + 1).saturating_sub(line.len()));
+            line.extend_from_slice(&segment[..keep]);
             scanned += end as u64;
             reader.consume(end);
-            if selected && line.len() > MAX_BYTES {
+            if line.len() > MAX_BYTES {
                 long_line = true;
                 break;
             }
@@ -221,71 +285,141 @@ pub fn read_page(
         }
         if long_line {
             reason = Some("long_line");
+            first_line_exceeds_limit = returned == 0;
             break;
         }
         if !complete {
             reason = Some("scan_bytes");
             break;
         }
-        if selected {
-            if content.len() + line.len() > MAX_BYTES {
-                reason = Some("output_bytes");
-                break;
-            }
-            if line.contains(&0) {
-                return Err(error(
-                    "UNSUPPORTED_TEXT",
-                    "Not UTF-8 text; download the file or use exec if permitted",
-                ));
-            }
-            let text = std::str::from_utf8(&line).map_err(|_| {
-                error(
-                    "UNSUPPORTED_TEXT",
-                    "Not UTF-8 text; download the file or use exec if permitted",
-                )
-            })?;
-            content.push_str(text);
-            returned += 1;
+        if line.contains(&0) {
+            return Err(error(
+                "UNSUPPORTED_TEXT",
+                "Not UTF-8 text; download the file or use exec if permitted",
+            ));
         }
+        let text = std::str::from_utf8(&line).map_err(|_| {
+            error(
+                "UNSUPPORTED_TEXT",
+                "Not UTF-8 text; download the file or use exec if permitted",
+            )
+        })?;
+        if content.len() + line.len() > MAX_BYTES {
+            reason = Some("output_bytes");
+            break;
+        }
+        content.push_str(text);
+        returned += 1;
         line_number += 1;
-        if eof {
+        next_byte = line_start + line.len() as u64;
+        if line_eof {
+            eof = true;
             break;
         }
     }
-    if returned == 0 && ((eof && offset > 1) || reason == Some("scan_bytes")) {
-        return Err(if eof {
-            error(
-                "OFFSET_OUT_OF_RANGE",
-                "Offset is beyond EOF; read again from offset=1",
-            )
-        } else {
-            error(
-                "READ_SCAN_LIMIT",
-                "Scan budget exhausted before reading a complete line at this offset; use bounded exec inspection if permitted",
-            )
-        });
+    if returned == 0 && reason == Some("scan_bytes") {
+        return Err(read_scan_error());
     }
-    let has_more = reason.is_some();
-    let first_line_exceeds_limit = returned == 0 && long_line;
-    let next = if matches!(reason, Some("requested_limit" | "output_bytes")) {
-        Some(offset + returned)
+    if returned == 0 && eof {
+        if let Some(offset) = offset_check {
+            if offset > 1 {
+                return Err(offset_out_of_range());
+            }
+        }
+    }
+    Ok(PageData {
+        content,
+        returned,
+        page_start_line,
+        scanned,
+        next_byte,
+        next_line: line_number,
+        first_line_exceeds_limit,
+        truncated_by: reason,
+    })
+}
+
+pub fn read_page(
+    mut reader: impl BufRead,
+    offset: u64,
+    limit: u64,
+    scan_limit: u64,
+) -> Result<Value> {
+    if offset == 0 || !(1..=MAX_LINES).contains(&limit) {
+        return Err(error(
+            "INVALID_ARGUMENT",
+            "offset must be >=1; limit must be 1-2000",
+        ));
+    }
+    let page = read_page_core(
+        &mut reader,
+        0,
+        1,
+        offset - 1,
+        limit,
+        scan_limit,
+        Some(offset),
+    )?;
+    let has_more = page.truncated_by.is_some();
+    let next = matches!(page.truncated_by, Some("requested_limit" | "output_bytes"))
+        .then_some(offset + page.returned);
+    Ok(json!({
+        "content":page.content,
+        "start_line":if page.returned > 0 {Some(offset)} else {None},
+        "end_line":if page.returned > 0 {Some(offset + page.returned - 1)} else {None},
+        "returned_lines":page.returned, "has_more":has_more, "next_offset":next,
+        "total_lines":if !has_more {Some(page.next_line.saturating_sub(1))} else {None},
+        "truncated":has_more, "truncated_by":page.truncated_by,
+        "first_line_exceeds_limit":page.first_line_exceeds_limit, "scanned_bytes":page.scanned,
+        "next_byte":page.next_byte
+    }))
+}
+
+pub fn read_page_from_byte(
+    reader: &mut (impl BufRead + Seek),
+    scope: &cursor::Scope,
+    byte: u64,
+    start_line: u64,
+    limit: u64,
+    scan_limit: u64,
+    file_size: u64,
+    mtime: Option<u64>,
+    path: &str,
+) -> Result<Value> {
+    if !(1..=MAX_LINES).contains(&limit) {
+        return Err(error("INVALID_ARGUMENT", "limit must be 1-2000"));
+    }
+    reader.seek(SeekFrom::Start(byte))?;
+    let page = read_page_core(reader, byte, start_line, 0, limit, scan_limit, None)?;
+    let has_more = page.truncated_by.is_some();
+    let can_continue =
+        matches!(page.truncated_by, Some("requested_limit" | "output_bytes")) && has_more;
+    let next_cursor = if can_continue {
+        let boundary = cursor::fingerprint(reader, page.next_byte, file_size)?;
+        Some(cursor::encode(
+            scope,
+            path,
+            file_size,
+            mtime,
+            page.next_byte,
+            page.next_line,
+            boundary,
+        ))
     } else {
         None
     };
     Ok(json!({
-        "content":content, "start_line":if returned > 0 {Some(offset)} else {None},
-        "end_line":if returned > 0 {Some(offset + returned - 1)} else {None},
-        "returned_lines":returned, "has_more":has_more, "next_offset":next,
-        "total_lines":if !has_more {Some(line_number.saturating_sub(1))} else {None},
-        "truncated":has_more, "truncated_by":reason,
-        "first_line_exceeds_limit":first_line_exceeds_limit, "scanned_bytes":scanned,
-        "next_byte":scanned
+        "content":page.content,
+        "start_line":if page.returned > 0 {Some(page.page_start_line)} else {None},
+        "end_line":if page.returned > 0 {Some(page.page_start_line + page.returned - 1)} else {None},
+        "returned_lines":page.returned, "has_more":has_more, "next_offset":Some(page.next_line),
+        "next_cursor":next_cursor, "next_byte":page.next_byte,
+        "truncated":has_more, "truncated_by":page.truncated_by,
+        "first_line_exceeds_limit":page.first_line_exceeds_limit,
+        "scanned_bytes":page.scanned
     }))
 }
 
-/// Scan and sort a remote directory into a stable listing. This is the only
-/// path that performs remote directory enumeration; pagination reads the
-/// cached result instead of scanning again.
 fn scan_directory(sftp: &Sftp, server: &Server, op: &Operation) -> Result<(String, Vec<Value>)> {
     let p = remote_path(sftp, server, &op.path, false)?;
     let mut directory = sftp.opendir(&p)?;
@@ -326,127 +460,12 @@ fn scan_directory(sftp: &Sftp, server: &Server, op: &Operation) -> Result<(Strin
     Ok((p.to_string_lossy().replace('\\', "/"), entries))
 }
 
-/// Read a page starting at an exact byte offset (a previously recorded line
-/// boundary). Unlike `read_page`, it never scans from the start of the file.
-/// `start_line` and `file_size` are carried into the next cursor.
-pub fn read_page_from_byte(
-    reader: &mut (impl BufRead + Seek),
-    byte: u64,
-    start_line: u64,
-    limit: u64,
-    scan_limit: u64,
-    file_size: u64,
-    mtime: Option<u64>,
-    path: &str,
-) -> Result<Value> {
-    if !(1..=MAX_LINES).contains(&limit) {
-        return Err(error("INVALID_ARGUMENT", "limit must be 1-2000"));
-    }
-    reader.seek(SeekFrom::Start(byte))?;
-    let mut scanned = 0u64;
-    let mut line_number = start_line;
-    let mut returned = 0u64;
-    let mut content = String::new();
-    let mut reason = None;
-    loop {
-        if reader.fill_buf()?.is_empty() {
-            break;
-        }
-        if scanned >= scan_limit {
-            reason = Some("scan_bytes");
-            break;
-        }
-        if returned >= limit {
-            reason = Some("requested_limit");
-            break;
-        }
-        let mut line = Vec::new();
-        let mut complete = false;
-        loop {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                complete = true;
-                break;
-            }
-            let remaining = scan_limit.saturating_sub(scanned) as usize;
-            if remaining == 0 {
-                break;
-            }
-            let end = available
-                .iter()
-                .position(|b| *b == b'\n')
-                .map(|n| n + 1)
-                .unwrap_or(available.len())
-                .min(remaining);
-            let segment = &available[..end];
-            let newline = segment.last() == Some(&b'\n');
-            let keep = end.min((MAX_BYTES + 1).saturating_sub(line.len()));
-            line.extend_from_slice(&segment[..keep]);
-            scanned += end as u64;
-            reader.consume(end);
-            if line.len() > MAX_BYTES {
-                return Err(error(
-                    "UNSUPPORTED_TEXT",
-                    "A line exceeds the read size limit",
-                ));
-            }
-            if newline {
-                complete = true;
-                break;
-            }
-        }
-        if !complete {
-            reason = Some("scan_bytes");
-            break;
-        }
-        if line.contains(&0) {
-            return Err(error(
-                "UNSUPPORTED_TEXT",
-                "Not UTF-8 text; download the file or use exec if permitted",
-            ));
-        }
-        let text = std::str::from_utf8(&line).map_err(|_| {
-            error(
-                "UNSUPPORTED_TEXT",
-                "Not UTF-8 text; download the file if permitted",
-            )
-        })?;
-        if content.len() + line.len() > MAX_BYTES {
-            reason = Some("output_bytes");
-            break;
-        }
-        content.push_str(text);
-        returned += 1;
-        line_number += 1;
-    }
-    let has_more = reason.is_some();
-    let next_byte = byte + scanned;
-    let next = if matches!(reason, Some("requested_limit" | "output_bytes")) && has_more {
-        Some(cursor::encode(
-            path,
-            file_size,
-            mtime,
-            next_byte,
-            line_number,
-        ))
-    } else {
-        None
-    };
-    Ok(json!({
-        "content":content, "start_line":if returned > 0 {Some(start_line)} else {None},
-        "end_line":if returned > 0 {Some(start_line + returned - 1)} else {None},
-        "returned_lines":returned, "has_more":has_more, "next_offset":Some(line_number),
-        "next_cursor":next, "next_byte":next_byte,
-        "truncated":has_more, "truncated_by":reason, "scanned_bytes":scanned
-    }))
-}
-
-pub fn list_page(entries: Vec<Value>, offset: u64, limit: u64) -> Result<Value> {
+pub fn list_page(entries: &[Value], offset: u64, limit: u64) -> Result<Value> {
     list_page_with_budget(entries, offset, limit, MAX_BYTES - 1024)
 }
 
 pub fn list_page_with_budget(
-    entries: Vec<Value>,
+    entries: &[Value],
     offset: u64,
     limit: u64,
     budget: usize,
@@ -484,6 +503,74 @@ pub fn list_page_with_budget(
     Ok(
         json!({"entries":selected,"has_more":more,"next_offset":if more {Some(end)} else {None},"truncated":more,"truncated_by":reason}),
     )
+}
+
+fn list_page_value(
+    entries: &[Value],
+    offset: u64,
+    limit: u64,
+    path: &str,
+    snapshot_id: Option<&str>,
+) -> Result<Value> {
+    let mut envelope = json!({"path":path,"entries":[],"has_more":true,"next_offset":u64::MAX,"truncated":true,"truncated_by":"requested_limit"});
+    if let Some(id) = snapshot_id {
+        envelope["snapshot_id"] = json!(id);
+    }
+    let budget = MAX_BYTES.saturating_sub(serde_json::to_vec(&envelope)?.len());
+    let mut page = list_page_with_budget(entries, offset, limit, budget)?;
+    page["path"] = json!(path);
+    if let Some(id) = snapshot_id {
+        page["snapshot_id"] = json!(id);
+    }
+    Ok(page)
+}
+
+pub fn snapshot_continuation(op: &Operation) -> Option<(&str, u64, u64)> {
+    match &op.file_request {
+        Some(FileRequest::List {
+            offset,
+            limit,
+            snapshot_id: Some(id),
+        }) => Some((id.as_str(), *offset, *limit)),
+        _ => None,
+    }
+}
+
+pub fn list_snapshot_page(
+    cache: &snapshot::DirSnapshotCache,
+    id: &str,
+    server_id: &str,
+    path: &str,
+    signature: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<Value> {
+    let entries = cache.get(id, server_id, path, signature).ok_or_else(|| {
+        error(
+            "SNAPSHOT_EXPIRED",
+            "Directory snapshot is invalid or expired; request a fresh listing",
+        )
+    })?;
+    list_page_value(&entries, offset, limit, path, Some(id))
+}
+
+pub fn invalidate_snapshots(cache: &snapshot::DirSnapshotCache, server_id: &str, op: &Operation) {
+    match op.kind.as_str() {
+        "rename" => {
+            cache.invalidate_ancestors(server_id, &op.path);
+            cache.invalidate_subtree(server_id, &op.path);
+            cache.invalidate_ancestors(server_id, &op.target);
+            cache.invalidate_subtree(server_id, &op.target);
+        }
+        "remove_path" => {
+            cache.invalidate_ancestors(server_id, &op.path);
+            cache.invalidate_subtree(server_id, &op.path);
+        }
+        "write_file" | "edit_file" | "mkdir" => {
+            cache.invalidate_ancestors(server_id, &op.path);
+        }
+        _ => {}
+    }
 }
 
 fn lf(text: &str) -> String {
@@ -864,12 +951,14 @@ pub(crate) fn operate_with_route(
     settings: &RuntimeSettings,
 ) -> Result<Value> {
     let upload_bytes = prepare_operation(op, settings)?;
+    let connection_identity = crate::ssh::connection_identity(route);
     let (session, _) = connect_route(route, settings)?;
     operate_with_session(
         route.target(),
         op,
         settings,
         &session,
+        &connection_identity,
         upload_bytes.as_deref(),
         None,
     )
@@ -880,14 +969,26 @@ pub fn operate_with_session(
     op: &Operation,
     settings: &RuntimeSettings,
     session: &Session,
+    connection_identity: &str,
     upload_bytes: Option<&[u8]>,
     snapshots: Option<(&crate::files::snapshot::DirSnapshotCache, &str)>,
 ) -> Result<Value> {
     if op.kind == "test" {
         return Ok(json!({"connected": true, "fingerprint": fingerprint(session)?}));
     }
+    if let (Some((cache, signature)), Some((id, offset, limit))) =
+        (snapshots, snapshot_continuation(op))
+    {
+        return list_snapshot_page(cache, id, &server.id, &op.path, signature, offset, limit);
+    }
     let limit = settings.transfer_limit(&op.kind);
-    let sftp = session.sftp()?;
+    let sftp = session.sftp().map_err(|error| {
+        crate::error::error(
+            "SFTP_INIT_FAILED",
+            "Cannot initialize SFTP channel before the operation started",
+        )
+        .context(error)
+    })?;
     if let Some(FileRequest::Remove {
         recursive,
         missing_ok,
@@ -936,12 +1037,25 @@ pub fn operate_with_session(
         let path = p.to_string_lossy().replace('\\', "/");
         let size = stat.size.unwrap_or(0);
         let mtime = stat.mtime;
+        let scope = cursor::Scope {
+            server_id: &server.id,
+            connection: connection_identity,
+        };
         let mut value = if let Some(token) = cursor_token {
-            let (byte, line) = cursor::decode(token, &path, size, mtime)?;
+            let position = cursor::decode(token, &scope, &path, size, mtime)?;
+            cursor::verify(
+                &mut file,
+                position.byte,
+                size,
+                position.suffix,
+                &position.fingerprint,
+            )?;
+            let mut reader = BufReader::new(&mut file);
             crate::files::read_page_from_byte(
-                &mut BufReader::new(&mut file),
-                byte,
-                line,
+                &mut reader,
+                &scope,
+                position.byte,
+                position.line,
                 *limit,
                 scan_limit,
                 size,
@@ -949,17 +1063,17 @@ pub fn operate_with_session(
                 &path,
             )?
         } else {
-            let mut page = crate::files::read_page(
-                BufReader::new(file.take(scan_limit + 1)),
-                *offset,
-                *limit,
-                scan_limit,
-            )?;
+            let mut page = {
+                let mut reader = BufReader::new(&mut file);
+                crate::files::read_page(&mut reader, *offset, *limit, scan_limit)?
+            };
             if let (Some(next_byte), Some(next_line)) =
                 (page["next_byte"].as_u64(), page["next_offset"].as_u64())
             {
-                page["next_cursor"] =
-                    json!(cursor::encode(&path, size, mtime, next_byte, next_line));
+                let boundary = cursor::fingerprint(&mut file, next_byte, size)?;
+                page["next_cursor"] = json!(cursor::encode(
+                    &scope, &path, size, mtime, next_byte, next_line, boundary
+                ));
             }
             page
         };
@@ -1001,47 +1115,33 @@ pub fn operate_with_session(
     }
     match op.kind.as_str() {
         "list_files" => {
-            let requested = match op.file_request {
+            let requested = match &op.file_request {
                 Some(FileRequest::List {
                     offset,
                     limit,
-                    ref snapshot_id,
-                }) => Some((offset, limit, snapshot_id.as_deref())),
+                    snapshot_id,
+                }) => Some((*offset, *limit, snapshot_id.as_deref())),
                 _ => None,
             };
-            if let Some((offset, limit, snapshot_id)) = requested {
-                let (path, entries, id) = match (snapshots, snapshot_id) {
-                    (Some((cache, signature)), Some(id)) => {
-                        match cache.get(id, &server.id, &op.path, signature) {
-                            Some(entries) => (op.path.clone(), entries, id.to_owned()),
-                            None => return Err(error(
-                                "SNAPSHOT_EXPIRED",
-                                "Directory snapshot is invalid or expired; request a fresh listing",
-                            )),
+            if let Some((offset, limit, _snapshot_id)) = requested {
+                let (path, entries) = scan_directory(&sftp, server, &op)?;
+                if let Some((cache, signature)) = snapshots {
+                    let placeholder = "0".repeat(32);
+                    let mut page =
+                        list_page_value(&entries, offset, limit, &path, Some(&placeholder))?;
+                    if page["has_more"].as_bool() == Some(true) {
+                        if let Some(id) = cache.save(&server.id, &op.path, signature, entries) {
+                            page["snapshot_id"] = json!(id);
+                        } else {
+                            page.as_object_mut().unwrap().remove("snapshot_id");
                         }
+                    } else {
+                        page.as_object_mut().unwrap().remove("snapshot_id");
                     }
-                    (Some((cache, signature)), None) => {
-                        let (path, entries) = scan_directory(&sftp, server, &op)?;
-                        let id = cache.save(&server.id, &op.path, signature, entries.clone());
-                        (path, entries, id)
-                    }
-                    (None, _) => {
-                        let (path, entries) = scan_directory(&sftp, server, &op)?;
-                        (path, entries, String::new())
-                    }
-                };
-                let mut envelope = json!({"path":path,"entries":[],"has_more":true,"next_offset":u64::MAX,"snapshot_id":id,"truncated":true,"truncated_by":"requested_limit"});
-                if id.is_empty() {
-                    envelope.as_object_mut().unwrap().remove("snapshot_id");
+                    Ok(page)
+                } else {
+                    list_page_value(&entries, offset, limit, &path, None)
                 }
-                let budget =
-                    crate::files::MAX_BYTES.saturating_sub(serde_json::to_vec(&envelope)?.len());
-                let mut page = crate::files::list_page_with_budget(entries, offset, limit, budget)?;
-                page["path"] = json!(path);
-                if !id.is_empty() {
-                    page["snapshot_id"] = json!(id);
-                }
-                Ok(page)
             } else {
                 let (path, entries) = scan_directory(&sftp, server, &op)?;
                 Ok(json!({"path":path, "entries": entries}))

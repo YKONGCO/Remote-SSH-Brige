@@ -79,6 +79,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "enabled=$($env:TAURI_SIGNING_PRIVATE_KEY -ne '' -and $null -ne $env:TAURI_SIGNING_PRIVATE_KEY)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
 
+      - name: Check source comments
+        run: npm run lint:comments
+
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
@@ -271,6 +274,9 @@ jobs:
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check source comments
+        run: npm run lint:comments
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check

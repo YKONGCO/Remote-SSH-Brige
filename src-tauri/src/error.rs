@@ -41,7 +41,8 @@ pub fn retryable(error: &anyhow::Error) -> bool {
         | "SSH_SESSION_BUSY"
         | "SSH_JUMP_CONNECT_FAILED"
         | "SSH_JUMP_FORWARD_FAILED"
-        | "SSH_JUMP_RESOURCE_LIMIT" => true,
+        | "SSH_JUMP_RESOURCE_LIMIT"
+        | "SFTP_INIT_FAILED" => true,
         "SSH_ERROR" => error.downcast_ref::<ssh2::Error>().is_some_and(|e| {
             matches!(
                 e.code(),
@@ -130,6 +131,7 @@ pub fn error_code(error: &anyhow::Error) -> &'static str {
         "SSH_JUMP_FORWARD_FAILED",
         "SSH_JUMP_DISCONNECTED",
         "SSH_JUMP_RESOURCE_LIMIT",
+        "SFTP_INIT_FAILED",
         "IO_TIMEOUT",
         "CHECKSUM_MISMATCH",
         "TRANSFER_PAUSED",
@@ -185,7 +187,8 @@ pub fn error_response(error: &anyhow::Error, op: &Operation) -> Value {
             | "SSH_JUMP_AUTH_FAILED"
             | "SSH_JUMP_FORWARD_FAILED"
             | "SSH_JUMP_DISCONNECTED"
-            | "SSH_JUMP_RESOURCE_LIMIT" => "connection",
+            | "SSH_JUMP_RESOURCE_LIMIT"
+            | "SFTP_INIT_FAILED" => "connection",
             _ => "execution",
         });
     let mut details = error

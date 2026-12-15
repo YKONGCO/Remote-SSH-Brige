@@ -381,7 +381,6 @@ impl Database {
             .execute("DELETE FROM servers WHERE id=?1", [id])?;
         Ok(())
     }
-    /// Returns `false` when the generated ID collided and the record was not written.
     pub fn insert_audit(&mut self, audit: &Audit) -> Result<bool> {
         insert_audit(&self.connection, audit)
     }

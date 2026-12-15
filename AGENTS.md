@@ -17,7 +17,7 @@
 ## Code Quality
 - Follow existing Rust, TypeScript, naming, formatting, and import conventions. Use precise types and explicit error handling; avoid `any`, unsafe assertions, unused code, and ignored errors.
 - Fix build, type, lint, and formatting issues at their source. Do not weaken checks or add broad suppressions.
-- Prefer self-explanatory code. Avoid unnecessary comments, TODOs, FIXMEs, new dependencies, and over-engineered abstractions.
+- Keep code entirely comment free, including doc comments; make intent clear through naming and structure. Run `npm run lint:comments` to list comment locations, `node scripts/no-comments.mjs --fix` to remove them, and `npm run test:comments` for the checker tests.
 
 ## UI, Documentation, and Cleanup
 - Preserve existing UI layout and interaction patterns; keep labels concise and styles with their owners.

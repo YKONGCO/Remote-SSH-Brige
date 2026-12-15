@@ -26,9 +26,6 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Builds the command actually submitted over SSH. An optional workdir is
-/// applied as a guarded `cd` so a failed switch prevents the command from
-/// running while still reporting the original exit status of the switch.
 pub fn remote_command(server: &Server, command: &str, workdir: &str) -> String {
     let inner = command_with_login_path(server, command);
     if workdir.is_empty() {
@@ -62,10 +59,8 @@ impl ExecWorker {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.work()))
             .unwrap_or_else(|_| Outcome::Unknown("SSH worker stopped unexpectedly".into()));
         match outcome {
-            // A normal exit outranks any earlier stdin EOF problem.
             Outcome::Exited(code) => self.settle("exited", Some(code), None, None, true),
             Outcome::Signaled(signal) => self.settle("exited", None, None, Some(signal), true),
-            // The command may still be waiting for input we never closed.
             Outcome::Closed => {
                 let eof_failure = self.eof_failure.take();
                 self.settle("closed", None, eof_failure, None, false)
@@ -149,10 +144,6 @@ impl ExecWorker {
         Ok(channel.eof())
     }
 
-    /// Closes the remote stdin of the submitted command. The SSH session is
-    /// already non-blocking: EAGAIN is retried a bounded number of times while
-    /// output keeps flowing; other failures are logged and never resend the
-    /// command. An explicit exit status always outranks an EOF problem.
     fn send_eof(&mut self) {
         let mut bytes = [0; 8192];
         for _ in 0..50 {
@@ -161,7 +152,6 @@ impl ExecWorker {
             };
             match channel.send_eof() {
                 Ok(()) => return,
-                // The EOF was already sent (-27): nothing left to do.
                 Err(error) if error.code() == ssh2::ErrorCode::Session(-27) => return,
                 Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
                     let _ = self.pump(&mut bytes);
@@ -369,9 +359,6 @@ pub(crate) fn execute(
             )
         })?;
     crate::operation::guard_commit(state, route, cancel)?;
-    // Waiting for a pooled connection may have taken a while: re-check the
-    // live permissions before anything is sent to the server. Commands that
-    // were already submitted are never re-validated.
     if source == "mcp" {
         let live = state
             .server(&server.id)
@@ -382,7 +369,6 @@ pub(crate) fn execute(
     let live_settings = state.settings.lock().unwrap().clone();
     crate::security::check(&live_settings, op, source)
         .map_err(|error| crate::error::with_stage(error, "policy"))?;
-    // The command policy may also have changed while waiting for the pool.
     let assessment = crate::security::policy::assess(&op.command, &live_settings);
     match assessment.decision {
         crate::security::policy::Decision::Allow => {}
@@ -399,8 +385,6 @@ pub(crate) fn execute(
                 }),
             ));
         }
-        // An approval granted before the pool wait stays valid; anything else
-        // returns to the agent so it can go through the approval flow again.
         crate::security::policy::Decision::RequireApproval if approval.is_none() => {
             if live_settings.approval_mode {
                 return Err(error_with_details(
@@ -457,8 +441,6 @@ pub(crate) fn execute(
             json!({"session_id":session.id,"outcome_unknown":true,"reason":reason}),
         ));
     }
-    // Commands run non-interactively: stdin is closed by the worker while it
-    // pumps output, so nothing may wait on stdin after submission.
     lease.session().set_blocking(false);
     let mut connection = json!({
         "reused": reused,
@@ -493,7 +475,6 @@ pub(crate) fn execute(
             json!({"session_id":session.id,"command_sent":true,"outcome_unknown":true}),
         )
     })?;
-    // The initial wait is a server-side policy; it never cancels the command.
     let timeout = Duration::from_secs(settings.command_wait_secs);
     let deadline = Instant::now() + timeout;
     let mut cursor = 0;
@@ -690,7 +671,6 @@ mod login_path_tests {
             remote_command(&server, "ls", "/srv/my app$(touch pwned)'x"),
             "cd '/srv/my app$(touch pwned)'\\''x' && {\nls\n}"
         );
-        // Without a workdir nothing changes, login PATH included.
         let server = Server {
             login_path: Some("/tools".into()),
             ..Default::default()
@@ -703,7 +683,6 @@ mod login_path_tests {
             remote_command(&server, "cargo build", "/srv/app"),
             "cd '/srv/app' && {\nexport PATH='/tools'\ncargo build\n}"
         );
-        // A multi-line command stays inside the guarded group.
         assert_eq!(
             remote_command(&server, "echo a\necho b", "/srv/app"),
             "cd '/srv/app' && {\nexport PATH='/tools'\necho a\necho b\n}"

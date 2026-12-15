@@ -38,7 +38,6 @@ function outcomeOf(detail: Audit): AuditOutcome {
   if (detail.kind === "security_reject") return "rejected";
   return detail.success ? "success" : "failed";
 }
-// New records keep one merged stream; older records stored stdout and stderr separately.
 function recordedOutput(data: Record<string, unknown>): string {
   if (typeof data.output === "string") return data.output;
   return [data.stdout, data.stderr]

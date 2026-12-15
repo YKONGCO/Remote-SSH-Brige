@@ -1210,13 +1210,11 @@ try {
         })
       ).content === "三\r\n",
   );
-  // The line-based offset path remains available as a fallback.
   check(
     "Read continuation by line offset still works",
     (await value("read_file", { path: "/workspace/page.txt", offset: 3 }))
       .content === "三\r\n",
   );
-  // Appending to a log is allowed: the cursor continues into the new content.
   await value("write_file", {
     path: "/workspace/page.txt",
     content: "一\r\n二\r\n三\r\n四\r\n",
@@ -1230,7 +1228,6 @@ try {
     "Byte cursor continues across appends to a growing file",
     appended.content === "三\r\n四\r\n",
   );
-  // Truncating the file invalidates the cursor explicitly.
   await value("write_file", {
     path: "/workspace/page.txt",
     content: "一\r\n",

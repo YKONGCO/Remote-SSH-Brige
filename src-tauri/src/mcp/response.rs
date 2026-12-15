@@ -215,7 +215,6 @@ fn command_output(value: &Value, foreground: bool) -> CallToolResult {
     let running = status == "running";
     let more = value["has_more"] == true;
     let cursor = value["cursor"].as_u64().unwrap_or(0);
-    // A handed-off session is only worth naming while something is still readable.
     let resume = handoff && (running || more);
     let mut parts: Vec<String> = Vec::new();
     if running {

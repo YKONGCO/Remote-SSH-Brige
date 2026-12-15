@@ -972,7 +972,6 @@ async fn mcp_start_stop_and_restart_releases_listener() {
         .await
         .unwrap();
     assert_eq!(second.host, "0.0.0.0");
-    // 重启 MCP 服务沿用应用级 Token，不再随服务启动重新生成。
     assert_eq!(first.token, second.token);
     for (credential, request_host, expected) in [
         ("invalid", "192.168.1.10", "HTTP/1.1 401"),

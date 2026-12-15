@@ -27,15 +27,12 @@ pub(crate) enum CloseState {
     Disconnected,
 }
 
-/// One page of output. `next` is the absolute byte position after `text`;
-/// `omitted` counts bytes skipped because they were already evicted.
 pub(crate) struct Chunk {
     pub(crate) text: String,
     pub(crate) next: u64,
     pub(crate) omitted: u64,
 }
 
-/// Keeps the first and the last half of the capacity, dropping the middle.
 #[derive(Default)]
 pub(crate) struct Buffer {
     head: Vec<u8>,
@@ -68,7 +65,6 @@ impl Buffer {
     fn tail_start(&self) -> u64 {
         self.end - self.tail.len() as u64
     }
-    /// Byte at an absolute position, or `None` when it was already evicted.
     fn byte_at(&self, pos: u64) -> Option<u8> {
         let head_end = self.head.len() as u64;
         if pos < head_end {
@@ -78,7 +74,6 @@ impl Buffer {
             self.tail.get(offset).copied()
         }
     }
-    /// Leading bytes that continue a character started before the given position.
     fn continuation_run(&self, pos: u64) -> u64 {
         (0..3)
             .take_while(|offset| {
@@ -126,11 +121,6 @@ impl Buffer {
                 bytes.truncate(valid);
             }
         }
-        // A character can only be cut by eviction when it started inside the
-        // head and the gap swallowed its continuation bytes. A character at
-        // the end of the tail that merely has not been fully received yet
-        // must keep the cursor where it is so the caller waits for the
-        // remaining bytes, no matter whether the buffer evicted earlier data.
         if bytes.is_empty()
             && pos < self.end
             && pos < head_end
@@ -152,14 +142,12 @@ impl Buffer {
             omitted,
         }
     }
-    /// Last `bytes` bytes of the retained output, starting after any evicted region.
     fn tail_bytes(&self, bytes: usize) -> Vec<u8> {
         let start = self.end - (bytes as u64).min(self.end);
         (start..self.end)
             .filter_map(|pos| self.byte_at(pos))
             .collect()
     }
-    /// Keeps the head and the tail of the whole output within one page budget.
     pub(crate) fn head_tail(&self, limit: usize) -> Chunk {
         if self.end <= limit as u64 {
             return self.read(0, limit, true);
@@ -187,7 +175,6 @@ fn mark_omitted(text: &mut String, bytes: u64) {
     text.push_str(&format!("[... {bytes} bytes omitted ...]\n"));
 }
 
-/// Length of the longest prefix that ends on a UTF-8 character boundary.
 fn valid_prefix(bytes: &[u8]) -> usize {
     let mut checked = 0;
     while let Err(e) = std::str::from_utf8(&bytes[checked..]) {
@@ -199,7 +186,6 @@ fn valid_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-/// Number of leading bytes that continue a character started before the slice.
 fn skip_partial_start(bytes: &[u8]) -> usize {
     let mut skip = 0;
     while skip < bytes.len().min(3) && (bytes[skip] & 0xC0) == 0x80 {
@@ -296,7 +282,6 @@ impl ExecSession {
         let chunk = d.output.read(cursor, limit, d.status != "running");
         Ok(self.page(&d, chunk))
     }
-    /// Final result of a command that is no longer readable: head and tail in one page.
     pub(crate) fn final_view(&self, limit: usize) -> Result<Value> {
         let d = self.data.lock().unwrap();
         let chunk = d.output.head_tail(limit);
@@ -426,7 +411,6 @@ impl ExecSessionManager {
             .or_insert_with(|| session.clone());
     }
 
-    /// Makes a retained session visible to `list` and `exec_session`.
     pub(crate) fn publish(&self, session: &Arc<ExecSession>) {
         session.data.lock().unwrap().hidden = false;
         self.register(session);
@@ -535,7 +519,6 @@ impl ExecSessionManager {
         Self::stop(&sessions, false);
     }
 
-    /// Closes the execution sessions an MCP client created, leaving desktop ones alone.
     pub fn close_mcp(&self) {
         let sessions: Vec<_> = self
             .sessions
@@ -548,7 +531,6 @@ impl ExecSessionManager {
         Self::stop(&sessions, true);
     }
 
-    /// Closes the MCP execution sessions of one server after its access was revoked.
     pub fn close_mcp_server(&self, server_id: &str) {
         let sessions: Vec<_> = self
             .sessions
@@ -770,9 +752,6 @@ mod tests {
         while cursor < buffer.end {
             let mut chunk = buffer.read(cursor, 97, false);
             if chunk.next == cursor {
-                // The character is not fully received: a live session would
-                // wait for more bytes; here everything is already buffered,
-                // so finish like the real wait loop does and decode lossily.
                 chunk = buffer.read(cursor, 97, true);
             }
             collected.push_str(&chunk.text);
@@ -789,7 +768,6 @@ mod tests {
         assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", 0, 0));
         let chunk = buffer.read(0, CAPACITY, false);
         assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", 0, 0));
-        // Once finished, the read ends normally with a lossy replacement.
         let chunk = buffer.read(0, CAPACITY, true);
         assert_eq!(chunk.next, 1);
         assert!(chunk.text.contains('\u{FFFD}'));
@@ -801,22 +779,18 @@ mod tests {
         buffer.append(&vec![b'a'; HEAD - 1]);
         buffer.append(&vec![b'b'; TAIL + 3]);
         assert!(buffer.tail_start() > buffer.head.len() as u64);
-        // The buffer already evicted data: a new incomplete character at the
-        // end of the tail must still wait instead of being skipped.
         buffer.append(&[0xE4]);
         let cursor = buffer.end - 1;
         let chunk = buffer.read(cursor, CAPACITY, false);
         assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", cursor, 0));
         let chunk = buffer.read(cursor, CAPACITY, false);
         assert_eq!((text(&chunk), chunk.next, chunk.omitted), ("", cursor, 0));
-        // The remaining bytes arrive and complete the character in order.
         buffer.append(&[0xB8, 0xAD]);
         let chunk = buffer.read(cursor, CAPACITY, true);
         assert_eq!(
             (text(&chunk), chunk.next, chunk.omitted),
             ("中", buffer.end, 0)
         );
-        // Paging before the incomplete character still reports the gap once.
         let chunk = buffer.read(0, 4, false);
         assert_eq!(text(&chunk), "aaaa");
         assert_eq!(chunk.next, 4);

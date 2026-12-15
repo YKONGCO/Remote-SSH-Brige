@@ -68,7 +68,7 @@ pub(crate) fn verify_prefix(
     upload: bool,
     fast: bool,
     temp_size: Option<u64>,
-    rate_kib: u64,
+    rate: &dyn Fn() -> u64,
 ) -> Result<(u64, Sha256)> {
     let checkpoint = h.checkpoint.lock().unwrap().clone();
     let hashes = checkpoint.hashes;
@@ -78,7 +78,8 @@ pub(crate) fn verify_prefix(
         && checkpoint.verified_bytes > 0
         && checkpoint.verified_bytes == expected
         && temp_size.is_some_and(|size| size >= expected);
-    let throttle = crate::transfer::throttle::Throttle::new(rate_kib);
+    let mut throttle = crate::transfer::throttle::Throttle::new(rate());
+    let mut remote_read = 0u64;
     let mut bytes = vec![0; CHUNK_BYTES];
     let mut other = vec![0; CHUNK_BYTES];
     let mut offset = 0;
@@ -112,6 +113,10 @@ pub(crate) fn verify_prefix(
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(error) => return Err(error.into()),
             }
+            if upload {
+                remote_read += count as u64;
+                throttle.wait(remote_read, rate(), &|| h.check_cancelled())?;
+            }
             if block_hash(&bytes[..count]) != *hash {
                 break;
             }
@@ -119,7 +124,6 @@ pub(crate) fn verify_prefix(
         }
         offset += count as u64;
         valid += 1;
-        throttle.wait(offset, &|| h.check_cancelled())?;
     }
     {
         let mut checkpoint = h.checkpoint.lock().unwrap();
@@ -133,8 +137,12 @@ pub(crate) fn verify_prefix(
     Ok((offset, whole))
 }
 
-pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle, rate_kib: u64) -> Result<String> {
-    let throttle = crate::transfer::throttle::Throttle::new(rate_kib);
+pub(crate) fn digest_reader(
+    reader: &mut impl Read,
+    h: &Handle,
+    rate: &dyn Fn() -> u64,
+) -> Result<String> {
+    let mut throttle = crate::transfer::throttle::Throttle::new(rate());
     let mut hash = Sha256::new();
     let mut bytes = vec![0; CHUNK_BYTES];
     let mut read = 0u64;
@@ -146,20 +154,23 @@ pub(crate) fn digest_reader(reader: &mut impl Read, h: &Handle, rate_kib: u64) -
         }
         hash.update(&bytes[..count]);
         read += count as u64;
-        throttle.wait(read, &|| h.check_cancelled())?;
+        throttle.wait(read, rate(), &|| h.check_cancelled())?;
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
 pub(crate) fn hash_local(path: &Path, h: &Handle) -> Result<String> {
-    digest_reader(&mut File::open(path)?, h, 0)
+    digest_reader(&mut File::open(path)?, h, &|| 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transfer::testing_handle;
-    use std::io::Cursor;
+    use std::{
+        io::Cursor,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn corrupted_checkpoint_tail_rolls_back_to_last_verified_block() {
@@ -179,7 +190,7 @@ mod tests {
             true,
             false,
             None,
-            0,
+            &|| 0u64,
         )
         .unwrap();
         assert_eq!(offset, CHUNK_BYTES as u64);
@@ -198,7 +209,7 @@ mod tests {
             true,
             false,
             None,
-            0,
+            &|| 0u64,
         )
         .unwrap_err();
         assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
@@ -222,7 +233,7 @@ mod tests {
             true,
             true,
             Some(CHUNK_BYTES as u64),
-            0,
+            &|| 0u64,
         )
         .unwrap();
         assert_eq!(offset, CHUNK_BYTES as u64);
@@ -236,10 +247,49 @@ mod tests {
             true,
             true,
             Some(CHUNK_BYTES as u64),
-            0,
+            &|| 0u64,
         )
         .unwrap_err();
         assert_eq!(crate::error::error_code(&error), "SOURCE_CHANGED");
+    }
+
+    #[test]
+    fn local_resume_verification_is_not_throttled() {
+        let data = vec![7u8; 8 * 1024];
+        let hashes: Vec<_> = data.chunks(CHUNK_BYTES).map(block_hash).collect();
+        let h = testing_handle();
+        {
+            let mut checkpoint = h.checkpoint.lock().unwrap();
+            checkpoint.hashes = hashes;
+            checkpoint.verified_bytes = data.len() as u64;
+            checkpoint.temp_size = Some(data.len() as u64);
+        }
+        let start = Instant::now();
+        let (offset, _) = verify_prefix(
+            &mut Cursor::new(data.clone()),
+            &mut Cursor::new(data.clone()),
+            data.len() as u64,
+            &h,
+            true,
+            true,
+            Some(data.len() as u64),
+            &|| 1,
+        )
+        .unwrap();
+        assert_eq!(offset, data.len() as u64);
+        let (downloaded, _) = verify_prefix(
+            &mut Cursor::new(data.clone()),
+            &mut Cursor::new(data.clone()),
+            data.len() as u64,
+            &h,
+            false,
+            false,
+            Some(data.len() as u64),
+            &|| 1,
+        )
+        .unwrap();
+        assert_eq!(downloaded, data.len() as u64);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

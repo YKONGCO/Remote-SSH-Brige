@@ -300,7 +300,6 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
         .and_then(serde_json::Value::as_object_mut)
     {
         policy.remove("allow_mcp_terminal");
-        // Shell 高级功能不再提供设置，始终允许。
         for key in [
             "allow_pipes",
             "allow_redirection",
@@ -476,8 +475,6 @@ fn granted(permissions: &[String], kind: &str) -> bool {
         || (kind == "exec_session" && permissions.iter().any(|permission| permission == "job"))
 }
 
-/// The eight permission groups shown in the UI and reported to MCP clients by
-/// `server_info` instead of the raw operation list.
 pub const MCP_PERMISSION_GROUPS: &[(&str, &[&str])] = &[
     ("read", &["read_file", "list_files", "stat_file"]),
     ("write", &["write_file", "edit_file"]),
@@ -507,8 +504,6 @@ pub const MCP_PERMISSION_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 impl Server {
-    /// Configuration snapshot with notes removed, used wherever notes must not
-    /// affect SSH, approval or PATH-sync decisions.
     pub fn without_notes(&self) -> Self {
         let mut copy = self.clone();
         copy.notes = String::new();
@@ -541,11 +536,6 @@ impl Server {
             .collect()
     }
 
-    /// Aggregates the underlying MCP permissions into the eight groups shown
-    /// in the UI. Returns the groups that are fully granted and usable, plus
-    /// the underlying operations that actually work for every partially
-    /// granted group. Keep the ids and operations in sync with
-    /// `src/mcp-permissions.ts`.
     pub fn mcp_permission_groups(
         &self,
         available: &[&str],
@@ -880,11 +870,9 @@ mod tests {
     #[test]
     fn global_switches_turn_a_group_partial_or_remove_it() {
         let server = server_with(&["exec", "exec_session", "remove_path"]);
-        // A disabled exec submission leaves only session management.
         let (groups, partial) = server.mcp_permission_groups(&["exec_session", "remove_path"]);
         assert_eq!(groups, ["delete"]);
         assert_eq!(partial, [("exec", vec!["exec_session"])]);
-        // Deletion protection removes the delete group entirely.
         let (groups, partial) = server.mcp_permission_groups(&["exec", "exec_session"]);
         assert_eq!(groups, ["exec"]);
         assert!(partial.is_empty());

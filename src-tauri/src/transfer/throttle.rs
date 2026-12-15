@@ -1,15 +1,9 @@
 use anyhow::Result;
 use std::time::{Duration, Instant};
 
-/// Reusable bandwidth throttle for every transfer data phase (streaming,
-/// resume verification, and full read-back verification).
-///
-/// The caller reports the cumulative bytes transferred since the phase
-/// started; `wait` sleeps just enough to keep the running average within the
-/// configured rate. A rate of zero means unlimited. Cancellation is polled
-/// while sleeping so a throttled phase can still be stopped promptly.
 pub(crate) struct Throttle {
     start: Instant,
+    baseline: u64,
     rate: u64,
 }
 
@@ -17,16 +11,29 @@ impl Throttle {
     pub(crate) fn new(rate_kib: u64) -> Self {
         Self {
             start: Instant::now(),
+            baseline: 0,
             rate: rate_kib,
         }
     }
 
-    pub(crate) fn wait(&self, transferred: u64, poll: &dyn Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn wait(
+        &mut self,
+        transferred: u64,
+        rate_kib: u64,
+        poll: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         poll()?;
+        if rate_kib != self.rate {
+            self.start = Instant::now();
+            self.baseline = transferred;
+            self.rate = rate_kib;
+        }
         if self.rate == 0 {
             return Ok(());
         }
-        let due = Duration::from_secs_f64(transferred as f64 / (self.rate as f64 * 1024.0));
+        let delta = transferred.saturating_sub(self.baseline);
+        let due = Duration::try_from_secs_f64(delta as f64 / (self.rate as f64 * 1024.0))
+            .unwrap_or(Duration::MAX);
         while self.start.elapsed() < due {
             let remaining = due
                 .saturating_sub(self.start.elapsed())
@@ -44,17 +51,17 @@ mod tests {
 
     #[test]
     fn unlimited_rate_does_not_delay() {
-        let throttle = Throttle::new(0);
+        let mut throttle = Throttle::new(0);
         let start = Instant::now();
-        throttle.wait(1024 * 1024 * 1024, &|| Ok(())).unwrap();
+        throttle.wait(1024 * 1024 * 1024, 0, &|| Ok(())).unwrap();
         assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
     fn throttle_propagates_cancellation() {
         let cancelled = std::cell::Cell::new(false);
-        let throttle = Throttle::new(1);
-        let result = throttle.wait(1024 * 1024, &|| {
+        let mut throttle = Throttle::new(1);
+        let result = throttle.wait(1024 * 1024, 1, &|| {
             if cancelled.get() {
                 Err(crate::error::error("TRANSFER_CANCELLED", "cancelled"))
             } else {
@@ -67,5 +74,23 @@ mod tests {
             crate::error::error_code(&result.unwrap_err()),
             "TRANSFER_CANCELLED"
         );
+    }
+
+    #[test]
+    fn raising_the_limit_to_unlimited_takes_effect_immediately() {
+        let mut throttle = Throttle::new(1);
+        let start = Instant::now();
+        throttle.wait(16, 1, &|| Ok(())).unwrap();
+        throttle.wait(4 * 1024 * 1024, 0, &|| Ok(())).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn lowering_the_limit_resets_the_baseline_without_a_long_stall() {
+        let mut throttle = Throttle::new(0);
+        let start = Instant::now();
+        throttle.wait(4 * 1024 * 1024, 0, &|| Ok(())).unwrap();
+        throttle.wait(4 * 1024 * 1024 + 16, 1, &|| Ok(())).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

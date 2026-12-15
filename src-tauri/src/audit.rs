@@ -36,7 +36,6 @@ pub fn capture(op: &Operation) -> AuditInput {
             args = json!({});
         }
         "server_notes" => {
-            // Notes are local application data; never persist their body in the audit log.
             args = json!({"server_id": text(&op.server_id)});
         }
         "list_terminals" => {
@@ -293,8 +292,6 @@ fn classify_tool_call(op: &Operation, value: &Value) -> (AuditOutcome, Option<St
         "security_approve" => (AuditOutcome::Success, None),
         "security_reject" => (AuditOutcome::Rejected, Some("APPROVAL_REJECTED".into())),
         "exec" => {
-            // A handed-off command may already have exited: its real state wins over
-            // the fact that a session id is present.
             match value["status"].as_str() {
                 Some("disconnected") => {
                     return (AuditOutcome::Unknown, Some("SSH_DISCONNECTED".into()))
@@ -525,7 +522,6 @@ fn audit_summary(
     }
 }
 
-/// Exit code reported by an execution result, if it exited normally.
 fn exit_of(result: &Result<Value>) -> Option<i64> {
     result
         .as_ref()
