@@ -129,6 +129,7 @@ test("approval audits show readable decision metadata and the complete original 
           host: "example.test:22",
           username: "admin",
           command,
+          justification: "清理临时文件",
           requested_at: "2026-10-30T11:59:30Z",
           decided_at: "2026-10-30T12:00:00Z",
           expires_at: "2026-10-30T12:01:30Z",
@@ -141,6 +142,8 @@ test("approval audits show readable decision metadata and the complete original 
   await screen.findByRole("heading", { name: "审批详情" });
   expect(screen.getByText(command)).toBeTruthy();
   expect(screen.getByText("request-approval-1")).toBeTruthy();
+  expect(screen.getByText("申请说明")).toBeTruthy();
+  expect(screen.getByText("清理临时文件")).toBeTruthy();
   expect(screen.getByText("MCP 客户端")).toBeTruthy();
   expect(screen.getByText("本机用户")).toBeTruthy();
   expect(screen.getByText("example.test:22")).toBeTruthy();

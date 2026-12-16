@@ -183,6 +183,7 @@ export interface ApprovalRequest {
   source: string;
   kind: string;
   command: string;
+  justification?: string;
   reason: string;
   risk: string;
   matched_rules: ApprovalRuleMatch[];
@@ -250,7 +251,6 @@ export const labels: Record<string, string> = {
   terminal_resize: "调整终端尺寸",
   terminal_write: "终端输入",
   terminal_close: "关闭终端",
-  settings_change: "设置变更",
 };
 export function isExecSession(kind: string) {
   return kind === "exec_session" || kind === "job";

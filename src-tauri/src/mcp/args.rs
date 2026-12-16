@@ -91,6 +91,19 @@ args!(ExecArgs {
     #[schemars(length(min = 1, max = 8192))]
     workdir: Option<String>,
 });
+args!(ExecApprovedArgs {
+    #[schemars(length(min = 1, max = 16384))]
+    command: String,
+
+    #[schemars(length(min = 1, max = 8192))]
+    workdir: Option<String>,
+
+    #[schemars(
+        length(max = 500),
+        description = "Optional reason why this command is needed."
+    )]
+    reason: Option<String>,
+});
 args!(RemoveArgs {
 
     #[schemars(length(min = 1, max = 8192), description = "Remote path.")]
@@ -120,6 +133,11 @@ into_op!(EditArgs, a, {path:a.path, file_request:Some(FileRequest::Edit {edits:a
 into_op!(ExecArgs, a, {
     command: a.command,
     workdir: a.workdir.unwrap_or_default()
+});
+into_op!(ExecApprovedArgs, a, {
+    command: a.command,
+    workdir: a.workdir.unwrap_or_default(),
+    justification: a.reason.unwrap_or_default().trim().to_string()
 });
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

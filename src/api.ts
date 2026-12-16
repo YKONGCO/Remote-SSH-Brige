@@ -47,6 +47,28 @@ const demoTunnels: TunnelInfo[] = [];
 export const desktop = isTauri();
 let demoSettings = { ...defaultRuntimeSettings };
 let demoAiKeyConfigured = false;
+function validAiRequestParams(settings: AiApprovalSettings) {
+  const extra = settings.extra_body;
+  return (
+    Number.isInteger(settings.timeout_secs) &&
+    settings.timeout_secs >= 1 &&
+    settings.timeout_secs <= 300 &&
+    Number.isInteger(settings.max_tokens) &&
+    settings.max_tokens >= 1 &&
+    settings.max_tokens <= 320000 &&
+    typeof settings.temperature === "number" &&
+    Number.isFinite(settings.temperature) &&
+    settings.temperature >= 0 &&
+    settings.temperature <= 2 &&
+    !!extra &&
+    typeof extra === "object" &&
+    !Array.isArray(extra) &&
+    !["model", "messages", "temperature", "stream", "max_tokens"].some(
+      (key) => key in extra,
+    ) &&
+    JSON.stringify(extra).length <= 4096
+  );
+}
 const demoApprovals: import("./types").ApprovalRequest[] = [];
 const demoBuiltinRules = [
   ["rm", "rm", [], "Deletes files or directories; data may be unrecoverable"],
@@ -399,6 +421,7 @@ export async function api<T = unknown>(
       throw new Error("AI API base URL must start with http:// or https://");
     if (!settings.model.trim()) throw new Error("请填写模型名称");
     if (!apiKey && !demoAiKeyConfigured) throw new Error("请填写 API Key");
+    if (!validAiRequestParams(settings)) throw new Error("AI 请求参数无效");
     await new Promise((resolve) => setTimeout(resolve, 350));
     return `连接成功 · ${settings.model.trim()} · 320ms` as T;
   }
@@ -410,6 +433,7 @@ export async function api<T = unknown>(
     if (!settings.model.trim()) throw new Error("请填写模型名称");
     if (settings.enabled && !apiKey && !demoAiKeyConfigured)
       throw new Error("AI 审批已启用，请先填写 API Key");
+    if (!validAiRequestParams(settings)) throw new Error("AI 请求参数无效");
     if (typeof apiKey === "string" && apiKey.trim()) demoAiKeyConfigured = true;
     demoSettings = {
       ...demoSettings,
@@ -417,6 +441,10 @@ export async function api<T = unknown>(
         enabled: settings.enabled,
         base_url: settings.base_url.trim(),
         model: settings.model.trim(),
+        timeout_secs: settings.timeout_secs,
+        max_tokens: settings.max_tokens,
+        temperature: settings.temperature,
+        extra_body: structuredClone(settings.extra_body),
       },
     };
     return structuredClone(demoSettings) as T;
@@ -437,6 +465,7 @@ export async function api<T = unknown>(
           source: "mcp",
           kind: "exec",
           command: "kill 12345",
+          justification: "重启前清理残留的 worker 进程，避免端口占用",
           reason: "Terminates processes",
           risk: "high",
           matched_rules: [
@@ -525,7 +554,8 @@ export async function api<T = unknown>(
       !next.ai_approval ||
       typeof next.ai_approval.enabled !== "boolean" ||
       typeof next.ai_approval.base_url !== "string" ||
-      typeof next.ai_approval.model !== "string"
+      typeof next.ai_approval.model !== "string" ||
+      !validAiRequestParams(next.ai_approval)
     )
       throw new Error("AI 审批设置无效");
     if (

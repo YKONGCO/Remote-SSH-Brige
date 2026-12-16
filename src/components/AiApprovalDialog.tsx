@@ -5,6 +5,18 @@ import type { AiApprovalSettings, RuntimeSettings } from "../runtime-settings";
 import { ModalFrame, ModalHeader, ModalBody, ModalFooter } from "./ModalFrame";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { Textarea } from "./ui/textarea";
+
+type RequestParamsResult =
+  | { error: string }
+  | {
+      params: {
+        timeout_secs: number;
+        max_tokens: number;
+        temperature: number;
+        extra_body: Record<string, unknown>;
+      };
+    };
 
 export function AiApprovalDialog({
   initial,
@@ -22,6 +34,18 @@ export function AiApprovalDialog({
   const [baseUrl, setBaseUrl] = useState(initial.base_url);
   const [model, setModel] = useState(initial.model);
   const [apiKey, setApiKey] = useState("");
+  const [timeoutSecs, setTimeoutSecs] = useState(
+    String(initial.timeout_secs ?? 30),
+  );
+  const [maxTokens, setMaxTokens] = useState(String(initial.max_tokens ?? 512));
+  const [temperature, setTemperature] = useState(
+    String(initial.temperature ?? 0),
+  );
+  const [extraBody, setExtraBody] = useState(() =>
+    initial.extra_body && Object.keys(initial.extra_body).length
+      ? JSON.stringify(initial.extra_body, null, 2)
+      : "",
+  );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [notice, setNotice] = useState("");
@@ -35,6 +59,71 @@ export function AiApprovalDialog({
       (hasKey || apiKey.trim().length > 0)
     );
   })();
+  function requestParams(): RequestParamsResult {
+    const timeout = Number(timeoutSecs.trim());
+    if (
+      timeoutSecs.trim() === "" ||
+      !Number.isInteger(timeout) ||
+      timeout < 1 ||
+      timeout > 300
+    ) {
+      return { error: "等待时间需为 1–300 秒的整数" } as const;
+    }
+    const tokens = Number(maxTokens.trim());
+    if (
+      maxTokens.trim() === "" ||
+      !Number.isInteger(tokens) ||
+      tokens < 1 ||
+      tokens > 320000
+    ) {
+      return { error: "最大输出 Token 需为 1–320000 的整数" } as const;
+    }
+    const temp = Number(temperature.trim());
+    if (
+      temperature.trim() === "" ||
+      !Number.isFinite(temp) ||
+      temp < 0 ||
+      temp > 2
+    ) {
+      return { error: "温度需在 0–2 之间" } as const;
+    }
+    let extra: Record<string, unknown> = {};
+    const raw = extraBody.trim();
+    if (raw) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return { error: "额外请求参数需为 JSON 对象" } as const;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { error: "额外请求参数需为 JSON 对象" } as const;
+      }
+      extra = parsed as Record<string, unknown>;
+    }
+    for (const key of [
+      "model",
+      "messages",
+      "temperature",
+      "stream",
+      "max_tokens",
+    ]) {
+      if (key in extra) {
+        return { error: `额外请求参数不能覆盖 ${key}` } as const;
+      }
+    }
+    if (new TextEncoder().encode(JSON.stringify(extra)).length > 4096) {
+      return { error: "额外请求参数不能超过 4096 字节" } as const;
+    }
+    return {
+      params: {
+        timeout_secs: timeout,
+        max_tokens: tokens,
+        temperature: temp,
+        extra_body: extra,
+      },
+    } as const;
+  }
   async function test() {
     if (busy) return;
     setError("");
@@ -51,6 +140,11 @@ export function AiApprovalDialog({
       setError("请填写 API Key");
       return;
     }
+    const parsed = requestParams();
+    if ("error" in parsed) {
+      setError(parsed.error);
+      return;
+    }
     setTesting(true);
     try {
       const message = await api<string>("test_ai_approval", {
@@ -58,6 +152,7 @@ export function AiApprovalDialog({
           enabled: true,
           base_url: baseUrl.trim(),
           model: model.trim(),
+          ...parsed.params,
         },
         apiKey: apiKey.trim() || null,
       });
@@ -84,6 +179,11 @@ export function AiApprovalDialog({
       setError("请填写 API Key");
       return;
     }
+    const parsed = requestParams();
+    if ("error" in parsed) {
+      setError(parsed.error);
+      return;
+    }
     setSaving(true);
     try {
       const saved = await api<RuntimeSettings>("save_ai_approval", {
@@ -91,6 +191,7 @@ export function AiApprovalDialog({
           enabled: enableOnSave || initial.enabled,
           base_url: baseUrl.trim(),
           model: model.trim(),
+          ...parsed.params,
         },
         apiKey: apiKey.trim() || null,
       });
@@ -103,7 +204,7 @@ export function AiApprovalDialog({
   }
   return (
     <ModalFrame
-      width={520}
+      width={560}
       className="ai-approval-modal"
       onClose={() => {
         if (!busy) onClose();
@@ -144,6 +245,61 @@ export function AiApprovalDialog({
             onChange={(event) => setModel(event.target.value)}
           />
         </label>
+        <div className="request-params">
+          <div className="request-params-title">请求参数</div>
+          <div className="field-row">
+            <label className="field">
+              <span>等待时间（秒）</span>
+              <Input
+                aria-label="等待时间（秒）"
+                type="number"
+                min={1}
+                max={300}
+                step={1}
+                value={timeoutSecs}
+                disabled={busy}
+                onChange={(event) => setTimeoutSecs(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>最大输出 Token</span>
+              <Input
+                aria-label="最大输出 Token"
+                type="number"
+                min={1}
+                max={320000}
+                step={1}
+                value={maxTokens}
+                disabled={busy}
+                onChange={(event) => setMaxTokens(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>温度</span>
+              <Input
+                aria-label="温度"
+                type="number"
+                min={0}
+                max={2}
+                step={0.1}
+                value={temperature}
+                disabled={busy}
+                onChange={(event) => setTemperature(event.target.value)}
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span>额外请求参数（JSON）</span>
+            <Textarea
+              aria-label="额外请求参数（JSON）"
+              rows={3}
+              value={extraBody}
+              placeholder={'{"thinking": {"type": "disabled"}}'}
+              disabled={busy}
+              onChange={(event) => setExtraBody(event.target.value)}
+            />
+          </label>
+        </div>
         {notice && (
           <p className="modal-notice success" role="status">
             {notice}

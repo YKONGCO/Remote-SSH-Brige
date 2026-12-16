@@ -306,7 +306,10 @@ async fn execute_exec(
                             start,
                             crate::error::error_with_details(
                                 "APPROVAL_REJECTED",
-                                "AI approval rejected this command; it was not executed",
+                                format!(
+                                    "AI approval rejected this command: {}",
+                                    review_view.reason
+                                ),
                                 serde_json::json!({
                                     "reason": review_view.reason,
                                     "risk": assessment.risk,
@@ -386,6 +389,7 @@ async fn execute_exec(
                 }
                 if view.command != op.command
                     || view.workdir != op.workdir
+                    || view.justification != op.justification
                     || view.server_id != live.id
                     || view.revision_value != route.revision_value()
                 {
@@ -486,8 +490,13 @@ async fn ai_review_for_command(
             elapsed(),
         );
     }
-    if ai_approval::contains_sensitive(&op.command) {
-        return AiReview::manual_fallback("命令可能包含敏感信息，已转人工审批", elapsed());
+    if ai_approval::contains_sensitive(&op.command)
+        || ai_approval::contains_sensitive(&op.justification)
+    {
+        return AiReview::manual_fallback(
+            "命令或申请说明可能包含敏感信息，已转人工审批",
+            elapsed(),
+        );
     }
     let key = match crate::config::read_ai_api_key() {
         Ok(Some(key)) => key,
@@ -509,6 +518,7 @@ async fn ai_review_for_command(
         &server.name,
         &op.command,
         &op.workdir,
+        &op.justification,
         rules,
         assessment.uncertain,
     );
@@ -603,6 +613,12 @@ pub(crate) fn validate_operation(
             anyhow::ensure!(
                 op.workdir.len() <= 8192 && !op.workdir.contains('\0'),
                 "INVALID_ARGUMENT: workdir must be at most 8192 bytes without NUL"
+            );
+            anyhow::ensure!(
+                op.justification.chars().count() <= crate::model::APPROVAL_JUSTIFICATION_MAX_CHARS
+                    && !op.justification.contains('\0'),
+                "INVALID_ARGUMENT: reason must be at most {} characters without NUL",
+                crate::model::APPROVAL_JUSTIFICATION_MAX_CHARS
             );
         }
         if matches!(op.kind.as_str(), "terminal_open" | "terminal_resize") {

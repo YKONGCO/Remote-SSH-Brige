@@ -5,7 +5,7 @@ use std::fmt;
 #[derive(Debug)]
 pub struct OperationError {
     pub code: &'static str,
-    message: &'static str,
+    message: String,
     pub details: Option<Value>,
 }
 impl fmt::Display for OperationError {
@@ -17,7 +17,7 @@ impl fmt::Display for OperationError {
             .as_ref()
             .and_then(|details| details["reason"].as_str())
         {
-            if !reason.is_empty() && reason != self.message {
+            if !reason.is_empty() && reason != self.message.as_str() {
                 write!(f, "; {reason}")?;
             }
         }
@@ -25,10 +25,10 @@ impl fmt::Display for OperationError {
     }
 }
 impl std::error::Error for OperationError {}
-pub fn error(code: &'static str, message: &'static str) -> anyhow::Error {
+pub fn error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
     OperationError {
         code,
-        message,
+        message: message.into(),
         details: None,
     }
     .into()
@@ -53,12 +53,12 @@ pub fn retryable(error: &anyhow::Error) -> bool {
 }
 pub fn error_with_details(
     code: &'static str,
-    message: &'static str,
+    message: impl Into<String>,
     details: Value,
 ) -> anyhow::Error {
     OperationError {
         code,
-        message,
+        message: message.into(),
         details: Some(details),
     }
     .into()
@@ -227,7 +227,7 @@ pub fn error_response(error: &anyhow::Error, op: &Operation) -> Value {
 
 pub fn error_message(error: &anyhow::Error) -> String {
     if let Some(known) = error.downcast_ref::<OperationError>() {
-        return known.message.into();
+        return known.message.clone();
     }
     let code = error_code(error);
     let cause = error.chain().find(|cause| !cause.is::<ErrorStage>());

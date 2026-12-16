@@ -10,7 +10,7 @@ pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub const MAX_COMMAND_RULES: usize = 4096;
 pub const MAX_SERVER_NOTES_CHARS: usize = 500;
 
-pub const SETTINGS_VERSION: u32 = 8;
+pub const SETTINGS_VERSION: u32 = 10;
 
 pub const MAX_JUMP_HOPS: usize = 3;
 
@@ -236,16 +236,71 @@ pub struct CommandPolicy {
     pub legacy_whitelist: Option<Vec<String>>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub const AI_APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const AI_APPROVAL_MIN_TIMEOUT_SECS: u64 = 1;
+pub const AI_APPROVAL_MAX_TIMEOUT_SECS: u64 = 300;
+pub const AI_APPROVAL_DEFAULT_MAX_TOKENS: u64 = 512;
+pub const AI_APPROVAL_MIN_MAX_TOKENS: u64 = 1;
+pub const AI_APPROVAL_MAX_MAX_TOKENS: u64 = 320_000;
+pub const AI_APPROVAL_MAX_EXTRA_BODY_BYTES: usize = 4096;
+const AI_APPROVAL_RESERVED_BODY_FIELDS: &[&str] =
+    &["model", "messages", "temperature", "stream", "max_tokens"];
+pub const APPROVAL_JUSTIFICATION_MAX_CHARS: usize = 500;
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AiApprovalSettings {
     pub enabled: bool,
     pub base_url: String,
     pub model: String,
+    pub timeout_secs: u64,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for AiApprovalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: String::new(),
+            timeout_secs: AI_APPROVAL_DEFAULT_TIMEOUT_SECS,
+            max_tokens: AI_APPROVAL_DEFAULT_MAX_TOKENS,
+            temperature: 0.0,
+            extra_body: serde_json::Map::new(),
+        }
+    }
 }
 
 impl AiApprovalSettings {
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (AI_APPROVAL_MIN_TIMEOUT_SECS..=AI_APPROVAL_MAX_TIMEOUT_SECS)
+                .contains(&self.timeout_secs),
+            "AI request timeout must be between {AI_APPROVAL_MIN_TIMEOUT_SECS} and {AI_APPROVAL_MAX_TIMEOUT_SECS} seconds"
+        );
+        anyhow::ensure!(
+            (AI_APPROVAL_MIN_MAX_TOKENS..=AI_APPROVAL_MAX_MAX_TOKENS)
+                .contains(&self.max_tokens),
+            "AI max output tokens must be between {AI_APPROVAL_MIN_MAX_TOKENS} and {AI_APPROVAL_MAX_MAX_TOKENS}"
+        );
+        anyhow::ensure!(
+            self.temperature.is_finite() && (0.0..=2.0).contains(&self.temperature),
+            "AI temperature must be between 0 and 2"
+        );
+        let extra_bytes = serde_json::to_vec(&self.extra_body)?.len();
+        anyhow::ensure!(
+            extra_bytes <= AI_APPROVAL_MAX_EXTRA_BODY_BYTES,
+            "AI extra request parameters must be at most {AI_APPROVAL_MAX_EXTRA_BODY_BYTES} bytes"
+        );
+        anyhow::ensure!(
+            !self
+                .extra_body
+                .keys()
+                .any(|key| AI_APPROVAL_RESERVED_BODY_FIELDS.contains(&key.as_str())),
+            "AI extra request parameters cannot override model, messages, temperature, stream or max_tokens"
+        );
         anyhow::ensure!(
             self.base_url.chars().count() <= 2048 && !self.base_url.chars().any(char::is_control),
             "AI API base URL must be at most 2048 characters without control characters"
@@ -384,6 +439,18 @@ pub fn migrate_settings_value(mut value: serde_json::Value) -> anyhow::Result<se
     object
         .entry("ai_approval")
         .or_insert_with(|| serde_json::to_value(AiApprovalSettings::default()).unwrap());
+    if let Some(ai) = object
+        .get_mut("ai_approval")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        ai.entry("timeout_secs")
+            .or_insert(serde_json::json!(AI_APPROVAL_DEFAULT_TIMEOUT_SECS));
+        ai.entry("max_tokens")
+            .or_insert(serde_json::json!(AI_APPROVAL_DEFAULT_MAX_TOKENS));
+        ai.entry("temperature").or_insert(serde_json::json!(0.0));
+        ai.entry("extra_body")
+            .or_insert_with(|| serde_json::json!({}));
+    }
     object
         .entry("approval_mode")
         .or_insert(serde_json::json!(true));
@@ -764,6 +831,8 @@ pub struct Operation {
     pub path: String,
     pub target: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub justification: String,
     pub command: String,
     pub workdir: String,
     pub session_id: String,
@@ -1009,7 +1078,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(migrated["settings_version"], 8);
+        assert_eq!(migrated["settings_version"], 10);
         assert_eq!(
             migrated["command_policy"]["disabled_builtin_rules"],
             serde_json::json!([])
@@ -1017,6 +1086,10 @@ mod tests {
         assert_eq!(migrated["ai_approval"]["enabled"], false);
         assert_eq!(migrated["ai_approval"]["base_url"], "");
         assert_eq!(migrated["ai_approval"]["model"], "");
+        assert_eq!(migrated["ai_approval"]["timeout_secs"], 30);
+        assert_eq!(migrated["ai_approval"]["max_tokens"], 512);
+        assert_eq!(migrated["ai_approval"]["temperature"], 0.0);
+        assert_eq!(migrated["ai_approval"]["extra_body"], serde_json::json!({}));
         let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
         settings.validate().unwrap();
         let invalid = CommandPolicy {
@@ -1033,14 +1106,78 @@ mod tests {
             enabled: true,
             base_url: "ftp://invalid".into(),
             model: "model".into(),
+            ..Default::default()
         };
         assert!(ai.validate().is_err());
         let ai = AiApprovalSettings {
             enabled: true,
             base_url: "https://api.example.com/v1/".into(),
             model: "model".into(),
+            ..Default::default()
         };
         ai.validate().unwrap();
+        for invalid in [
+            AiApprovalSettings {
+                timeout_secs: 0,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                timeout_secs: 301,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                max_tokens: 0,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                max_tokens: 320_001,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                temperature: 2.5,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                temperature: f64::NAN,
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                extra_body: serde_json::Map::from_iter([(
+                    "stream".to_string(),
+                    serde_json::json!(true),
+                )]),
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                extra_body: serde_json::Map::from_iter([(
+                    "max_tokens".to_string(),
+                    serde_json::json!(64),
+                )]),
+                ..ai.clone()
+            },
+            AiApprovalSettings {
+                extra_body: serde_json::Map::from_iter([(
+                    "thinking".to_string(),
+                    serde_json::Value::String("x".repeat(AI_APPROVAL_MAX_EXTRA_BODY_BYTES)),
+                )]),
+                ..ai.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+        let custom = AiApprovalSettings {
+            enabled: true,
+            base_url: "https://api.example.com/v1/".into(),
+            model: "model".into(),
+            timeout_secs: 120,
+            max_tokens: 1024,
+            temperature: 0.3,
+            extra_body: serde_json::Map::from_iter([(
+                "thinking".to_string(),
+                serde_json::json!({"type": "disabled"}),
+            )]),
+        };
+        custom.validate().unwrap();
     }
 
     #[test]

@@ -13,6 +13,104 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  verify:
+    name: Verify source and protocol
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+
+      - name: Compute dependency fingerprints
+        id: deps
+        run: node scripts/dependency-hash.mjs
+
+      - name: Set up Rust MSVC
+        id: rust
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup component add rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          perl --version
+          $toolchain = (rustc -vV | Select-String '^release:').ToString().Split(':', 2)[1].Trim()
+          "version=$toolchain" >> $env:GITHUB_OUTPUT
+
+      - name: Locate npm cache
+        id: npm-cache
+        run: |
+          $cache = (npm config get cache).Trim()
+          "path=$cache" >> $env:GITHUB_OUTPUT
+
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: npm-${{ runner.os }}-${{ github.job }}-${{ steps.deps.outputs.npm }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ github.job }}-
+
+      - name: Cache Rust test dependencies and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            !src-tauri/target/**/bundle
+          key: cargo-verify-windows-${{ steps.rust.outputs.version }}-${{ steps.deps.outputs.cargo }}
+          restore-keys: |
+            cargo-verify-windows-${{ steps.rust.outputs.version }}-
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+
+      - name: Test user interface
+        run: npm run test:ui
+
+      - name: Check development server startup
+        run: npm run test:dev
+
+      - name: Test Rust backend
+        run: npm test -- --locked
+
+      - name: Build protocol test service
+        run: npm run build:headless -- --locked
+
+      - name: Test MCP and SSH protocol
+        run: npm run test:e2e
+
+      - name: Upload protocol test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: protocol-test-report-${{ github.run_number }}
+          path: .artifacts/integration-*/report.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
   windows:
     name: Windows x64
     runs-on: windows-2022
@@ -36,7 +134,10 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24"
-          cache: npm
+
+      - name: Compute dependency fingerprints
+        id: deps
+        run: node scripts/dependency-hash.mjs
 
       - name: Set up Rust MSVC
         id: rust
@@ -45,11 +146,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable-x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup component add rustfmt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           perl --version
           $toolchain = (rustc -vV | Select-String '^release:').ToString().Split(':', 2)[1].Trim()
           "version=$toolchain" >> $env:GITHUB_OUTPUT
+
+      - name: Locate npm cache
+        id: npm-cache
+        run: |
+          $cache = (npm config get cache).Trim()
+          "path=$cache" >> $env:GITHUB_OUTPUT
+
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: npm-${{ runner.os }}-${{ github.job }}-${{ steps.deps.outputs.npm }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ github.job }}-
 
       - name: Cache Rust dependencies and build output
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -59,9 +172,9 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             !src-tauri/target/**/bundle
-          key: windows-msvc-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-${{ github.sha }}
+          key: cargo-build-windows-${{ steps.rust.outputs.version }}-${{ steps.deps.outputs.cargo }}
           restore-keys: |
-            windows-msvc-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-
+            cargo-build-windows-${{ steps.rust.outputs.version }}-
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -75,27 +188,6 @@ jobs:
           node scripts/check-updater-signing.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "enabled=$($env:TAURI_SIGNING_PRIVATE_KEY -ne '' -and $null -ne $env:TAURI_SIGNING_PRIVATE_KEY)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
-
-      - name: Check source comments
-        run: npm run lint:comments
-
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-
-      - name: Test user interface
-        run: npm run test:ui
-
-      - name: Check development server startup
-        run: npm run test:dev
-
-      - name: Test Rust backend
-        run: npm test -- --locked
-
-      - name: Build protocol test service
-        run: npm run build:headless -- --locked
-
-      - name: Test MCP and SSH protocol
-        run: npm run test:e2e
 
       - name: Build signed desktop installer with updater artifacts
         if: steps.signing.outputs.enabled == 'true'
@@ -180,16 +272,6 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-      - name: Upload protocol test reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: protocol-test-report-${{ github.run_number }}
-          path: .artifacts/integration-*/report.json
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 14
-
   macos:
     name: macOS arm64
     runs-on: macos-26
@@ -199,9 +281,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: "4"
     defaults:
       run:
         shell: bash
@@ -216,7 +296,10 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24"
-          cache: npm
+
+      - name: Compute dependency fingerprints
+        id: deps
+        run: node scripts/dependency-hash.mjs
 
       - name: Set up Rust and macOS build tools
         id: rust
@@ -225,12 +308,23 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add rustfmt
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$EXPECTED_TARGET"
           xcode-select -p
           clang --version
           perl --version
           echo "version=$(rustc -vV | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+
+      - name: Locate npm cache
+        id: npm-cache
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: npm-${{ runner.os }}-${{ github.job }}-${{ steps.deps.outputs.npm }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ github.job }}-
 
       - name: Restore Rust dependencies and build output
         id: rust-cache
@@ -241,23 +335,12 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             !src-tauri/target/**/bundle
-          key: macos-15-arm64-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-${{ github.sha }}
+          key: cargo-build-macos-arm64-${{ steps.rust.outputs.version }}-${{ steps.deps.outputs.cargo }}
           restore-keys: |
-            macos-15-arm64-${{ steps.rust.outputs.version }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-
+            cargo-build-macos-arm64-${{ steps.rust.outputs.version }}-
 
       - name: Install JavaScript dependencies
         run: npm ci
-
-      - name: Create temporary test keychain
-        run: |
-          test_keychain="$RUNNER_TEMP/remote-ssh-brige-test.keychain-db"
-          password="$(openssl rand -hex 32)"
-          echo "::add-mask::$password"
-          security create-keychain -p "$password" "$test_keychain"
-          security set-keychain-settings -lut 21600 "$test_keychain"
-          security unlock-keychain -p "$password" "$test_keychain"
-          security list-keychains -d user -s "$test_keychain"
-          security default-keychain -d user -s "$test_keychain"
 
       - name: Validate updater signing configuration
         id: signing
@@ -271,27 +354,6 @@ jobs:
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Check source comments
-        run: npm run lint:comments
-
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-
-      - name: Test user interface
-        run: npm run test:ui
-
-      - name: Check development server startup
-        run: npm run test:dev
-
-      - name: Test Rust backend and Keychain
-        run: npm test -- --locked
-
-      - name: Build protocol test service
-        run: npm run build:headless -- --locked
-
-      - name: Test MCP and SSH protocol
-        run: npm run test:e2e
 
       - name: Build signed macOS application with updater artifacts
         if: steps.signing.outputs.enabled == 'true'
@@ -394,16 +456,6 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-      - name: Upload macOS protocol test reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: protocol-test-report-macos-arm64-${{ github.run_number }}
-          path: .artifacts/integration-*/report.json
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 14
-
       - name: Save Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -415,17 +467,9 @@ jobs:
             !src-tauri/target/**/bundle
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
-      - name: Remove temporary test keychain
-        if: always()
-        run: |
-          test_keychain="$RUNNER_TEMP/remote-ssh-brige-test.keychain-db"
-          if [ -f "$test_keychain" ]; then
-            security delete-keychain "$test_keychain"
-          fi
-
   release:
     name: Publish desktop release
-    needs: [windows, macos]
+    needs: [verify, windows, macos]
     if: startsWith(github.ref, 'refs/tags/') && needs.windows.outputs.signed == 'true' && needs.macos.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

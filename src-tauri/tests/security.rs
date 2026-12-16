@@ -284,7 +284,58 @@ fn version_four_settings_keep_their_execution_preferences() {
     assert_eq!(settings.command_wait_secs, 45);
     assert!(settings.retain_exec_session);
     assert!(settings.advanced_mcp_tools.server_notes);
-    assert_eq!(settings.settings_version, 8);
+    assert_eq!(settings.settings_version, 10);
+}
+
+#[test]
+fn settings_v8_ai_approval_migrates_with_request_defaults() {
+    let migrated = migrate_settings_value(json!({
+        "settings_version": 8,
+        "ai_approval": {
+            "enabled": true,
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-flash"
+        }
+    }))
+    .unwrap();
+    assert_eq!(migrated["settings_version"], 10);
+    assert_eq!(migrated["ai_approval"]["timeout_secs"], 30);
+    assert_eq!(migrated["ai_approval"]["max_tokens"], 512);
+    assert_eq!(migrated["ai_approval"]["temperature"], 0.0);
+    assert_eq!(migrated["ai_approval"]["extra_body"], json!({}));
+    let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
+    settings.validate().unwrap();
+    assert!(settings.ai_approval.enabled);
+    assert_eq!(settings.ai_approval.timeout_secs, 30);
+    assert_eq!(settings.ai_approval.max_tokens, 512);
+    assert!(settings.ai_approval.extra_body.is_empty());
+}
+
+#[test]
+fn settings_v9_ai_approval_migrates_with_max_tokens_default() {
+    let migrated = migrate_settings_value(json!({
+        "settings_version": 9,
+        "ai_approval": {
+            "enabled": true,
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "timeout_secs": 45,
+            "temperature": 0.2,
+            "extra_body": {"thinking": {"type": "disabled"}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(migrated["settings_version"], 10);
+    assert_eq!(migrated["ai_approval"]["max_tokens"], 512);
+    let settings: RuntimeSettings = serde_json::from_value(migrated).unwrap();
+    settings.validate().unwrap();
+    assert_eq!(settings.ai_approval.timeout_secs, 45);
+    assert_eq!(settings.ai_approval.max_tokens, 512);
+    assert_eq!(settings.ai_approval.temperature, 0.2);
+    assert_eq!(
+        settings.ai_approval.extra_body["thinking"]["type"],
+        "disabled"
+    );
 }
 
 #[test]

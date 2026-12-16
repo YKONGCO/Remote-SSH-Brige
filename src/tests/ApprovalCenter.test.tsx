@@ -27,6 +27,7 @@ function pending(
     source: "mcp",
     kind: "exec",
     command: 'cat "<img src=x onerror=alert(1)>"',
+    justification: "查看配置文件内容",
     reason: "Deletes files or directories; data may be unrecoverable",
     risk: "high",
     matched_rules: [
@@ -65,6 +66,8 @@ test("approval requires an explicit decision and renders remote commands as iner
   await screen.findByRole("dialog", { name: "命令审批" });
   expect(screen.getByText(mock.pending[0].command)).toBeTruthy();
   expect(screen.getByText("/srv/app")).toBeTruthy();
+  expect(screen.getByText("申请说明")).toBeTruthy();
+  expect(screen.getByText("查看配置文件内容")).toBeTruthy();
   expect(screen.getByText("高（命中内置受保护规则）")).toBeTruthy();
   expect(screen.getByText("内置规则")).toBeTruthy();
   expect(document.querySelector("img")).toBeNull();

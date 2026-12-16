@@ -153,79 +153,7 @@ impl AppState {
         if previous.mcp_tool_mode != settings.mcp_tool_mode {
             self.mcp_sessions.notify_tools_changed();
         }
-        self.log_settings_change(&previous, &settings);
         Ok(settings)
-    }
-
-    fn log_settings_change(&self, previous: &RuntimeSettings, next: &RuntimeSettings) {
-        let mut parts = Vec::new();
-        let old_policy = previous.effective_command_policy();
-        let new_policy = next.effective_command_policy();
-        let old_disabled = old_policy.disabled_builtin_rules.clone();
-        let new_disabled = new_policy.disabled_builtin_rules.clone();
-        if old_disabled != new_disabled {
-            let name = |id: &str| {
-                if id == crate::security::policy::MKFS_RULE_ID {
-                    return "mkfs.*".to_string();
-                }
-                crate::security::policy::builtin_rules()
-                    .iter()
-                    .find(|rule| rule.id == id)
-                    .map(|rule| rule.command.to_string())
-                    .unwrap_or_else(|| id.to_string())
-            };
-            let disabled: Vec<String> = new_disabled
-                .iter()
-                .filter(|id| !old_disabled.contains(id))
-                .map(|id| name(id))
-                .collect();
-            let enabled: Vec<String> = old_disabled
-                .iter()
-                .filter(|id| !new_disabled.contains(id))
-                .map(|id| name(id))
-                .collect();
-            if !disabled.is_empty() {
-                parts.push(format!("停用内置规则：{}", disabled.join("、")));
-            }
-            if !enabled.is_empty() {
-                parts.push(format!("启用内置规则：{}", enabled.join("、")));
-            }
-        }
-        if previous.ai_approval.enabled != next.ai_approval.enabled {
-            parts.push(if next.ai_approval.enabled {
-                "开启 AI 自动审批".to_string()
-            } else {
-                "关闭 AI 自动审批".to_string()
-            });
-        } else if previous.ai_approval != next.ai_approval {
-            parts.push("更新 AI 审批模型配置".to_string());
-        }
-        if parts.is_empty() {
-            return;
-        }
-        let op = Operation {
-            kind: "settings_change".into(),
-            command: parts.join("；"),
-            ..Default::default()
-        };
-        let result = Ok(json!({
-            "settings_change": {
-                "disabled_builtin_rules": new_policy.disabled_builtin_rules,
-                "ai_approval_enabled": next.ai_approval.enabled,
-                "ai_approval_model": next.ai_approval.model,
-                "ai_approval_base_url": next.ai_approval.base_url,
-            }
-        }));
-        if let Err(error) = self.log_event(
-            &Server::default(),
-            "desktop",
-            &op,
-            &result,
-            0,
-            AuditEventKind::ToolCall,
-        ) {
-            eprintln!("Audit write failed for settings change: {error:#}");
-        }
     }
 
     pub fn save_ai_approval(
@@ -305,6 +233,7 @@ impl AppState {
             "host": format!("{}:{}", server.host, server.port),
             "username": server.username,
             "command": op.command,
+            "justification": op.justification,
             "reason": assessment.reason,
             "risk": assessment.risk,
             "matched_rules": assessment.matched_rules,
@@ -413,7 +342,7 @@ impl AppState {
                 "request_id":view.id,"status":if approved {"approved"} else {"rejected"},
                 "approved":approved,"kind":view.kind,"request_source":view.source,"decision_by":"desktop",
                 "server_name":view.server_name,"host":view.host,"username":view.username,
-                "command":view.command,"reason":view.reason,"risk":view.risk,
+                "command":view.command,"justification":view.justification,"reason":view.reason,"risk":view.risk,
                 "matched_rules":view.matched_rules,
                 "requested_at":view.created_at,"decided_at":chrono::Utc::now().to_rfc3339(),"expires_at":view.expires_at,
                 "workdir":view.workdir,

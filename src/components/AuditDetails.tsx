@@ -160,6 +160,9 @@ export function AuditDetails({
         ["申请时间", date(approval.requested_at)],
         ["处理时间", date(approval.decided_at)],
         ["有效期至", date(approval.expires_at)],
+        ...(typeof approval.justification === "string" && approval.justification
+          ? [["申请说明", String(approval.justification)] as [string, string]]
+          : []),
         ...(typeof approval.reason === "string" && approval.reason
           ? [["命中原因", String(approval.reason)] as [string, string]]
           : []),

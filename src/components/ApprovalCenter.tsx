@@ -173,6 +173,14 @@ export function ApprovalCenter({
                   <h3>执行命令</h3>
                   <pre className="approval-code">{request.command}</pre>
                 </section>
+                {request.justification && (
+                  <section className="approval-block">
+                    <h3>申请说明</h3>
+                    <p className="approval-request-note">
+                      {request.justification}
+                    </p>
+                  </section>
+                )}
                 {request.ai_review && (
                   <section className="approval-ai">
                     <div className="approval-ai-head">

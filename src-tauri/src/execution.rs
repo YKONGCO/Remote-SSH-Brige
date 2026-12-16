@@ -372,6 +372,7 @@ pub(crate) fn execute(
     if let Some(approval) = approval {
         if approval.command != op.command
             || approval.workdir != op.workdir
+            || approval.justification != op.justification
             || approval.server_id != server.id
             || approval.revision_value != route.revision_value()
         {

@@ -5598,7 +5598,7 @@ button.settings-update-note {
   overflow-wrap: anywhere;
 }
 .ai-approval-modal .modal-body {
-  gap: 14px;
+  gap: 12px;
 }
 .ai-approval-modal .field {
   gap: 6px;
@@ -5606,6 +5606,35 @@ button.settings-update-note {
 .ai-approval-modal .field > span {
   font-size: 12px;
   color: var(--text-2);
+}
+.ai-approval-modal .request-params {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.ai-approval-modal .request-params-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.ai-approval-modal .field-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.ai-approval-modal textarea {
+  min-height: 68px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-family: var(--font-code);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.ai-approval-modal textarea::placeholder {
+  color: var(--ink-tertiary);
 }
 .modal-notice {
   margin: 0;
@@ -5674,6 +5703,17 @@ button.settings-update-note {
 }
 .approval-block .approval-code {
   margin: 0;
+}
+.approval-request-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .approval-warning {
   margin: 0;

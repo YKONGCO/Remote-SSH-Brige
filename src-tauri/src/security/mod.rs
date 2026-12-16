@@ -89,6 +89,8 @@ pub struct ApprovalView {
     pub source: String,
     pub kind: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub justification: String,
     pub reason: String,
     pub risk: String,
     pub matched_rules: Vec<RuleMatch>,
@@ -139,6 +141,7 @@ fn approval_view(
         source: source.into(),
         kind: "exec".into(),
         command: op.command.clone(),
+        justification: op.justification.clone(),
         workdir: op.workdir.clone(),
         reason: assessment.reason.clone().unwrap_or_default(),
         risk: assessment.risk.unwrap_or("unknown").into(),
@@ -255,8 +258,14 @@ impl ApprovalQueue {
         let server_sha256 = sha256_hex(&serde_json::to_vec(&server.without_notes())?);
         let digest = sha256_hex(
             format!(
-                "{}\0{}\0{}\0{}\0{}\0{}",
-                server.id, server_sha256, op.command, op.workdir, source, revision_value
+                "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                server.id,
+                server_sha256,
+                op.command,
+                op.workdir,
+                op.justification,
+                source,
+                revision_value
             )
             .as_bytes(),
         );
@@ -422,6 +431,7 @@ mod tests {
                         kind: "exec".into(),
                         command: "rm -rf /tmp/x".into(),
                         workdir: "/srv/app".into(),
+                        justification: "清理构建产物".into(),
                         ..Default::default()
                     },
                     &assessment(),
@@ -439,6 +449,7 @@ mod tests {
         let view = queue.list().remove(0);
         assert_eq!(view.command, "rm -rf /tmp/x");
         assert_eq!(view.workdir, "/srv/app");
+        assert_eq!(view.justification, "清理构建产物");
         assert_eq!(view.kind, "exec");
         assert!(!view.matched_rules.is_empty());
         queue.decide(&view.id, true, |_| Ok(())).unwrap();

@@ -341,7 +341,7 @@ impl RemoteMcp {
     #[tool(description = "Execute a remote command with user approval.")]
     async fn exec_approved(
         &self,
-        Parameters(a): Parameters<ExecArgs>,
+        Parameters(a): Parameters<ExecApprovedArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut op: Operation = a.into();

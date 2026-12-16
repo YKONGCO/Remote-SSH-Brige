@@ -1,6 +1,7 @@
 export const MAX_TRANSFER_MIB = 8_589_934_591;
 export const RUNTIME_SETTINGS_CHANGED = "runtime-settings-changed";
-export const SETTINGS_VERSION = 8;
+export const SETTINGS_VERSION = 10;
+export const APPROVAL_JUSTIFICATION_MAX_CHARS = 500;
 export interface CommandPolicy {
   protected_commands: string[];
   disabled_builtin_rules: string[];
@@ -11,11 +12,19 @@ export interface AiApprovalSettings {
   enabled: boolean;
   base_url: string;
   model: string;
+  timeout_secs: number;
+  max_tokens: number;
+  temperature: number;
+  extra_body: Record<string, unknown>;
 }
 export const defaultAiApprovalSettings: AiApprovalSettings = {
   enabled: false,
   base_url: "",
   model: "",
+  timeout_secs: 30,
+  max_tokens: 512,
+  temperature: 0,
+  extra_body: {},
 };
 export const MAX_COMMAND_RULES = 4096;
 export function parseProtectedCommandRules(value: string): string[] {

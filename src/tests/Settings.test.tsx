@@ -413,9 +413,19 @@ test("AI approval requires model configuration before enabling", async () => {
   const baseUrl = within(dialog).getByLabelText("API Base URL");
   const apiKey = within(dialog).getByLabelText("API Key");
   const model = within(dialog).getByLabelText("Model Name");
+  const timeout = within(dialog).getByLabelText("等待时间（秒）");
+  const maxTokens = within(dialog).getByLabelText("最大输出 Token");
+  const temperature = within(dialog).getByLabelText("温度");
+  const extraBody = within(dialog).getByLabelText("额外请求参数（JSON）");
   fireEvent.change(baseUrl, { target: { value: "https://llm.example/v1" } });
   fireEvent.change(apiKey, { target: { value: "sk-test" } });
   fireEvent.change(model, { target: { value: "model-a" } });
+  fireEvent.change(timeout, { target: { value: "45" } });
+  fireEvent.change(maxTokens, { target: { value: "256" } });
+  fireEvent.change(temperature, { target: { value: "0.2" } });
+  fireEvent.change(extraBody, {
+    target: { value: '{"thinking": {"type": "disabled"}}' },
+  });
   fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
   expect(await within(dialog).findByText("模型连接正常")).toBeTruthy();
   expect(
@@ -423,22 +433,22 @@ test("AI approval requires model configuration before enabling", async () => {
       .mocked(api)
       .mock.calls.some(([command]) => command === "save_ai_approval"),
   ).toBe(false);
+  const expectedSettings = {
+    base_url: "https://llm.example/v1",
+    model: "model-a",
+    timeout_secs: 45,
+    max_tokens: 256,
+    temperature: 0.2,
+    extra_body: { thinking: { type: "disabled" } },
+  };
   expect(api).toHaveBeenCalledWith("test_ai_approval", {
-    settings: {
-      enabled: true,
-      base_url: "https://llm.example/v1",
-      model: "model-a",
-    },
+    settings: { enabled: true, ...expectedSettings },
     apiKey: "sk-test",
   });
   fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(api).toHaveBeenCalledWith("save_ai_approval", {
-    settings: {
-      enabled: true,
-      base_url: "https://llm.example/v1",
-      model: "model-a",
-    },
+    settings: { enabled: true, ...expectedSettings },
     apiKey: "sk-test",
   });
   expect(
@@ -446,6 +456,65 @@ test("AI approval requires model configuration before enabling", async () => {
       .getByRole("switch", { name: "AI 自动审批" })
       .getAttribute("aria-checked"),
   ).toBe("true");
+});
+
+test("AI approval dialog validates request parameters before sending", async () => {
+  vi.mocked(api).mockResolvedValueOnce({ ...defaultRuntimeSettings });
+  render(<Settings />);
+  await act(async () => {});
+  vi.mocked(api).mockImplementation(async (command) => {
+    if (command === "ai_approval_key_configured") return false as never;
+    return undefined as never;
+  });
+  fireEvent.click(screen.getByRole("switch", { name: "AI 自动审批" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "AI 审批模型配置",
+  });
+  fireEvent.change(within(dialog).getByLabelText("API Base URL"), {
+    target: { value: "https://llm.example/v1" },
+  });
+  fireEvent.change(within(dialog).getByLabelText("API Key"), {
+    target: { value: "sk-test" },
+  });
+  fireEvent.change(within(dialog).getByLabelText("Model Name"), {
+    target: { value: "model-a" },
+  });
+  const extraBody = within(dialog).getByLabelText("额外请求参数（JSON）");
+  fireEvent.change(extraBody, { target: { value: "[1, 2]" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(
+    await within(dialog).findByText("额外请求参数需为 JSON 对象"),
+  ).toBeTruthy();
+  fireEvent.change(extraBody, { target: { value: '{"stream": true}' } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(
+    await within(dialog).findByText("额外请求参数不能覆盖 stream"),
+  ).toBeTruthy();
+  fireEvent.change(extraBody, { target: { value: '{"max_tokens": 64}' } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(
+    await within(dialog).findByText("额外请求参数不能覆盖 max_tokens"),
+  ).toBeTruthy();
+  fireEvent.change(extraBody, { target: { value: "" } });
+  fireEvent.change(within(dialog).getByLabelText("最大输出 Token"), {
+    target: { value: "0" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(
+    await within(dialog).findByText("最大输出 Token 需为 1–320000 的整数"),
+  ).toBeTruthy();
+  fireEvent.change(within(dialog).getByLabelText("等待时间（秒）"), {
+    target: { value: "999" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "测试连接" }));
+  expect(
+    await within(dialog).findByText("等待时间需为 1–300 秒的整数"),
+  ).toBeTruthy();
+  expect(
+    vi
+      .mocked(api)
+      .mock.calls.some(([command]) => command === "test_ai_approval"),
+  ).toBe(false);
 });
 
 test("legacy whitelist restriction stays visible until explicitly cleared", async () => {
