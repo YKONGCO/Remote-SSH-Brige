@@ -14,7 +14,6 @@ const ruleSourceLabels: Record<string, string> = {
 const aiDecisionLabels: Record<string, string> = {
   approve: "建议批准",
   reject: "建议拒绝",
-  manual: "转人工复核",
 };
 
 export function ApprovalCenter({

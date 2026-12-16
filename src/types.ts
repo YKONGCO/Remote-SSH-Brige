@@ -168,7 +168,7 @@ export interface ApprovalRuleMatch {
 }
 export interface AiReview {
   model: string;
-  decision: "approve" | "reject" | "manual" | string;
+  decision: "approve" | "reject" | string;
   reason: string;
   elapsed_ms: number;
   elapsed_display: string;

@@ -225,7 +225,6 @@ async fn execute_exec(
         crate::security::policy::Decision::RequireApproval if source == "mcp" => {
             let security_digest = crate::security::security_digest(&settings);
             let revision_value = route.revision_value();
-            let mut ai_review: Option<crate::security::AiReviewView> = None;
             if settings.ai_approval.enabled {
                 let review = ai_review_for_command(&server, &op, &assessment, &settings).await;
                 let review_view: crate::security::AiReviewView = review.clone().into();
@@ -321,9 +320,6 @@ async fn execute_exec(
                             ),
                         );
                     }
-                    crate::security::ai_approval::AiDecision::Manual => {
-                        ai_review = Some(review_view);
-                    }
                 }
             } else if !op.approval_request {
                 return exec_failure(
@@ -359,7 +355,7 @@ async fn execute_exec(
                         source,
                         settings.approval_timeout_secs,
                         revision_value,
-                        ai_review.clone(),
+                        None,
                         &security_digest,
                     )
                     .await
@@ -485,25 +481,27 @@ async fn ai_review_for_command(
     let started = std::time::Instant::now();
     let elapsed = || started.elapsed().as_millis() as u64;
     if assessment.uncertain || crate::security::policy::requires_manual_approval(assessment) {
-        return AiReview::manual_fallback(
-            "存在无法静态确认的风险或系统级破坏性操作，已转人工审批",
+        return AiReview::rejected_fallback(
+            "存在无法静态确认的风险或系统级破坏性操作，AI 自动审批已拒绝",
             elapsed(),
         );
     }
     if ai_approval::contains_sensitive(&op.command)
         || ai_approval::contains_sensitive(&op.justification)
     {
-        return AiReview::manual_fallback(
-            "命令或申请说明可能包含敏感信息，已转人工审批",
+        return AiReview::rejected_fallback(
+            "命令或申请说明可能包含敏感信息，AI 自动审批已拒绝",
             elapsed(),
         );
     }
     let key = match crate::config::read_ai_api_key() {
         Ok(Some(key)) => key,
-        Ok(None) => return AiReview::manual_fallback("尚未配置 API Key，已转人工审批", elapsed()),
+        Ok(None) => {
+            return AiReview::rejected_fallback("尚未配置 API Key，AI 自动审批已拒绝", elapsed())
+        }
         Err(error) => {
-            return AiReview::manual_fallback(
-                format!("无法读取 API Key，已转人工审批：{error:#}"),
+            return AiReview::rejected_fallback(
+                format!("无法读取 API Key，AI 自动审批已拒绝：{error:#}"),
                 elapsed(),
             )
         }
@@ -525,7 +523,7 @@ async fn ai_review_for_command(
     match ai_approval::review(&settings.ai_approval, &key, &context).await {
         Ok(review) => review,
         Err(error) => {
-            AiReview::manual_fallback(format!("AI 审批不可用，已转人工审批：{error:#}"), elapsed())
+            AiReview::rejected_fallback(format!("AI 审批不可用，已拒绝：{error:#}"), elapsed())
         }
     }
 }

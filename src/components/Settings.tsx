@@ -747,7 +747,7 @@ export function Settings({
               description={
                 aiApproval.model
                   ? `当前模型：${aiApproval.model}`
-                  : "尚未配置模型，受保护命令将转人工审批。"
+                  : "尚未配置模型。"
               }
             >
               <Button

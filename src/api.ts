@@ -485,8 +485,8 @@ export async function api<T = unknown>(
           decided_by: "desktop",
           ai_review: {
             model: "gpt-4.1-mini",
-            decision: "manual",
-            reason: "无法确认目标进程的用途，需要人工判断。",
+            decision: "reject",
+            reason: "无法确认目标进程的用途，AI 已拒绝。",
             elapsed_ms: 820,
             elapsed_display: "820ms",
           },

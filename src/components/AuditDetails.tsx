@@ -112,9 +112,7 @@ export function AuditDetails({
                     ? "批准"
                     : approval.ai_decision === "reject"
                       ? "拒绝"
-                      : approval.ai_decision === "manual"
-                        ? "转人工"
-                        : approval.ai_decision,
+                      : approval.ai_decision,
                 ] as [string, string],
               ]
             : []),

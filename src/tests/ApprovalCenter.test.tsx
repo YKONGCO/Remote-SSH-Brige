@@ -115,14 +115,14 @@ test("approval entry with no requests links to protected command settings", asyn
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-test("manual fallback shows AI review while keeping technical details collapsed", async () => {
+test("approval review shows AI decision while keeping technical details collapsed", async () => {
   setup([
     {
       ...pending(),
       ai_review: {
         model: "gpt-4.1-mini",
-        decision: "manual",
-        reason: "命令涉及生产目录清理，需要人工确认",
+        decision: "reject",
+        reason: "命令涉及生产目录清理，AI 已拒绝",
         elapsed_ms: 812,
         elapsed_display: "812ms",
       },
@@ -130,10 +130,11 @@ test("manual fallback shows AI review while keeping technical details collapsed"
   ]);
   render(<ApprovalCenter enabled onResolved={vi.fn()} />);
   await screen.findByRole("dialog", { name: "命令审批" });
-  expect(screen.getByText("AI 转人工复核")).toBeTruthy();
+  expect(screen.getByText("AI 建议拒绝")).toBeTruthy();
   expect(screen.getByText("AI 审批意见")).toBeTruthy();
-  expect(screen.getByText("命令涉及生产目录清理，需要人工确认")).toBeTruthy();
+  expect(screen.getByText("命令涉及生产目录清理，AI 已拒绝")).toBeTruthy();
   expect(screen.getByText(/gpt-4\.1-mini/)).toBeTruthy();
+  expect(screen.queryByText(/转人工/)).toBeNull();
   const details = document.querySelector("details.approval-details");
   expect(details?.hasAttribute("open")).toBe(false);
   expect(screen.queryByText(/SHA-256/)).toBeNull();
