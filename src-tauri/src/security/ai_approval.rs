@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
-pub const REQUEST_TIMEOUT_SECS: u64 = 10;
+pub const REQUEST_TIMEOUT_SECS: u64 = 30;
+const CONNECT_TIMEOUT_SECS: u64 = 15;
 const MAX_CONCURRENT_REQUESTS: usize = 4;
 
 pub const SYSTEM_PROMPT: &str = r#"You are a security reviewer for remote SSH commands.
@@ -164,7 +165,7 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
