@@ -393,24 +393,24 @@ export async function api<T = unknown>(
   if (command === "ai_approval_key_configured") return demoAiKeyConfigured as T;
   if (command === "test_ai_approval") {
     const settings = args.settings as AiApprovalSettings;
+    const apiKey = args.apiKey as string | null | undefined;
     const baseUrl = settings.base_url.trim();
     if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://"))
       throw new Error("AI API base URL must start with http:// or https://");
     if (!settings.model.trim()) throw new Error("请填写模型名称");
-    if (!args.api_key && !demoAiKeyConfigured)
-      throw new Error("请填写 API Key");
+    if (!apiKey && !demoAiKeyConfigured) throw new Error("请填写 API Key");
     await new Promise((resolve) => setTimeout(resolve, 350));
     return `连接成功 · ${settings.model.trim()} · 320ms` as T;
   }
   if (command === "save_ai_approval") {
     const settings = args.settings as AiApprovalSettings;
+    const apiKey = args.apiKey as string | null | undefined;
     if (!settings.base_url.trim().startsWith("http"))
       throw new Error("AI API base URL must start with http:// or https://");
     if (!settings.model.trim()) throw new Error("请填写模型名称");
-    if (settings.enabled && !args.api_key && !demoAiKeyConfigured)
+    if (settings.enabled && !apiKey && !demoAiKeyConfigured)
       throw new Error("AI 审批已启用，请先填写 API Key");
-    if (typeof args.api_key === "string" && args.api_key.trim())
-      demoAiKeyConfigured = true;
+    if (typeof apiKey === "string" && apiKey.trim()) demoAiKeyConfigured = true;
     demoSettings = {
       ...demoSettings,
       ai_approval: {

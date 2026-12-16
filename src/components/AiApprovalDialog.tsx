@@ -59,7 +59,7 @@ export function AiApprovalDialog({
           base_url: baseUrl.trim(),
           model: model.trim(),
         },
-        api_key: apiKey.trim() || null,
+        apiKey: apiKey.trim() || null,
       });
       setNotice(message);
     } catch (e) {
@@ -92,7 +92,7 @@ export function AiApprovalDialog({
           base_url: baseUrl.trim(),
           model: model.trim(),
         },
-        api_key: apiKey.trim() || null,
+        apiKey: apiKey.trim() || null,
       });
       onSaved(saved);
     } catch (e) {

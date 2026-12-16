@@ -423,6 +423,14 @@ test("AI approval requires model configuration before enabling", async () => {
       .mocked(api)
       .mock.calls.some(([command]) => command === "save_ai_approval"),
   ).toBe(false);
+  expect(api).toHaveBeenCalledWith("test_ai_approval", {
+    settings: {
+      enabled: true,
+      base_url: "https://llm.example/v1",
+      model: "model-a",
+    },
+    apiKey: "sk-test",
+  });
   fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(api).toHaveBeenCalledWith("save_ai_approval", {
@@ -431,7 +439,7 @@ test("AI approval requires model configuration before enabling", async () => {
       base_url: "https://llm.example/v1",
       model: "model-a",
     },
-    api_key: "sk-test",
+    apiKey: "sk-test",
   });
   expect(
     screen
