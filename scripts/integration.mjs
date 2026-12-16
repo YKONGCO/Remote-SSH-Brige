@@ -840,7 +840,7 @@ try {
     write_file: ["server_id", "path", "content", "mode", "create_parents"],
     edit_file: ["server_id", "path", "edits"],
     exec: ["server_id", "command", "workdir"],
-    exec_approved: ["server_id", "command", "workdir"],
+    exec_approved: ["server_id", "command", "workdir", "reason"],
     upload_file: [
       "server_id",
       "items",
