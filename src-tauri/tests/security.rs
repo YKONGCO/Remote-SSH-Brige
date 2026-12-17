@@ -639,6 +639,52 @@ async fn plain_exec_reports_approval_required_without_connecting() {
 }
 
 #[tokio::test]
+async fn plain_exec_still_requests_exec_approved_when_ai_approval_is_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::open(dir.path().to_path_buf()).unwrap();
+    state
+        .save_settings(RuntimeSettings {
+            ai_approval: remote_ssh_brige_lib::model::AiApprovalSettings {
+                enabled: true,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "review-model".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let server = state
+        .save_server(
+            Server {
+                name: "protected".into(),
+                host: "127.0.0.1".into(),
+                port: 1,
+                auth: "agent".into(),
+                mcp_permissions: Some(vec!["exec".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let error = state::execute(
+        state.clone(),
+        Operation {
+            kind: "exec".into(),
+            command: "rm -rf /tmp/x".into(),
+            server_id: server.id,
+            ..Default::default()
+        },
+        "mcp",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error_code(&error), "APPROVAL_REQUIRED");
+    let response = remote_ssh_brige_lib::files::error_response(&error, &Operation::default());
+    assert_eq!(response["details"]["next_tool"], "exec_approved");
+    assert!(state.approvals.list().is_empty());
+}
+
+#[tokio::test]
 async fn approved_command_runs_once_and_rejection_never_connects() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::open(dir.path().to_path_buf()).unwrap();

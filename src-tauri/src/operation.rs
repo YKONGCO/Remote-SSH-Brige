@@ -223,6 +223,30 @@ async fn execute_exec(
             );
         }
         crate::security::policy::Decision::RequireApproval if source == "mcp" => {
+            if !op.approval_request {
+                return exec_failure(
+                    &state,
+                    &server,
+                    &op,
+                    source,
+                    start,
+                    crate::error::error_with_details(
+                        "APPROVAL_REQUIRED",
+                        "This command is protected and requires one-time approval",
+                        serde_json::json!({
+                            "command": op.command,
+                            "reason": assessment.reason,
+                            "risk": assessment.risk,
+                            "matched_rules": assessment.matched_rules,
+                            "uncertain": assessment.uncertain,
+                            "next_tool": "exec_approved",
+                            "next_action": "Call exec_approved with the same server_id, command and workdir",
+                            "command_sent": false,
+                            "outcome_unknown": false,
+                        }),
+                    ),
+                );
+            }
             let security_digest = crate::security::security_digest(&settings);
             let revision_value = route.revision_value();
             if settings.ai_approval.enabled {
@@ -321,29 +345,6 @@ async fn execute_exec(
                         );
                     }
                 }
-            } else if !op.approval_request {
-                return exec_failure(
-                    &state,
-                    &server,
-                    &op,
-                    source,
-                    start,
-                    crate::error::error_with_details(
-                        "APPROVAL_REQUIRED",
-                        "This command is protected and requires one-time approval",
-                        serde_json::json!({
-                            "command": op.command,
-                            "reason": assessment.reason,
-                            "risk": assessment.risk,
-                            "matched_rules": assessment.matched_rules,
-                            "uncertain": assessment.uncertain,
-                            "next_tool": "exec_approved",
-                            "next_action": "Call exec_approved with the same server_id, command and workdir",
-                            "command_sent": false,
-                            "outcome_unknown": false,
-                        }),
-                    ),
-                );
             }
             if approval.is_none() {
                 let view = match state
@@ -514,6 +515,7 @@ async fn ai_review_for_command(
     }
     let context = ai_approval::build_context(
         &server.name,
+        &server.root,
         &op.command,
         &op.workdir,
         &op.justification,
