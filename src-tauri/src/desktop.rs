@@ -397,6 +397,14 @@ fn reveal_transfer(
         .map_err(|e| format!("无法打开文件所在目录：{e}"))
 }
 #[tauri::command]
+async fn gpu_status(state: Shared<'_>, id: String) -> Result<gpu::GpuStatus, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || gpu::query(&state, &id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+#[tauri::command]
 fn runtime_settings(state: Shared<'_>) -> model::RuntimeSettings {
     state.settings.lock().unwrap().clone()
 }
@@ -842,6 +850,7 @@ pub fn run() {
             mcp_clients,
             configure_mcp_client,
             runtime_settings,
+            gpu_status,
             protected_rules,
             ai_approval_key_configured,
             save_ai_approval,

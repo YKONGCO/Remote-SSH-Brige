@@ -237,6 +237,7 @@ let demo: Snapshot = {
   mcp: { running: false, port: 18920, token: "" },
   data_dir: "浏览器演示 · 数据仅保存在当前页面内存",
 };
+let demoGpuTick = 0;
 let files: Record<string, string | null> = {
   "/etc": null,
   "/home": null,
@@ -578,6 +579,42 @@ export async function api<T = unknown>(
     }
     demoSettings = { ...next };
     return structuredClone(demoSettings) as T;
+  }
+  if (command === "gpu_status") {
+    const id = String(args.id ?? "");
+    const server = demo.servers.find((s) => s.id === id);
+    if (!server) throw new Error("服务器不存在");
+    if (!server.enabled) throw new Error("服务器已停用");
+    demoGpuTick += 1;
+    const count = server.id === "demo-3" ? 4 : 8;
+    const total = 49140;
+    const base = [92, 48, 78, 33, 12, 64, 18, 71];
+    const gpus = Array.from({ length: count }, (_, index) => {
+      const ratio = Math.max(
+        0.03,
+        Math.min(
+          0.98,
+          base[index % base.length] / 100 +
+            Math.sin(demoGpuTick * 0.6 + index) * 0.03,
+        ),
+      );
+      return {
+        index,
+        uuid: `GPU-demo-${index}`,
+        name: server.id === "demo-3" ? "NVIDIA L20" : "NVIDIA RTX A6000",
+        memory_total_mib: total,
+        memory_used_mib: Math.round(total * ratio),
+        utilization_percent: Math.round(ratio * 100),
+        temperature_c: 38 + index * 3,
+      };
+    });
+    return {
+      server_id: id,
+      status: "ok",
+      gpus,
+      updated_at: new Date().toISOString(),
+      error: null,
+    } as T;
   }
   if (command === "snapshot")
     return structuredClone({ ...demo, audits: [] }) as T;

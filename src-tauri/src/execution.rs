@@ -237,6 +237,45 @@ pub fn sync_login_path(route: &ConnectionRoute, settings: &RuntimeSettings) -> R
     parse_login_path(&output, &marker)
 }
 
+pub(crate) struct CapturedCommand {
+    pub exit_code: i32,
+    pub output: Vec<u8>,
+}
+
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn capture_command(
+    state: &Arc<AppState>,
+    settings: &RuntimeSettings,
+    route: &ConnectionRoute,
+    command: &str,
+    cancel: &crate::operation::Cancel,
+) -> Result<CapturedCommand> {
+    let (lease, mut channel) = acquire_channel(state, settings, route, cancel)?;
+    let result = (|| -> Result<CapturedCommand> {
+        channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
+        channel.exec(command)?;
+        let mut output = Vec::new();
+        Read::by_ref(&mut channel)
+            .take(MAX_CAPTURE_BYTES as u64 + 1)
+            .read_to_end(&mut output)?;
+        anyhow::ensure!(
+            output.len() <= MAX_CAPTURE_BYTES,
+            "Remote command output exceeds capture limit"
+        );
+        channel.wait_close()?;
+        let exit_code = channel.exit_status()?;
+        Ok(CapturedCommand { exit_code, output })
+    })();
+    let healthy = result
+        .as_ref()
+        .err()
+        .is_none_or(|error| !crate::transfer::engine::session_unhealthy(error));
+    drop(channel);
+    lease.release(healthy);
+    result
+}
+
 fn parse_login_path(output: &[u8], marker: &str) -> Result<String> {
     let prefix = format!("\0{marker}\0");
     let start = output

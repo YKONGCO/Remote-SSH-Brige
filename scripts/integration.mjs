@@ -1167,7 +1167,7 @@ try {
   const afterAlternating = await sessionCount();
   check(
     "Alternating exec and file reads reuse both connection partitions",
-    afterAlternating - beforeAlternating === 1,
+    afterAlternating === beforeAlternating,
     { beforeAlternating, afterAlternating },
   );
   check(

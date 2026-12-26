@@ -99,6 +99,7 @@ pub async fn execute_with_progress(
             } else if crate::files::uses_session_pool(&op) {
                 let prepared = crate::files::prepare_operation(&op, &settings)?;
                 let mut attempts = 0;
+                let mut init_attempts = 0;
                 loop {
                     let mut lease = state
                         .sessions
@@ -113,13 +114,27 @@ pub async fn execute_with_progress(
                         lease.release(false);
                         return Err(error);
                     }
-                    let result = crate::files::operate_with_session(
+                    let sftp = match crate::files::open_sftp(lease.session()) {
+                        Ok(sftp) => sftp,
+                        Err(error) => {
+                            lease.release(false);
+                            init_attempts += 1;
+                            if init_attempts >= 2 || cancel.is_cancelled() {
+                                return Err(error);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            continue;
+                        }
+                    };
+                    let result = crate::files::operate_with_sftp(
                         &live,
                         &op,
                         &settings,
                         lease.session(),
+                        &sftp,
                         prepared.as_deref(),
                     );
+                    drop(sftp);
                     let healthy = result
                         .as_ref()
                         .err()

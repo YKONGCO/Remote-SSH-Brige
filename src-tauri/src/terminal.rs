@@ -478,7 +478,7 @@ fn run_worker(
                 .acquire_terminal(&route, &settings, &cancelled)
         });
     timings.pool_acquire_ms = acquire_start.elapsed().as_millis() as u64;
-    let mut lease = match lease {
+    let mut lease = Some(match lease {
         Ok(lease) => lease,
         Err(error) => {
             let message = crate::error::error_message(&error);
@@ -497,14 +497,14 @@ fn run_worker(
             cleanup_closed(&state, &id, cancelled());
             return;
         }
-    };
-    let stats = lease.stats();
+    });
+    let stats = lease.as_ref().unwrap().stats();
     timings.connect_slot_wait_ms = stats.slot_wait_ms;
     timings.dns_resolve_ms = stats.dns_resolve_ms;
     timings.tcp_connect_ms = stats.tcp_connect_ms;
     timings.handshake_ms = stats.handshake_ms;
     timings.authentication_ms = stats.authentication_ms;
-    timings.connection_reused = lease.reused();
+    timings.connection_reused = lease.as_ref().unwrap().reused();
     let mut size = (cols, rows);
     let mut preconnect_cancelled = false;
     loop {
@@ -527,9 +527,28 @@ fn run_worker(
         if preconnect_cancelled || cancelled() {
             return Ok(());
         }
-        let session = lease.session();
         let channel_start = Instant::now();
-        let mut channel = session.channel_session()?;
+        let mut channel_attempts = 0;
+        let mut channel = loop {
+            match lease.as_mut().unwrap().session().channel_session() {
+                Ok(channel) => break channel,
+                Err(error) => {
+                    lease.take().unwrap().release(false);
+                    channel_attempts += 1;
+                    if channel_attempts >= 2 || cancelled() {
+                        return Err(error.into());
+                    }
+                    let state = state
+                        .upgrade()
+                        .context("Application state is no longer available")?;
+                    let next = state
+                        .sessions
+                        .acquire_terminal(&route, &settings, &cancelled)?;
+                    timings.connection_reused = next.reused();
+                    lease = Some(next);
+                }
+            }
+        };
         timings.channel_open_ms = channel_start.elapsed().as_millis() as u64;
         if cancelled() {
             let _ = channel.close();
@@ -549,7 +568,7 @@ fn run_worker(
             let _ = channel.close();
             return Ok(());
         }
-        session.set_blocking(false);
+        lease.as_mut().unwrap().session().set_blocking(false);
         if !handle.begin_running() {
             let _ = channel.close();
             return Ok(());
@@ -662,7 +681,9 @@ fn run_worker(
         ),
         (Ok(()), _, _) => (TerminalState::Closed, None),
     };
-    lease.release(false);
+    if let Some(lease) = lease.take() {
+        lease.release(false);
+    }
     let final_state = handle.finish(outcome, error);
     eprintln!("terminal {id} {final_state:?} timing={}", timings.json());
     cleanup_closed(&state, &id, was_cancelled);

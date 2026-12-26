@@ -307,7 +307,6 @@ impl SessionPool {
         let io_timeout_secs = settings.io_timeout_secs;
         let pool = self.pool(&route.target().id);
         let deadline = Instant::now() + ACQUIRE_TIMEOUT;
-        let mut channel_failures = 0;
         loop {
             if cancelled.is_some_and(|cancel| cancel()) {
                 return Err(Self::cancelled_error());
@@ -349,11 +348,7 @@ impl SessionPool {
             };
             let role = role_for(purpose);
             match step {
-                Step::Reuse {
-                    mut session,
-                    permit,
-                } => {
-                    let healthy = session_healthy(&mut session, role);
+                Step::Reuse { session, permit } => {
                     let mut state = pool.state.lock().unwrap();
                     if !route.is_current() {
                         decrement(&mut state, role);
@@ -362,39 +357,20 @@ impl SessionPool {
                         drop(session);
                         return Err(Self::stale_error());
                     }
-                    if healthy {
-                        state.counters.reused += 1;
-                        drop(state);
-                        return Ok(Self::lease(
-                            pool,
-                            route,
-                            session,
-                            permit,
-                            LeaseInit {
-                                reused: true,
-                                role,
-                                io_timeout_secs,
-                                stats: crate::ssh::ConnectionStats::default(),
-                            },
-                        ));
-                    }
-                    decrement(&mut state, role);
-                    state.counters.discarded += 1;
-                    state.last_error = Some(match purpose {
-                        Purpose::File | Purpose::Transfer => {
-                            "Idle SFTP session is no longer usable".into()
-                        }
-                        _ => "Idle SSH session could not open a channel".into(),
-                    });
-                    pool.changed.notify_all();
+                    state.counters.reused += 1;
                     drop(state);
-                    channel_failures += 1;
-                    if channel_failures > 2 || Instant::now() >= deadline {
-                        return Err(crate::error::error(
-                            "SSH_CHANNEL_FAILED",
-                            "No healthy SSH session could be reused",
-                        ));
-                    }
+                    return Ok(Self::lease(
+                        pool,
+                        route,
+                        session,
+                        permit,
+                        LeaseInit {
+                            reused: true,
+                            role,
+                            io_timeout_secs,
+                            stats: crate::ssh::ConnectionStats::default(),
+                        },
+                    ));
                 }
                 Step::Connect => {
                     let retries = if matches!(purpose, Purpose::File | Purpose::Transfer) {
@@ -723,13 +699,6 @@ fn creation_allowed(state: &PoolState, purpose: Purpose, settings: &RuntimeSetti
     }
 }
 
-fn session_healthy(session: &mut Session, role: LeaseRole) -> bool {
-    match role {
-        LeaseRole::File | LeaseRole::Transfer => session.sftp().is_ok(),
-        _ => session.channel_session().is_ok(),
-    }
-}
-
 fn prune_idle(state: &mut PoolState, signature: &str, purpose: Purpose, io_timeout_secs: u64) {
     let before = state.idle.len();
     state
@@ -940,6 +909,34 @@ mod tests {
         state.commands = MAX_COMMAND_CONNECTIONS - 1;
         assert!(creation_allowed(&state, Purpose::Command, &settings));
         assert!(!active_over_limit(&state, Purpose::Command, &settings));
+    }
+
+    #[test]
+    fn reused_idle_sessions_are_returned_without_extra_probes() {
+        let manager = SessionPool::default();
+        let route = ConnectionRoute::new(vec![Server {
+            id: "reuse".into(),
+            ..Default::default()
+        }]);
+        let pool = manager.pool("reuse");
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.idle.push(IdleSession {
+                session: Session::new().unwrap(),
+                since: Instant::now(),
+                signature: route.signature(),
+                io_timeout_secs: 15,
+                purpose: Purpose::Command,
+                permit: None,
+            });
+        }
+        let lease = manager
+            .acquire(&route, &RuntimeSettings::default(), Purpose::Command)
+            .unwrap();
+        assert!(lease.reused());
+        let diagnostics = manager.diagnostics("reuse");
+        assert_eq!(diagnostics["reused"], 1);
+        assert_eq!(diagnostics["created"], 0);
     }
 
     #[test]

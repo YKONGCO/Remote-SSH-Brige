@@ -144,22 +144,36 @@ fn plan(
     );
     let upload = direction.is_upload();
     let create_parents = request.recursive || request.items.len() > 1;
-    let mut lease = if upload {
-        None
-    } else {
-        let mut connection = settings.clone();
-        connection.io_timeout_secs = settings.transfers.io_timeout_secs;
-        Some(state.sessions.acquire(
-            &state.route(&server.id)?,
-            &connection,
-            crate::ssh::pool::Purpose::Transfer,
-        )?)
-    };
+    let mut connection = settings.clone();
+    connection.io_timeout_secs = settings.transfers.io_timeout_secs;
+    let mut lease = None;
+    let mut sftp = None;
+    if !upload {
+        let route = state.route(&server.id)?;
+        let mut init_attempts = 0;
+        loop {
+            let mut candidate =
+                state
+                    .sessions
+                    .acquire(&route, &connection, crate::ssh::pool::Purpose::Transfer)?;
+            match crate::files::open_sftp(candidate.session()) {
+                Ok(value) => {
+                    lease = Some(candidate);
+                    sftp = Some(value);
+                    break;
+                }
+                Err(error) => {
+                    candidate.release(false);
+                    init_attempts += 1;
+                    if init_attempts >= 2 {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
     let result = (|| -> Result<Plan> {
-        let sftp = match lease.as_mut() {
-            Some(lease) => Some(lease.session().sftp()?),
-            None => None,
-        };
+        let sftp = sftp.as_ref();
         let mut pending: Vec<_> = request
             .items
             .iter()
@@ -285,6 +299,7 @@ fn plan(
         let grouped = directory_item || specs.len() > 1 || request.items.len() > 1;
         Ok(Plan { specs, grouped })
     })();
+    drop(sftp);
     if let Some(lease) = lease {
         let healthy = result
             .as_ref()

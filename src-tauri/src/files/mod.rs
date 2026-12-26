@@ -714,6 +714,16 @@ pub(crate) fn operate_with_route(
     )
 }
 
+pub(crate) fn open_sftp(session: &Session) -> Result<Sftp> {
+    session.sftp().map_err(|error| {
+        error_with_details(
+            "SSH_CHANNEL_FAILED",
+            "Cannot open an SFTP session; the file operation was not started",
+            json!({"operation_started":false,"reason":error.to_string()}),
+        )
+    })
+}
+
 pub fn operate_with_session(
     server: &Server,
     op: &Operation,
@@ -724,20 +734,31 @@ pub fn operate_with_session(
     if op.kind == "test" {
         return Ok(json!({"connected": true, "fingerprint": fingerprint(session)?}));
     }
+    let sftp = open_sftp(session)?;
+    operate_with_sftp(server, op, settings, session, &sftp, upload_bytes)
+}
+
+pub(crate) fn operate_with_sftp(
+    server: &Server,
+    op: &Operation,
+    settings: &RuntimeSettings,
+    session: &Session,
+    sftp: &Sftp,
+    upload_bytes: Option<&[u8]>,
+) -> Result<Value> {
     let mut op = op.clone();
     op.path = crate::files::path::resolve_input_path(&server.root, &op.path)?;
     if op.kind == "rename" {
         op.target = crate::files::path::resolve_input_path(&server.root, &op.target)?;
     }
     let limit = settings.transfer_limit(&op.kind);
-    let sftp = session.sftp()?;
     if let Some(FileRequest::Remove {
         recursive,
         missing_ok,
     }) = op.file_request
     {
         return crate::files::remove::remove(
-            &SftpRemoval(&sftp),
+            &SftpRemoval(sftp),
             &server.root,
             &op.path,
             recursive,
@@ -745,7 +766,7 @@ pub fn operate_with_session(
         );
     }
     if let Some(FileRequest::Preview) = op.file_request {
-        let p = remote_path(&sftp, server, &op.path, false)?;
+        let p = remote_path(sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
         let stat = file.stat()?;
         if !stat.is_file() {
@@ -761,7 +782,7 @@ pub fn operate_with_session(
         );
     }
     if let Some(FileRequest::Read { offset, limit }) = op.file_request {
-        let p = remote_path(&sftp, server, &op.path, false)?;
+        let p = remote_path(sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
         if !file.stat()?.is_file() {
             return Err(crate::error::error(
@@ -780,7 +801,7 @@ pub fn operate_with_session(
         return Ok(value);
     }
     if let Some(FileRequest::Edit { edits }) = &op.file_request {
-        let p = remote_path(&sftp, server, &op.path, false)?;
+        let p = remote_path(sftp, server, &op.path, false)?;
         let mut file = sftp.open(&p)?;
         if !file.stat()?.is_file() {
             return Err(crate::error::error(
@@ -804,7 +825,7 @@ pub fn operate_with_session(
             crate::files::edit_text(original, edits, settings.transfer_limit("write_file"))?;
         atomic_write(
             session,
-            &sftp,
+            sftp,
             &p,
             edit.content.as_bytes(),
             WriteMode::Overwrite,
@@ -814,7 +835,7 @@ pub fn operate_with_session(
     }
     match op.kind.as_str() {
         "list_files" => {
-            let p = remote_path(&sftp, server, &op.path, false)?;
+            let p = remote_path(sftp, server, &op.path, false)?;
             let mut directory = sftp.opendir(&p)?;
             let mut scanned = Vec::new();
             loop {
@@ -863,7 +884,7 @@ pub fn operate_with_session(
             }
         }
         "stat_file" => {
-            let p = remote_path(&sftp, server, &op.path, false)?;
+            let p = remote_path(sftp, server, &op.path, false)?;
             let stat = sftp
                 .stat(&p)
                 .context("stat_file: reading resolved path metadata")?;
@@ -879,7 +900,7 @@ pub fn operate_with_session(
             }))
         }
         "read_file" | "download" => {
-            let p = remote_path(&sftp, server, &op.path, false)?;
+            let p = remote_path(sftp, server, &op.path, false)?;
             let mut bytes = Vec::new();
             sftp.open(&p)?.take(limit + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > limit {
@@ -920,9 +941,9 @@ pub fn operate_with_session(
                     ..
                 })
             ) {
-                create_parent_directories(&sftp, server, &op.path)?;
+                create_parent_directories(sftp, server, &op.path)?;
             }
-            let p = remote_path(&sftp, server, &op.path, true)?;
+            let p = remote_path(sftp, server, &op.path, true)?;
             let bytes = if op.kind == "upload" {
                 upload_bytes
                     .context("Upload content was not decoded")?
@@ -936,19 +957,19 @@ pub fn operate_with_session(
                     settings.upload_limit_mib
                 )
             }
-            let created = atomic_write(session, &sftp, &p, &bytes, mode)?;
+            let created = atomic_write(session, sftp, &p, &bytes, mode)?;
             Ok(
                 json!({"path":p.to_string_lossy().replace('\\', "/"), "created":created,"written":bytes.len(),"written_bytes":bytes.len()}),
             )
         }
         "mkdir" => {
-            let p = remote_path(&sftp, server, &op.path, true)?;
+            let p = remote_path(sftp, server, &op.path, true)?;
             mutation_result(sftp.mkdir(&p, 0o755))?;
             Ok(json!({"created":true}))
         }
         "rename" => {
-            let p = destructive_path(&sftp, server, &op.path)?;
-            let target = remote_path(&sftp, server, &op.target, true)?;
+            let p = destructive_path(sftp, server, &op.path)?;
+            let target = remote_path(sftp, server, &op.target, true)?;
             if sftp.lstat(&target).is_ok() {
                 return Err(crate::error::error(
                     "ALREADY_EXISTS",

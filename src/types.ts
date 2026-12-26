@@ -28,6 +28,22 @@ export const MAX_SERVER_NOTES_CHARS = 500;
 export interface LoginPathUpdate {
   value: string | null;
 }
+export interface GpuDevice {
+  index: number;
+  uuid?: string | null;
+  name?: string | null;
+  memory_total_mib?: number | null;
+  memory_used_mib?: number | null;
+  utilization_percent?: number | null;
+  temperature_c?: number | null;
+}
+export interface GpuStatus {
+  server_id: string;
+  status: "ok" | "unsupported" | "failed" | string;
+  gpus: GpuDevice[];
+  updated_at: string;
+  error?: string | null;
+}
 export type AuditOutcome =
   | "success"
   | "running"

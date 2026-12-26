@@ -6,6 +6,7 @@ pub mod config;
 pub mod database;
 pub mod execution;
 pub mod files;
+pub mod gpu;
 pub mod id;
 
 pub mod exec_sessions;

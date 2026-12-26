@@ -948,3 +948,50 @@ test("approval entry is hidden when approval mode is disabled", async () => {
     expect(screen.queryByRole("button", { name: "命令审批" })).toBeNull(),
   );
 });
+
+test("view menu toggles GPU, authorization and PATH display with persistence", async () => {
+  localStorage.clear();
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText("生产服务器");
+  expect(document.querySelector(".server-gpu")).toBeNull();
+  expect(
+    document.querySelectorAll(".server-permission").length,
+  ).toBeGreaterThan(0);
+  await user.click(screen.getByRole("button", { name: "显示内容" }));
+  const gpuItem = screen.getByRole("menuitemcheckbox", { name: "GPU 占用" });
+  expect(gpuItem.getAttribute("aria-checked")).toBe("false");
+  expect(
+    screen
+      .getByRole("menuitemcheckbox", { name: "授权状态" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(
+    screen
+      .getByRole("menuitemcheckbox", { name: "PATH 同步" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  await user.click(gpuItem);
+  await screen.findByRole("group", {
+    name: "生产服务器 GPU 状态",
+    hidden: true,
+  });
+  let saved = JSON.parse(
+    localStorage.getItem("remote-desk.preferences.v1") || "{}",
+  );
+  expect(saved.showGpu).toBe(true);
+  await user.click(screen.getByRole("menuitemcheckbox", { name: "授权状态" }));
+  await user.click(screen.getByRole("menuitemcheckbox", { name: "PATH 同步" }));
+  await waitFor(() =>
+    expect(document.querySelector(".server-permission")).toBeNull(),
+  );
+  saved = JSON.parse(localStorage.getItem("remote-desk.preferences.v1") || "{}");
+  expect(saved.showAuthorization).toBe(false);
+  expect(saved.showPathSync).toBe(false);
+  expect(
+    screen
+      .getByRole("menuitemcheckbox", { name: "GPU 占用" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(document.querySelector(".server-gpu")).toBeTruthy();
+});

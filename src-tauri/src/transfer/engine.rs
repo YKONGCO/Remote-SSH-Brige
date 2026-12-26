@@ -339,23 +339,48 @@ pub(crate) fn transfer(
         "SOURCE_CHANGED: SSH connection path changed; create a new transfer"
     );
     let stopping = || h.stopping();
-    let mut lease = state
-        .sessions
-        .acquire_with_cancel(
-            &route,
-            &connection,
-            crate::ssh::pool::Purpose::Transfer,
-            Some(&stopping),
-        )
-        .map_err(|error| crate::error::with_stage(error, "connection"))?;
-    h.session_reused(lease.reused());
-    let outcome = transfer_with_session(state, server, op, settings, local, h, lease.session());
-    let healthy = outcome
-        .as_ref()
-        .err()
-        .is_none_or(|error| !session_unhealthy(error));
-    lease.release(healthy);
-    outcome
+    let mut init_attempts = 0;
+    loop {
+        let mut lease = state
+            .sessions
+            .acquire_with_cancel(
+                &route,
+                &connection,
+                crate::ssh::pool::Purpose::Transfer,
+                Some(&stopping),
+            )
+            .map_err(|error| crate::error::with_stage(error, "connection"))?;
+        h.session_reused(lease.reused());
+        let sftp = match crate::files::open_sftp(lease.session()) {
+            Ok(sftp) => sftp,
+            Err(error) => {
+                lease.release(false);
+                init_attempts += 1;
+                if init_attempts >= 2 || h.stopping() {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        let outcome = transfer_with_session(
+            state,
+            server,
+            op,
+            settings,
+            local,
+            h,
+            lease.session(),
+            &sftp,
+        );
+        drop(sftp);
+        let healthy = outcome
+            .as_ref()
+            .err()
+            .is_none_or(|error| !session_unhealthy(error));
+        lease.release(healthy);
+        return outcome;
+    }
 }
 
 fn transfer_with_session(
@@ -366,11 +391,11 @@ fn transfer_with_session(
     local: &Path,
     h: &Handle,
     session: &mut ssh2::Session,
+    sftp: &ssh2::Sftp,
 ) -> Result<Value> {
     h.check_cancelled()?;
     let source = h.origin();
     let source = source.as_str();
-    let sftp = session.sftp()?;
     let upload = op.kind == "upload_file";
     let spec = op
         .transfer_request
@@ -378,9 +403,9 @@ fn transfer_with_session(
         .context("Missing transfer spec")?;
     crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
     if upload && spec.create_parents {
-        crate::files::create_parent_directories(&sftp, server, &spec.remote_path)?;
+        crate::files::create_parent_directories(sftp, server, &spec.remote_path)?;
     }
-    let remote = crate::files::remote_path(&sftp, server, &spec.remote_path, upload)?;
+    let remote = crate::files::remote_path(sftp, server, &spec.remote_path, upload)?;
     if spec.directory {
         if upload {
             match sftp.lstat(&remote) {
@@ -445,7 +470,7 @@ fn transfer_with_session(
         h.phase("reconciling");
         let expected = pending.digest.context("Missing commit checksum")?;
         let result = if upload {
-            remote_open(&sftp, &remote, session).and_then(|mut file| digest_reader(&mut file, h))
+            remote_open(sftp, &remote, session).and_then(|mut file| digest_reader(&mut file, h))
         } else {
             File::open(local)
                 .map_err(anyhow::Error::from)
@@ -506,7 +531,7 @@ fn transfer_with_session(
         source_identity(h, identity.clone())?;
         if spec.skip_existing && sftp.stat(&remote).is_ok() {
             let digest = hash_local(local, h)?;
-            if digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest {
+            if digest_reader(&mut remote_open(sftp, &remote, session)?, h)? == digest {
                 h.resumed(total);
                 h.verified(total);
                 h.digest(digest);
@@ -530,7 +555,7 @@ fn transfer_with_session(
         };
         let temp_size = sftp.stat(&temp).ok().and_then(|metadata| metadata.size);
         let mut output = RemoteFile {
-            inner: remote_temp(&sftp, &temp)?,
+            inner: remote_temp(sftp, &temp)?,
             session,
         };
         let (offset, hash) =
@@ -562,7 +587,7 @@ fn transfer_with_session(
             );
         }
         h.phase("verifying");
-        let actual = digest_reader(&mut remote_open(&sftp, &temp, session)?, h)?;
+        let actual = digest_reader(&mut remote_open(sftp, &temp, session)?, h)?;
         if actual != digest {
             h.reset_checkpoint();
             return Err(error(
@@ -603,7 +628,7 @@ fn transfer_with_session(
         };
         crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
         anyhow::ensure!(
-            crate::files::remote_path(&sftp, server, &spec.remote_path, true)? == remote,
+            crate::files::remote_path(sftp, server, &spec.remote_path, true)? == remote,
             "Remote path changed"
         );
         h.begin_commit()?;
@@ -642,7 +667,7 @@ fn transfer_with_session(
         h.digest(digest);
         Ok(json!({"written_bytes":total}))
     } else {
-        let mut input = remote_open(&sftp, &remote, session)?;
+        let mut input = remote_open(sftp, &remote, session)?;
         let before = input.stat()?;
         anyhow::ensure!(
             before.is_file(),
@@ -651,7 +676,7 @@ fn transfer_with_session(
         let total = before.size.context("Remote file size unavailable")?;
         source_identity(h, json!({"size":total,"modified":before.mtime}))?;
         if spec.skip_existing && local.is_file() {
-            let digest = digest_reader(&mut remote_open(&sftp, &remote, session)?, h)?;
+            let digest = digest_reader(&mut remote_open(sftp, &remote, session)?, h)?;
             if hash_local(local, h)? == digest {
                 h.resumed(total);
                 h.verified(total);
@@ -684,7 +709,7 @@ fn transfer_with_session(
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
                 None => anyhow::ensure!(
-                    digest_reader(&mut remote_open(&sftp, &remote, session)?, h)? == digest,
+                    digest_reader(&mut remote_open(sftp, &remote, session)?, h)? == digest,
                     "SOURCE_CHANGED: Remote content changed since checkpoint"
                 ),
             }
@@ -692,7 +717,7 @@ fn transfer_with_session(
         h.verified(total);
         crate::transfer::validate_commit(state, server, op, source, local, &h.route_identity)?;
         anyhow::ensure!(
-            crate::files::remote_path(&sftp, server, &spec.remote_path, false)? == remote,
+            crate::files::remote_path(sftp, server, &spec.remote_path, false)? == remote,
             "Remote source path changed"
         );
         h.begin_commit()?;

@@ -6,7 +6,12 @@ import {
   type RuntimeSettings,
 } from "./runtime-settings";
 import { ApprovalCenter } from "./components/ApprovalCenter";
-import { readPreferences, usePreferences } from "./preferences";
+import {
+  readPreferences,
+  savePreferences,
+  usePreferences,
+  type Preferences,
+} from "./preferences";
 import { observeRefresh, useRefreshRequest } from "./refresh";
 import { CompactTime } from "./components/CompactTime";
 import { AuditDetails } from "./components/AuditDetails";
@@ -17,7 +22,9 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
 } from "./components/ui/dropdown-menu";
 import { SelectField } from "./components/SelectField";
@@ -67,6 +74,8 @@ import {
   LoaderCircle,
   Network,
   StickyNote,
+  SlidersHorizontal,
+  Gauge,
 } from "lucide-react";
 import { api, desktop, operate } from "./api";
 import { newServer, labels, isExecSession } from "./types";
@@ -94,6 +103,8 @@ const Terminals = lazy(() =>
   import("./components/Terminal").then((m) => ({ default: m.Terminals })),
 );
 import { WindowBar } from "./components/WindowBar";
+import { GpuBars } from "./components/GpuBars";
+import { useGpuMonitor } from "./gpu";
 
 type Page =
   | "servers"
@@ -227,6 +238,13 @@ export default function App() {
       () => new Set(),
     ),
     [closingIds, setClosingIds] = useState<Set<string>>(() => new Set());
+  const { statuses: gpuStatuses, refresh: refreshGpu } = useGpuMonitor(
+    page === "servers" && preferences.showGpu,
+    data.servers,
+  );
+  const updateViewPreferences = (patch: Partial<Preferences>) => {
+    savePreferences({ ...readPreferences(), ...patch });
+  };
   const terminalsRef = useRef<Session[]>([]);
   const terminalRevision = useRef(0);
   const terminalRequestId = useRef(0);
@@ -907,6 +925,43 @@ export default function App() {
                   </SelectField>
                   <ChevronDown size={13} />
                 </div>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="icon-btn view-menu-button"
+                      aria-label="显示内容"
+                      title="显示内容"
+                    >
+                      <SlidersHorizontal size={15} />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="view-menu">
+                    <DropdownMenuLabel className="view-menu-title">
+                      显示内容
+                    </DropdownMenuLabel>
+                    {(
+                      [
+                        ["showGpu", "GPU 占用"],
+                        ["showAuthorization", "授权状态"],
+                        ["showPathSync", "PATH 同步"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <DropdownMenuCheckboxItem
+                        key={key}
+                        className="view-menu-item"
+                        checked={preferences[key]}
+                        onSelect={(event) => event.preventDefault()}
+                        onCheckedChange={(checked) =>
+                          updateViewPreferences({ [key]: checked === true })
+                        }
+                      >
+                        {label}
+                      </DropdownMenuCheckboxItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <Button
                   variant="default"
                   size="sm"
@@ -976,39 +1031,52 @@ export default function App() {
                           )}
                         </div>
                       </div>
-                      <div className="server-permission">
-                        {mcpPermissionSummary(s)}
-                        <div
-                          className="text-xs text-muted-foreground"
-                          title="仅同步 PATH；不继承 Conda 的其他变量、alias 或 shell 函数。远端环境变化后请重新同步。"
-                        >
-                          {s.login_path_synced_at ? (
-                            <>
-                              PATH ·{" "}
-                              <time
-                                dateTime={s.login_path_synced_at}
-                                title={new Date(
-                                  s.login_path_synced_at,
-                                ).toLocaleString()}
-                              >
-                                {new Date(
-                                  s.login_path_synced_at,
-                                ).toLocaleString("zh-CN", {
-                                  month: "2-digit",
-                                  day: "2-digit",
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                  hour12: false,
-                                })}
-                              </time>
-                            </>
-                          ) : s.login_path != null ? (
-                            "PATH · 手动设置"
-                          ) : (
-                            "PATH 未同步"
+                      {preferences.showGpu && s.enabled && (
+                        <GpuBars
+                          serverName={s.name}
+                          entry={gpuStatuses[s.id]}
+                          onRefresh={() => refreshGpu(s.id)}
+                        />
+                      )}
+                      {(preferences.showAuthorization ||
+                        preferences.showPathSync) && (
+                        <div className="server-permission">
+                          {preferences.showAuthorization &&
+                            mcpPermissionSummary(s)}
+                          {preferences.showPathSync && (
+                            <div
+                              className="text-xs text-muted-foreground"
+                              title="仅同步 PATH；不继承 Conda 的其他变量、alias 或 shell 函数。远端环境变化后请重新同步。"
+                            >
+                              {s.login_path_synced_at ? (
+                                <>
+                                  PATH ·{" "}
+                                  <time
+                                    dateTime={s.login_path_synced_at}
+                                    title={new Date(
+                                      s.login_path_synced_at,
+                                    ).toLocaleString()}
+                                  >
+                                    {new Date(
+                                      s.login_path_synced_at,
+                                    ).toLocaleString("zh-CN", {
+                                      month: "2-digit",
+                                      day: "2-digit",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                      hour12: false,
+                                    })}
+                                  </time>
+                                </>
+                              ) : s.login_path != null ? (
+                                "PATH · 手动设置"
+                              ) : (
+                                "PATH 未同步"
+                              )}
+                            </div>
                           )}
                         </div>
-                      </div>
+                      )}
                       <div className="server-buttons">
                         <Button
                           variant="ghost"
@@ -1052,6 +1120,13 @@ export default function App() {
                           >
                             <Play size={14} />
                             测试连接
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={!s.enabled}
+                            onSelect={() => refreshGpu(s.id)}
+                          >
+                            <Gauge size={14} />
+                            刷新 GPU 状态
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             disabled={!s.enabled || checking === s.id}
